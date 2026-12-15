@@ -4,9 +4,28 @@
  * so both `/openapi.json` and `/docs` stay in sync for frontend developers.
  */
 
-export const API_VERSION = "1.8.0";
+export const API_VERSION = "1.10.0";
 
 export const API_CHANGELOG = [
+  {
+    version: "1.10.0",
+    date: "2026-12-15",
+    summary: "문항별·보기별 답변 선택 카운트 통계 API 추가 (GET /api/admin/questions/stats 및 ?includeStats=true)",
+    changes: [
+      "GET /api/admin/questions/stats 엔드포인트 추가 (전체 문제 목록과 각 보기별 선택 횟수·비율·정답률 통계 반환, ?source=web|android 필터 지원)",
+      "GET /api/db/questions 에 선택 쿼리 ?includeStats=true(&source=web|android) 지원 추가",
+      "submissions 테이블 스키마 자동 생성(CREATE TABLE IF NOT EXISTS) 및 보기 텍스트/인덱스 자동 매칭 집계 지원",
+    ],
+  },
+  {
+    version: "1.9.0",
+    date: "2026-12-15",
+    summary: "정적 JSON 파일 기반 문제 조회 API(GET /api/questions) 제거 및 D1 DB 단일화",
+    changes: [
+      "GET /api/questions 엔드포인트 제거 (프론트엔드 D1 DB 전환 완료에 따른 정리)",
+      "문제 조회는 GET /api/db/questions 단일 경로로 제공 (src/question.json은 관리자 초기화/복구 시드 용도로만 내부 사용)",
+    ],
+  },
   {
     version: "1.8.0",
     date: "2026-12-15",
@@ -149,98 +168,13 @@ export function getOpenApiSpec(serverOrigin = "") {
           },
         },
       },
-      "/api/questions": {
-        get: {
-          tags: ["User"],
-          operationId: "getQuizQuestionsFromJson",
-          summary: "퀴즈 문제은행 조회 (JSON 파일 기반)",
-          description:
-            "Worker 내부 정적 JSON 파일(`src/question.json`, 총 60문항)을 직접 읽어 `id`(`q_1`~`q_60`)와 `no`(`1`~`60`)를 붙여 반환합니다. DB를 거치지 않고 빠른 정적 문제은행이 필요할 때 사용합니다. (`dataSource: \"json\"`)",
-          parameters: [
-            {
-              name: "day",
-              in: "query",
-              required: false,
-              description: "조회할 연중 일차 (1~365). 지정 시 해당 일차부터 순환 슬라이싱하며 limit 기본값은 5입니다.",
-              schema: {
-                type: "integer",
-                minimum: 1,
-                maximum: 365,
-                example: 1,
-              },
-            },
-            {
-              name: "limit",
-              in: "query",
-              required: false,
-              description: "반환할 문항 수 (1 이상, 최대 전체 문항 수). day와 함께 사용하거나 단독으로 사용할 수 있습니다.",
-              schema: {
-                type: "integer",
-                minimum: 1,
-                maximum: 60,
-                default: 5,
-                example: 5,
-              },
-            },
-          ],
-          responses: {
-            200: {
-              description: "JSON 문제은행 조회 성공",
-              content: {
-                "application/json": {
-                  schema: { $ref: "#/components/schemas/QuestionsResponse" },
-                  example: {
-                    ok: true,
-                    dataSource: "json",
-                    title: "365 퀴즈 주택 경매 권리분석 문제은행",
-                    mode: "365-day-cyclic-bank",
-                    total: 60,
-                    day: 1,
-                    limit: 5,
-                    questions: [
-                      {
-                        id: "q_1",
-                        no: 1,
-                        level: "하",
-                        topic: "소유자 점유 · 말소기준권리",
-                        q: "소유자 겸 채무자가 직접 거주 중인 주택 등기부 을구에 2022.04.12 근저당권, 갑구에 2023.09.01 임의경매개시결정 기입등기가 있다. 말소기준권리는?",
-                        options: [
-                          "2022.04.12 근저당권",
-                          "2023.09.01 임의경매개시결정",
-                          "소유자 전입일",
-                          "말소기준권리 없음",
-                        ],
-                        answer: 0,
-                        explain:
-                          "저당권·근저당권·압류·가압류·담보가등기·경매개시결정 중 가장 빠른 2022.04.12 근저당권이 말소기준권리입니다.",
-                      },
-                    ],
-                  },
-                },
-              },
-            },
-            400: {
-              description: "유효하지 않은 day 또는 limit 쿼리 파라미터",
-              content: {
-                "application/json": {
-                  schema: { $ref: "#/components/schemas/ErrorResponse" },
-                  example: {
-                    ok: false,
-                    error: "day 파라미터는 1 이상 365 이하의 정수여야 합니다.",
-                  },
-                },
-              },
-            },
-          },
-        },
-      },
       "/api/db/questions": {
         get: {
           tags: ["User"],
           operationId: "getQuizQuestionsFromDb",
           summary: "퀴즈 문제은행 조회 (D1 SQLite DB 기반)",
           description:
-            "Cloudflare D1 `questions` 테이블에서 문제를 실시간 조회합니다(`ORDER BY no ASC`). 응답 스키마와 `?day=1..365&limit=5` 파라미터 규칙은 JSON API(`/api/questions`)와 동일하며 `dataSource: \"db\"` 로 구분됩니다. 테이블에 아직 문항이 적재되지 않았으면 `total: 0, questions: []` 를 반환합니다.",
+            "Cloudflare D1 `questions` 테이블에서 문제를 실시간 조회합니다(`ORDER BY no ASC`). `?day=1..365&limit=5` 쿼리 파라미터로 해당 일차의 순환 문항을 조회할 수 있으며, `?includeStats=true`를 전달하면 각 문항과 보기 옆에 표시할 선택 카운트(`stats`)를 함께 반환합니다.",
           parameters: [
             {
               name: "day",
@@ -265,6 +199,29 @@ export function getOpenApiSpec(serverOrigin = "") {
                 maximum: 60,
                 default: 5,
                 example: 5,
+              },
+            },
+            {
+              name: "includeStats",
+              in: "query",
+              required: false,
+              description: "true 전달 시 각 문항의 보기별 답변 선택 카운트·정답률(stats)과 전체 summary를 함께 반환합니다.",
+              schema: {
+                type: "boolean",
+                default: false,
+                example: true,
+              },
+            },
+            {
+              name: "source",
+              in: "query",
+              required: false,
+              description: "includeStats=true 일 때 통계를 필터링할 제출 출처 (all, web, android)",
+              schema: {
+                type: "string",
+                enum: ["all", "web", "android"],
+                default: "all",
+                example: "all",
               },
             },
           ],
@@ -766,6 +723,133 @@ export function getOpenApiSpec(serverOrigin = "") {
           },
         },
       },
+      "/api/admin/questions/stats": {
+        get: {
+          tags: ["Admin"],
+          operationId: "getQuizQuestionsWithStats",
+          summary: "[관리자] 전체 문항 및 보기별 답변 선택 통계 조회",
+          description:
+            "D1 `questions` 테이블의 모든 문항(`ORDER BY no ASC`)과 `submissions` 테이블에 누적된 문항별·보기별 선택 횟수(`optionCounts`, `optionStats`)를 한 번에 조회합니다. 프론트엔드에서 문항 목록의 각 보기 옆에 선택 카운트를 표시하고 전체 통계를 시각화할 때 사용합니다.",
+          parameters: [
+            {
+              name: "source",
+              in: "query",
+              required: false,
+              description: "통계를 필터링할 클라이언트 출처 (all, web, android). 생략 시 전체(all) 집계",
+              schema: {
+                type: "string",
+                enum: ["all", "web", "android"],
+                default: "all",
+                example: "all",
+              },
+            },
+            {
+              name: "day",
+              in: "query",
+              required: false,
+              description: "특정 일차 순환 문항만 통계와 함께 조회할 경우 지정 (1~365)",
+              schema: {
+                type: "integer",
+                minimum: 1,
+                maximum: 365,
+              },
+            },
+            {
+              name: "limit",
+              in: "query",
+              required: false,
+              description: "반환할 문항 수 제한 (선택)",
+              schema: {
+                type: "integer",
+                minimum: 1,
+              },
+            },
+          ],
+          responses: {
+            200: {
+              description: "문항별·보기별 통계 조회 성공",
+              content: {
+                "application/json": {
+                  schema: { $ref: "#/components/schemas/QuestionsStatsResponse" },
+                  example: {
+                    ok: true,
+                    dataSource: "db",
+                    source: "all",
+                    title: "365 퀴즈 주택 경매 권리분석 문제은행",
+                    mode: "365-day-cyclic-bank",
+                    total: 60,
+                    summary: {
+                      totalQuestions: 60,
+                      answeredQuestions: 42,
+                      totalSubmissions: 185,
+                      correctCount: 132,
+                      incorrectCount: 53,
+                      correctRate: 71.4,
+                      unmatchedQuestionSubmissions: 0,
+                    },
+                    questions: [
+                      {
+                        id: "q_1",
+                        no: 1,
+                        level: "하",
+                        topic: "소유자 점유 · 말소기준권리",
+                        q: "소유자 겸 채무자가 직접 거주 중인 주택 등기부 을구에 2022.04.12 근저당권, 갑구에 2023.09.01 임의경매개시결정 기입등기가 있다. 말소기준권리는?",
+                        options: [
+                          "2022.04.12 근저당권",
+                          "2023.09.01 임의경매개시결정",
+                          "소유자 전입일",
+                          "말소기준권리 없음",
+                        ],
+                        answer: 0,
+                        explain:
+                          "저당권·근저당권·압류·가압류·담보가등기·경매개시결정 중 가장 빠른 2022.04.12 근저당권이 말소기준권리입니다.",
+                        stats: {
+                          totalSubmissions: 25,
+                          correctCount: 20,
+                          incorrectCount: 5,
+                          correctRate: 80,
+                          optionCounts: [20, 3, 1, 1],
+                          optionStats: [
+                            { index: 0, text: "2022.04.12 근저당권", count: 20, ratio: 80, isCorrect: true },
+                            { index: 1, text: "2023.09.01 임의경매개시결정", count: 3, ratio: 12, isCorrect: false },
+                            { index: 2, text: "소유자 전입일", count: 1, ratio: 4, isCorrect: false },
+                            { index: 3, text: "말소기준권리 없음", count: 1, ratio: 4, isCorrect: false },
+                          ],
+                          unmatchedCount: 0,
+                        },
+                      },
+                    ],
+                  },
+                },
+              },
+            },
+            400: {
+              description: "유효하지 않은 source, day 또는 limit 쿼리 파라미터",
+              content: {
+                "application/json": {
+                  schema: { $ref: "#/components/schemas/ErrorResponse" },
+                },
+              },
+            },
+            401: {
+              description: "ADMIN_TOKEN 인증 실패",
+              content: {
+                "application/json": {
+                  schema: { $ref: "#/components/schemas/ErrorResponse" },
+                },
+              },
+            },
+            500: {
+              description: "D1 바인딩 누락 또는 통계 조회 오류",
+              content: {
+                "application/json": {
+                  schema: { $ref: "#/components/schemas/ErrorResponse" },
+                },
+              },
+            },
+          },
+        },
+      },
       "/api/admin/schema-status": {
         get: {
           tags: ["Admin"],
@@ -967,6 +1051,94 @@ export function getOpenApiSpec(serverOrigin = "") {
               example:
                 "저당권·근저당권·압류·가압류·담보가등기·경매개시결정 중 가장 빠른 2022.04.12 근저당권이 말소기준권리입니다.",
             },
+            stats: {
+              $ref: "#/components/schemas/QuestionStats",
+              description: "통계 포함 조회(?includeStats=true 또는 /api/admin/questions/stats) 시 포함되는 문항별·보기별 응답 통계",
+            },
+          },
+        },
+        OptionStat: {
+          type: "object",
+          required: ["index", "text", "count", "ratio", "isCorrect"],
+          properties: {
+            index: { type: "integer", description: "보기 인덱스 (0부터 시작)", example: 0 },
+            text: { type: "string", description: "보기 텍스트", example: "2022.04.12 근저당권" },
+            count: { type: "integer", description: "해당 보기가 선택된 총 횟수", example: 20 },
+            ratio: { type: "number", description: "해당 문항 전체 응답 중 이 보기의 선택 비율 (%)", example: 80 },
+            isCorrect: { type: "boolean", description: "정답 보기 여부", example: true },
+          },
+        },
+        QuestionStats: {
+          type: "object",
+          required: [
+            "totalSubmissions",
+            "correctCount",
+            "incorrectCount",
+            "correctRate",
+            "optionCounts",
+            "optionStats",
+            "unmatchedCount",
+          ],
+          properties: {
+            totalSubmissions: { type: "integer", description: "이 문항의 총 답변 제출 수", example: 25 },
+            correctCount: { type: "integer", description: "정답으로 기록된 제출 수", example: 20 },
+            incorrectCount: { type: "integer", description: "오답으로 기록된 제출 수", example: 5 },
+            correctRate: { type: "number", description: "정답률 (%)", example: 80 },
+            optionCounts: {
+              type: "array",
+              description: "options 배열 순서와 1:1 대응하는 각 보기의 선택 카운트 배열 (예: [20, 3, 1, 1])",
+              example: [20, 3, 1, 1],
+            },
+            optionStats: {
+              type: "array",
+              description: "보기별 상세 통계 배열 (OptionStat[])",
+            },
+            unmatchedCount: {
+              type: "integer",
+              description: "현재 보기 텍스트/인덱스와 매칭되지 않은 과거 제출 건수",
+              example: 0,
+            },
+          },
+        },
+        QuestionsStatsSummary: {
+          type: "object",
+          required: [
+            "totalQuestions",
+            "answeredQuestions",
+            "totalSubmissions",
+            "correctCount",
+            "incorrectCount",
+            "correctRate",
+            "unmatchedQuestionSubmissions",
+          ],
+          properties: {
+            totalQuestions: { type: "integer", description: "DB에 등록된 전체 문항 수", example: 60 },
+            answeredQuestions: { type: "integer", description: "1건 이상 답변이 제출된 문항 수", example: 42 },
+            totalSubmissions: { type: "integer", description: "전체 누적 답변 제출 수", example: 185 },
+            correctCount: { type: "integer", description: "전체 정답 제출 수", example: 132 },
+            incorrectCount: { type: "integer", description: "전체 오답 제출 수", example: 53 },
+            correctRate: { type: "number", description: "전체 평균 정답률 (%)", example: 71.4 },
+            unmatchedQuestionSubmissions: {
+              type: "integer",
+              description: "현재 DB 문항 ID와 매칭되지 않는 제출 건수",
+              example: 0,
+            },
+          },
+        },
+        QuestionsStatsResponse: {
+          type: "object",
+          required: ["ok", "dataSource", "source", "title", "mode", "total", "summary", "questions"],
+          properties: {
+            ok: { type: "boolean", description: "요청 성공 여부", example: true },
+            dataSource: { type: "string", enum: ["db"], description: "데이터 출처 ('db')", example: "db" },
+            source: { type: "string", enum: ["all", "web", "android"], description: "통계 필터 출처", example: "all" },
+            title: { type: "string", description: "문제은행 제목", example: "365 퀴즈 주택 경매 권리분석 문제은행" },
+            mode: { type: "string", description: "문제은행 순환 모드", example: "365-day-cyclic-bank" },
+            total: { type: "integer", description: "전체 DB 문항 수", example: 60 },
+            day: { type: "integer", description: "day 쿼리 전달 시 포함되는 일차 값", example: 1 },
+            limit: { type: "integer", description: "day 또는 limit 쿼리 전달 시 포함되는 반환 문항 수", example: 5 },
+            summary: { $ref: "#/components/schemas/QuestionsStatsSummary" },
+            questions: { type: "array", description: "stats 필드가 포함된 문항 목록 (QuestionItem[])" },
           },
         },
         QuestionsResponse: {
@@ -980,9 +1152,15 @@ export function getOpenApiSpec(serverOrigin = "") {
             },
             dataSource: {
               type: "string",
-              enum: ["json", "db"],
-              description: "문제 데이터 출처 ('json': 내부 question.json 파일, 'db': D1 questions 테이블)",
+              enum: ["db"],
+              description: "문제 데이터 출처 ('db': D1 questions 테이블)",
               example: "db",
+            },
+            source: {
+              type: "string",
+              enum: ["all", "web", "android"],
+              description: "includeStats=true 전달 시 포함되는 통계 필터 출처",
+              example: "all",
             },
             title: {
               type: "string",
@@ -1008,6 +1186,10 @@ export function getOpenApiSpec(serverOrigin = "") {
               type: "integer",
               description: "day 또는 limit 쿼리 파라미터를 전달한 경우 포함되는 반환 문항 수",
               example: 5,
+            },
+            summary: {
+              $ref: "#/components/schemas/QuestionsStatsSummary",
+              description: "includeStats=true 전달 시 포함되는 전체 응답 요약 통계",
             },
             questions: {
               type: "array",

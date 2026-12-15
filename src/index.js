@@ -4,6 +4,7 @@ import {
   ensureQuestionsSchema,
   getQuestionsFromDb,
   getQuestionsSchemaStatus,
+  getQuestionsWithStatsFromDb,
   insertQuestionToDb,
   resetQuestionsInDb,
   seedQuestionsToDb,
@@ -80,6 +81,34 @@ function parseQuestionsQuery(url) {
   }
 
   return { dayNum, limitNum };
+}
+
+function parseStatsQuery(url) {
+  const includeStatsParam = url.searchParams.get("includeStats");
+  let includeStats = false;
+  if (includeStatsParam !== null && includeStatsParam.trim() !== "") {
+    const normalized = includeStatsParam.trim().toLowerCase();
+    if (normalized === "true" || normalized === "1") {
+      includeStats = true;
+    } else if (normalized === "false" || normalized === "0") {
+      includeStats = false;
+    } else {
+      return { error: "includeStats 파라미터는 true 또는 false 여야 합니다." };
+    }
+  }
+
+  const sourceParam = url.searchParams.get("source");
+  let source = null;
+  if (sourceParam !== null && sourceParam.trim() !== "") {
+    const normalizedSource = sourceParam.trim().toLowerCase();
+    if (normalizedSource === "web" || normalizedSource === "android") {
+      source = normalizedSource;
+    } else if (normalizedSource !== "all") {
+      return { error: "source 파라미터는 web, android 또는 all 이어야 합니다." };
+    }
+  }
+
+  return { includeStats, source };
 }
 
 function buildQuestionsResponse(allItems, dataSource, dayNum, limitNum) {
@@ -348,14 +377,47 @@ export default {
       }
     }
 
-    if (url.pathname === "/api/questions" && request.method === "GET") {
+    if (url.pathname === "/api/admin/questions/stats" && request.method === "GET") {
       const parsed = parseQuestionsQuery(url);
       if (parsed.error) {
         return jsonResponse({ ok: false, error: parsed.error }, 400);
       }
-      return jsonResponse(
-        buildQuestionsResponse(ALL_QUESTIONS, "json", parsed.dayNum, parsed.limitNum)
-      );
+      const statsParsed = parseStatsQuery(url);
+      if (statsParsed.error) {
+        return jsonResponse({ ok: false, error: statsParsed.error }, 400);
+      }
+      try {
+        const { questions, summary } = await getQuestionsWithStatsFromDb(env.DB, {
+          source: statsParsed.source,
+        });
+        const responsePayload = buildQuestionsResponse(
+          questions,
+          "db",
+          parsed.dayNum,
+          parsed.limitNum
+        );
+        return jsonResponse({
+          ok: responsePayload.ok,
+          dataSource: responsePayload.dataSource,
+          source: statsParsed.source ?? "all",
+          title: responsePayload.title,
+          mode: responsePayload.mode,
+          total: responsePayload.total,
+          ...(responsePayload.day !== undefined ? { day: responsePayload.day } : {}),
+          ...(responsePayload.limit !== undefined ? { limit: responsePayload.limit } : {}),
+          summary,
+          questions: responsePayload.questions,
+        });
+      } catch (err) {
+        return jsonResponse(
+          {
+            ok: false,
+            error: "문항별 응답 통계를 조회하는 중 오류가 발생했습니다.",
+            detail: err instanceof Error ? err.message : String(err),
+          },
+          500
+        );
+      }
     }
 
     if (url.pathname === "/api/db/questions" && request.method === "GET") {
@@ -372,7 +434,28 @@ export default {
       if (parsed.error) {
         return jsonResponse({ ok: false, error: parsed.error }, 400);
       }
+      const statsParsed = parseStatsQuery(url);
+      if (statsParsed.error) {
+        return jsonResponse({ ok: false, error: statsParsed.error }, 400);
+      }
       try {
+        if (statsParsed.includeStats) {
+          const { questions, summary } = await getQuestionsWithStatsFromDb(env.DB, {
+            source: statsParsed.source,
+          });
+          const payload = buildQuestionsResponse(
+            questions,
+            "db",
+            parsed.dayNum,
+            parsed.limitNum
+          );
+          return jsonResponse({
+            ...payload,
+            source: statsParsed.source ?? "all",
+            summary,
+          });
+        }
+
         const dbQuestions = await getQuestionsFromDb(env.DB);
         return jsonResponse(
           buildQuestionsResponse(dbQuestions, "db", parsed.dayNum, parsed.limitNum)

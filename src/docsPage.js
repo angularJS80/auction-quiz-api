@@ -853,7 +853,7 @@ export function renderDocsHtml(spec) {
           "  if (day !== undefined) params.set('day', String(day));",
           "  if (day !== undefined) params.set('limit', String(limit));",
           "  const qs = params.toString() ? '?' + params.toString() : '';",
-          "  const res = await fetch(API_BASE + '/api/questions' + qs);",
+          "  const res = await fetch(API_BASE + '/api/db/questions' + qs);",
           "  const data = await res.json();",
           '  if (!res.ok || !data.ok) throw new Error(data.error || "문제 조회 실패");',
           "  return data;",
