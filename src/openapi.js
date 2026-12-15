@@ -4,9 +4,28 @@
  * so both `/openapi.json` and `/docs` stay in sync for frontend developers.
  */
 
-export const API_VERSION = "1.2.0";
+export const API_VERSION = "1.4.0";
 
 export const API_CHANGELOG = [
+  {
+    version: "1.4.0",
+    date: "2026-12-15",
+    summary: "문제 조회 API를 JSON 파일 기반(GET /api/questions)과 D1 DB 기반(GET /api/db/questions)으로 분리 제공",
+    changes: [
+      "GET /api/db/questions 엔드포인트 추가 (Cloudflare D1 questions 테이블 조회)",
+      "GET /api/questions 는 기존 src/question.json 파일 기반 조회로 유지 및 dataSource 필드('json' | 'db') 추가",
+    ],
+  },
+  {
+    version: "1.3.0",
+    date: "2026-12-15",
+    summary: "D1(SQLite) questions 테이블 자동 생성 및 API 기반 스키마 초기화/상태 확인 엔드포인트 추가",
+    changes: [
+      "Worker `/api/*` 요청 시 D1 `questions` 테이블 스키마 자동 생성(`CREATE TABLE IF NOT EXISTS`)",
+      "POST /api/admin/init-questions 엔드포인트 추가 (테이블 생성 및 선택적 60문항 시드 적재)",
+      "GET /api/admin/schema-status 엔드포인트 추가 (테이블 존재 여부, 컬럼 구조, 행 수 조회)",
+    ],
+  },
   {
     version: "1.2.0",
     date: "2026-12-15",
@@ -63,7 +82,11 @@ export function getOpenApiSpec(serverOrigin = "") {
       },
       {
         name: "Quiz",
-        description: "퀴즈 풀이 결과 제출 및 저장 엔드포인트",
+        description: "퀴즈 문제 조회 및 풀이 결과 저장 엔드포인트",
+      },
+      {
+        name: "Admin",
+        description: "D1 SQLite 스키마 자동 초기화 및 테이블 상태 조회 엔드포인트",
       },
     ],
     "x-changelog": API_CHANGELOG,
@@ -93,10 +116,10 @@ export function getOpenApiSpec(serverOrigin = "") {
       "/api/questions": {
         get: {
           tags: ["Quiz"],
-          operationId: "getQuizQuestions",
-          summary: "퀴즈 문제은행 목록 조회",
+          operationId: "getQuizQuestionsFromJson",
+          summary: "퀴즈 문제은행 조회 (JSON 파일 기반)",
           description:
-            "내부 문제은행(`src/question.json`, 총 60문항)에 `id`(`q_1`~`q_60`)와 `no`(`1`~`60`)를 부여해 반환합니다. 쿼리 파라미터 없이 호출하면 전체 60문항을 반환하며, `?day=1..365&limit=5`를 전달하면 해당 일차의 순환 문항만 잘라서 반환합니다.",
+            "Worker 내부 정적 JSON 파일(`src/question.json`, 총 60문항)을 직접 읽어 `id`(`q_1`~`q_60`)와 `no`(`1`~`60`)를 붙여 반환합니다. DB를 거치지 않고 빠른 정적 문제은행이 필요할 때 사용합니다. (`dataSource: \"json\"`)",
           parameters: [
             {
               name: "day",
@@ -126,12 +149,13 @@ export function getOpenApiSpec(serverOrigin = "") {
           ],
           responses: {
             200: {
-              description: "퀴즈 문제 목록 조회 성공",
+              description: "JSON 문제은행 조회 성공",
               content: {
                 "application/json": {
                   schema: { $ref: "#/components/schemas/QuestionsResponse" },
                   example: {
                     ok: true,
+                    dataSource: "json",
                     title: "365 퀴즈 주택 경매 권리분석 문제은행",
                     mode: "365-day-cyclic-bank",
                     total: 60,
@@ -168,6 +192,95 @@ export function getOpenApiSpec(serverOrigin = "") {
                     ok: false,
                     error: "day 파라미터는 1 이상 365 이하의 정수여야 합니다.",
                   },
+                },
+              },
+            },
+          },
+        },
+      },
+      "/api/db/questions": {
+        get: {
+          tags: ["Quiz"],
+          operationId: "getQuizQuestionsFromDb",
+          summary: "퀴즈 문제은행 조회 (D1 SQLite DB 기반)",
+          description:
+            "Cloudflare D1 `questions` 테이블에서 문제를 실시간 조회합니다(`ORDER BY no ASC`). 응답 스키마와 `?day=1..365&limit=5` 파라미터 규칙은 JSON API(`/api/questions`)와 동일하며 `dataSource: \"db\"` 로 구분됩니다. 테이블에 아직 문항이 적재되지 않았으면 `total: 0, questions: []` 를 반환합니다.",
+          parameters: [
+            {
+              name: "day",
+              in: "query",
+              required: false,
+              description: "조회할 연중 일차 (1~365). 지정 시 해당 일차부터 순환 슬라이싱하며 limit 기본값은 5입니다.",
+              schema: {
+                type: "integer",
+                minimum: 1,
+                maximum: 365,
+                example: 1,
+              },
+            },
+            {
+              name: "limit",
+              in: "query",
+              required: false,
+              description: "반환할 문항 수 (1 이상). day와 함께 사용하거나 단독으로 사용할 수 있습니다.",
+              schema: {
+                type: "integer",
+                minimum: 1,
+                maximum: 60,
+                default: 5,
+                example: 5,
+              },
+            },
+          ],
+          responses: {
+            200: {
+              description: "D1 DB 문제은행 조회 성공",
+              content: {
+                "application/json": {
+                  schema: { $ref: "#/components/schemas/QuestionsResponse" },
+                  example: {
+                    ok: true,
+                    dataSource: "db",
+                    title: "365 퀴즈 주택 경매 권리분석 문제은행",
+                    mode: "365-day-cyclic-bank",
+                    total: 60,
+                    day: 1,
+                    limit: 5,
+                    questions: [
+                      {
+                        id: "q_1",
+                        no: 1,
+                        level: "하",
+                        topic: "소유자 점유 · 말소기준권리",
+                        q: "소유자 겸 채무자가 직접 거주 중인 주택 등기부 을구에 2022.04.12 근저당권, 갑구에 2023.09.01 임의경매개시결정 기입등기가 있다. 말소기준권리는?",
+                        options: [
+                          "2022.04.12 근저당권",
+                          "2023.09.01 임의경매개시결정",
+                          "소유자 전입일",
+                          "말소기준권리 없음",
+                        ],
+                        answer: 0,
+                        explain:
+                          "저당권·근저당권·압류·가압류·담보가등기·경매개시결정 중 가장 빠른 2022.04.12 근저당권이 말소기준권리입니다.",
+                      },
+                    ],
+                  },
+                },
+              },
+            },
+            400: {
+              description: "유효하지 않은 day 또는 limit 쿼리 파라미터",
+              content: {
+                "application/json": {
+                  schema: { $ref: "#/components/schemas/ErrorResponse" },
+                },
+              },
+            },
+            500: {
+              description: "D1 바인딩 누락 또는 DB 조회 오류",
+              content: {
+                "application/json": {
+                  schema: { $ref: "#/components/schemas/ErrorResponse" },
                 },
               },
             },
@@ -248,6 +361,115 @@ export function getOpenApiSpec(serverOrigin = "") {
                     error: "요청 처리 중 오류가 발생했습니다.",
                     detail: "Unexpected end of JSON input",
                   },
+                },
+              },
+            },
+          },
+        },
+      },
+      "/api/admin/schema-status": {
+        get: {
+          tags: ["Admin"],
+          operationId: "getSchemaStatus",
+          summary: "D1 questions 테이블 스키마 상태 조회",
+          description:
+            "Cloudflare 대시보드에 접속하지 않고도 D1 SQLite에 `questions` 테이블이 생성되었는지 여부, 컬럼 구성(`PRAGMA table_info`), 저장된 문항 수를 확인합니다.",
+          responses: {
+            200: {
+              description: "스키마 상태 조회 성공",
+              content: {
+                "application/json": {
+                  schema: { $ref: "#/components/schemas/SchemaStatusResponse" },
+                  example: {
+                    ok: true,
+                    exists: true,
+                    table: "questions",
+                    rowCount: 0,
+                    columns: [
+                      { name: "id", type: "TEXT", notnull: false, pk: true, defaultValue: null },
+                      { name: "no", type: "INTEGER", notnull: true, pk: false, defaultValue: null },
+                      { name: "level", type: "TEXT", notnull: true, pk: false, defaultValue: null },
+                      { name: "topic", type: "TEXT", notnull: true, pk: false, defaultValue: null },
+                      { name: "q", type: "TEXT", notnull: true, pk: false, defaultValue: null },
+                      { name: "options", type: "TEXT", notnull: true, pk: false, defaultValue: null },
+                      { name: "answer", type: "INTEGER", notnull: true, pk: false, defaultValue: null },
+                      { name: "explain", type: "TEXT", notnull: true, pk: false, defaultValue: null },
+                    ],
+                  },
+                },
+              },
+            },
+            500: {
+              description: "D1 바인딩 누락 또는 조회 실패",
+              content: {
+                "application/json": {
+                  schema: { $ref: "#/components/schemas/ErrorResponse" },
+                },
+              },
+            },
+          },
+        },
+      },
+      "/api/admin/init-questions": {
+        post: {
+          tags: ["Admin"],
+          operationId: "initQuestionsTable",
+          summary: "D1 questions 테이블 생성 및 선택적 초기 데이터 적재",
+          description:
+            "`CREATE TABLE IF NOT EXISTS questions` 를 실행해 SQLite 테이블을 즉시 생성합니다. 본문에 `{ \"seed\": true }` 를 함께 전달하면 `src/question.json`의 60문항을 D1 테이블에 upsert 적재합니다. (`ADMIN_TOKEN` 시크릿이 설정된 경우 `Authorization: Bearer <token>` 또는 `X-Admin-Token` 헤더 필요)",
+          requestBody: {
+            required: false,
+            content: {
+              "application/json": {
+                schema: { $ref: "#/components/schemas/InitQuestionsRequest" },
+                examples: {
+                  schemaOnly: {
+                    summary: "테이블 스키마만 생성",
+                    value: {
+                      seed: false,
+                    },
+                  },
+                  schemaAndSeed: {
+                    summary: "테이블 생성 + 60문항 적재",
+                    value: {
+                      seed: true,
+                    },
+                  },
+                },
+              },
+            },
+          },
+          responses: {
+            200: {
+              description: "초기화 및 상태 반환 성공",
+              content: {
+                "application/json": {
+                  schema: { $ref: "#/components/schemas/InitQuestionsResponse" },
+                  example: {
+                    ok: true,
+                    seeded: true,
+                    seededCount: 60,
+                    exists: true,
+                    table: "questions",
+                    rowCount: 60,
+                    columns: [],
+                  },
+                },
+              },
+            },
+            401: {
+              description: "ADMIN_TOKEN 인증 실패",
+              content: {
+                "application/json": {
+                  schema: { $ref: "#/components/schemas/ErrorResponse" },
+                },
+              },
+            },
+            500: {
+              description: "D1 바인딩 누락 또는 초기화 오류",
+              content: {
+                "application/json": {
+                  schema: { $ref: "#/components/schemas/ErrorResponse" },
                 },
               },
             },
@@ -350,12 +572,18 @@ export function getOpenApiSpec(serverOrigin = "") {
         },
         QuestionsResponse: {
           type: "object",
-          required: ["ok", "title", "mode", "total", "questions"],
+          required: ["ok", "dataSource", "title", "mode", "total", "questions"],
           properties: {
             ok: {
               type: "boolean",
               description: "요청 성공 여부",
               example: true,
+            },
+            dataSource: {
+              type: "string",
+              enum: ["json", "db"],
+              description: "문제 데이터 출처 ('json': 내부 question.json 파일, 'db': D1 questions 테이블)",
+              example: "db",
             },
             title: {
               type: "string",
@@ -441,6 +669,41 @@ export function getOpenApiSpec(serverOrigin = "") {
               description: "D1 submissions 테이블에 생성된 row ID",
               example: 1,
             },
+          },
+        },
+        InitQuestionsRequest: {
+          type: "object",
+          properties: {
+            seed: {
+              type: "boolean",
+              default: false,
+              description: "true 전달 시 src/question.json의 60문항을 questions 테이블에 함께 적재(upsert)",
+              example: false,
+            },
+          },
+        },
+        SchemaStatusResponse: {
+          type: "object",
+          required: ["ok", "exists", "table", "rowCount", "columns"],
+          properties: {
+            ok: { type: "boolean", description: "성공 여부", example: true },
+            exists: { type: "boolean", description: "questions 테이블 존재 여부", example: true },
+            table: { type: "string", description: "테이블 이름", example: "questions" },
+            rowCount: { type: "integer", description: "현재 저장된 행 수", example: 60 },
+            columns: { type: "array", description: "SQLite 컬럼 메타데이터 배열" },
+          },
+        },
+        InitQuestionsResponse: {
+          type: "object",
+          required: ["ok", "seeded", "seededCount", "exists", "table", "rowCount"],
+          properties: {
+            ok: { type: "boolean", description: "성공 여부", example: true },
+            seeded: { type: "boolean", description: "시드 데이터 적재 실행 여부", example: true },
+            seededCount: { type: "integer", description: "적재된 문항 수", example: 60 },
+            exists: { type: "boolean", description: "테이블 존재 여부", example: true },
+            table: { type: "string", description: "테이블 이름", example: "questions" },
+            rowCount: { type: "integer", description: "초기화 후 전체 행 수", example: 60 },
+            columns: { type: "array", description: "SQLite 컬럼 메타데이터 배열" },
           },
         },
         ErrorResponse: {

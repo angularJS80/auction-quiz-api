@@ -1,11 +1,17 @@
 import { getOpenApiSpec } from "./openapi.js";
 import { renderDocsHtml } from "./docsPage.js";
+import {
+  ensureQuestionsSchema,
+  getQuestionsFromDb,
+  getQuestionsSchemaStatus,
+  seedQuestionsToDb,
+} from "./db.js";
 import questionBank from "./question.json" with { type: "json" };
 
 const CORS_HEADERS = {
   "Access-Control-Allow-Origin": "*",
   "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
-  "Access-Control-Allow-Headers": "Content-Type",
+  "Access-Control-Allow-Headers": "Content-Type, Authorization, X-Admin-Token",
 };
 
 const BANK_TITLE = questionBank.title || "365 퀴즈 · 주택 경매 권리분석 문제은행";
@@ -38,12 +44,92 @@ function htmlResponse(html, status = 200) {
   });
 }
 
+function isAdminAuthorized(request, env) {
+  if (!env.ADMIN_TOKEN) {
+    return true;
+  }
+  const authHeader = request.headers.get("Authorization") || "";
+  const bearerToken = authHeader.startsWith("Bearer ") ? authHeader.slice(7).trim() : "";
+  const headerToken = (request.headers.get("X-Admin-Token") || "").trim();
+  return bearerToken === env.ADMIN_TOKEN || headerToken === env.ADMIN_TOKEN;
+}
+
+function parseQuestionsQuery(url) {
+  const dayParam = url.searchParams.get("day");
+  const limitParam = url.searchParams.get("limit");
+
+  let dayNum = null;
+  if (dayParam !== null && dayParam.trim() !== "") {
+    const parsedDay = Number(dayParam);
+    if (!Number.isInteger(parsedDay) || parsedDay < 1 || parsedDay > 365) {
+      return { error: "day 파라미터는 1 이상 365 이하의 정수여야 합니다." };
+    }
+    dayNum = parsedDay;
+  }
+
+  let limitNum = null;
+  if (limitParam !== null && limitParam.trim() !== "") {
+    const parsedLimit = Number(limitParam);
+    if (!Number.isInteger(parsedLimit) || parsedLimit < 1) {
+      return { error: "limit 파라미터는 1 이상의 정수여야 합니다." };
+    }
+    limitNum = parsedLimit;
+  }
+
+  return { dayNum, limitNum };
+}
+
+function buildQuestionsResponse(allItems, dataSource, dayNum, limitNum) {
+  const total = allItems.length;
+  const effectiveLimit = limitNum !== null ? Math.min(limitNum, total) : null;
+
+  let questions = allItems;
+  if (dayNum !== null && total > 0) {
+    const count = Math.min(effectiveLimit ?? 5, total);
+    const startIdx = (dayNum - 1) % total;
+    const picked = [];
+    for (let slot = 0; slot < count; slot++) {
+      const idx = (startIdx + slot) % total;
+      picked.push(allItems[idx]);
+    }
+    questions = picked;
+  } else if (dayNum !== null && total === 0) {
+    questions = [];
+  } else if (effectiveLimit !== null) {
+    questions = allItems.slice(0, effectiveLimit);
+  }
+
+  const payload = {
+    ok: true,
+    dataSource,
+    title: BANK_TITLE,
+    mode: BANK_MODE,
+    total,
+  };
+  if (dayNum !== null) {
+    payload.day = dayNum;
+  }
+  if (dayNum !== null || limitNum !== null) {
+    payload.limit = questions.length;
+  }
+  payload.questions = questions;
+  return payload;
+}
+
 export default {
   async fetch(request, env) {
     const url = new URL(request.url);
 
     if (request.method === "OPTIONS") {
       return new Response(null, { status: 204, headers: CORS_HEADERS });
+    }
+
+    if (env.DB && url.pathname.startsWith("/api/")) {
+      try {
+        await ensureQuestionsSchema(env.DB);
+      } catch (err) {
+        console.warn("D1 schema auto-init warning:", err);
+      }
     }
 
     if ((url.pathname === "/" || url.pathname === "/docs") && request.method === "GET") {
@@ -62,70 +148,126 @@ export default {
       return jsonResponse({ ok: true, service: "auction-quiz-api" });
     }
 
+    if (url.pathname === "/api/admin/schema-status" && request.method === "GET") {
+      if (!env.DB) {
+        return jsonResponse(
+          {
+            ok: false,
+            error: "D1 바인딩(DB)이 연결되어 있지 않습니다.",
+          },
+          500
+        );
+      }
+      try {
+        const status = await getQuestionsSchemaStatus(env.DB);
+        return jsonResponse({
+          ok: true,
+          ...status,
+        });
+      } catch (err) {
+        return jsonResponse(
+          {
+            ok: false,
+            error: "테이블 스키마 상태 조회 중 오류가 발생했습니다.",
+            detail: err instanceof Error ? err.message : String(err),
+          },
+          500
+        );
+      }
+    }
+
+    if (url.pathname === "/api/admin/init-questions" && request.method === "POST") {
+      if (!isAdminAuthorized(request, env)) {
+        return jsonResponse(
+          {
+            ok: false,
+            error: "관리자 인증 토큰이 올바르지 않습니다.",
+          },
+          401
+        );
+      }
+      if (!env.DB) {
+        return jsonResponse(
+          {
+            ok: false,
+            error: "D1 바인딩(DB)이 연결되어 있지 않습니다.",
+          },
+          500
+        );
+      }
+      try {
+        let body = {};
+        const rawText = await request.text();
+        if (rawText.trim()) {
+          body = JSON.parse(rawText);
+        }
+        const shouldSeed = body.seed === true;
+
+        let seededCount = 0;
+        if (shouldSeed) {
+          seededCount = await seedQuestionsToDb(env.DB, ALL_QUESTIONS);
+        } else {
+          await ensureQuestionsSchema(env.DB, { force: true });
+        }
+
+        const status = await getQuestionsSchemaStatus(env.DB);
+        return jsonResponse({
+          ok: true,
+          seeded: shouldSeed,
+          seededCount,
+          ...status,
+        });
+      } catch (err) {
+        return jsonResponse(
+          {
+            ok: false,
+            error: "questions 테이블 초기화 중 오류가 발생했습니다.",
+            detail: err instanceof Error ? err.message : String(err),
+          },
+          500
+        );
+      }
+    }
+
     if (url.pathname === "/api/questions" && request.method === "GET") {
-      const dayParam = url.searchParams.get("day");
-      const limitParam = url.searchParams.get("limit");
-      const total = ALL_QUESTIONS.length;
-
-      let dayNum = null;
-      if (dayParam !== null && dayParam.trim() !== "") {
-        const parsedDay = Number(dayParam);
-        if (!Number.isInteger(parsedDay) || parsedDay < 1 || parsedDay > 365) {
-          return jsonResponse(
-            {
-              ok: false,
-              error: "day 파라미터는 1 이상 365 이하의 정수여야 합니다.",
-            },
-            400
-          );
-        }
-        dayNum = parsedDay;
+      const parsed = parseQuestionsQuery(url);
+      if (parsed.error) {
+        return jsonResponse({ ok: false, error: parsed.error }, 400);
       }
+      return jsonResponse(
+        buildQuestionsResponse(ALL_QUESTIONS, "json", parsed.dayNum, parsed.limitNum)
+      );
+    }
 
-      let limitNum = null;
-      if (limitParam !== null && limitParam.trim() !== "") {
-        const parsedLimit = Number(limitParam);
-        if (!Number.isInteger(parsedLimit) || parsedLimit < 1) {
-          return jsonResponse(
-            {
-              ok: false,
-              error: "limit 파라미터는 1 이상의 정수여야 합니다.",
-            },
-            400
-          );
-        }
-        limitNum = Math.min(parsedLimit, total);
+    if (url.pathname === "/api/db/questions" && request.method === "GET") {
+      if (!env.DB) {
+        return jsonResponse(
+          {
+            ok: false,
+            error: "D1 바인딩(DB)이 연결되어 있지 않습니다.",
+          },
+          500
+        );
       }
-
-      let questions = ALL_QUESTIONS;
-      if (dayNum !== null && total > 0) {
-        const count = Math.min(limitNum ?? 5, total);
-        const startIdx = (dayNum - 1) % total;
-        const picked = [];
-        for (let slot = 0; slot < count; slot++) {
-          const idx = (startIdx + slot) % total;
-          picked.push(ALL_QUESTIONS[idx]);
-        }
-        questions = picked;
-      } else if (limitNum !== null) {
-        questions = ALL_QUESTIONS.slice(0, limitNum);
+      const parsed = parseQuestionsQuery(url);
+      if (parsed.error) {
+        return jsonResponse({ ok: false, error: parsed.error }, 400);
       }
-
-      const payload = {
-        ok: true,
-        title: BANK_TITLE,
-        mode: BANK_MODE,
-        total,
-      };
-      if (dayNum !== null) {
-        payload.day = dayNum;
+      try {
+        const dbQuestions = await getQuestionsFromDb(env.DB);
+        return jsonResponse(
+          buildQuestionsResponse(dbQuestions, "db", parsed.dayNum, parsed.limitNum)
+        );
+      } catch (err) {
+        return jsonResponse(
+          {
+            ok: false,
+            error: "DB에서 문제를 조회하는 중 오류가 발생했습니다.",
+            detail: err instanceof Error ? err.message : String(err),
+          },
+          500
+        );
       }
-      if (dayNum !== null || limitNum !== null) {
-        payload.limit = questions.length;
-      }
-      payload.questions = questions;
-
-      return jsonResponse(payload);
     }
 
     if (url.pathname === "/api/submit" && request.method === "POST") {
