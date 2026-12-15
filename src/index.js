@@ -2,10 +2,12 @@ import { getOpenApiSpec } from "./openapi.js";
 import { renderDocsHtml } from "./docsPage.js";
 import {
   ensureQuestionsSchema,
+  getCategoryLabel,
   getQuestionsFromDb,
   getQuestionsSchemaStatus,
   getQuestionsWithStatsFromDb,
   insertQuestionToDb,
+  normalizeCategoryValue,
   resetQuestionsInDb,
   seedQuestionsToDb,
   updateQuestionInDb,
@@ -24,6 +26,8 @@ const ALL_QUESTIONS = (Array.isArray(questionBank.questions) ? questionBank.ques
   (q, index) => ({
     id: `q_${index + 1}`,
     no: index + 1,
+    category: "essential",
+    authorKey: "admin",
     ...q,
   })
 );
@@ -61,6 +65,7 @@ function isAdminAuthorized(request, env) {
 function parseQuestionsQuery(url) {
   const dayParam = url.searchParams.get("day");
   const limitParam = url.searchParams.get("limit");
+  const categoryParam = url.searchParams.get("category");
 
   let dayNum = null;
   if (dayParam !== null && dayParam.trim() !== "") {
@@ -80,7 +85,18 @@ function parseQuestionsQuery(url) {
     limitNum = parsedLimit;
   }
 
-  return { dayNum, limitNum };
+  let categoryFilter = null;
+  if (categoryParam !== null && categoryParam.trim() !== "") {
+    const normalized = normalizeCategoryValue(categoryParam);
+    if (normalized === undefined) {
+      return {
+        error: "category 파라미터는 essential(필수 문제), anyone(누구나 문제) 또는 all 이어야 합니다.",
+      };
+    }
+    categoryFilter = normalized === "essential" || normalized === "anyone" ? normalized : null;
+  }
+
+  return { dayNum, limitNum, categoryFilter };
 }
 
 function parseStatsQuery(url) {
@@ -148,7 +164,14 @@ function buildQuestionsResponse(allItems, dataSource, dayNum, limitNum) {
   return payload;
 }
 
-function validateCreateQuestionBody(body) {
+function validateCreateQuestionBody(body, optionsConfig = {}) {
+  const {
+    forceCategory = null,
+    defaultCategory = "essential",
+    defaultAuthorKey = "admin",
+    allowCustomIdNo = true,
+  } = optionsConfig;
+
   if (!body || typeof body !== "object" || Array.isArray(body)) {
     return { error: "JSON 객체 형식의 요청 본문이 필요합니다." };
   }
@@ -180,8 +203,26 @@ function validateCreateQuestionBody(body) {
     };
   }
 
+  let category = defaultCategory;
+  if (forceCategory) {
+    category = forceCategory;
+  } else if (body.category !== undefined && body.category !== null && String(body.category).trim() !== "") {
+    const normalized = normalizeCategoryValue(body.category);
+    if (normalized !== "essential" && normalized !== "anyone") {
+      return {
+        error: "category는 essential(필수 문제) 또는 anyone(누구나 문제) 이어야 합니다.",
+      };
+    }
+    category = normalized;
+  }
+
+  const rawAuthorKey = String(
+    body.authorKey ?? body.author_key ?? body.userKey ?? body.user_key ?? ""
+  ).trim();
+  const authorKey = rawAuthorKey || defaultAuthorKey;
+
   let no = null;
-  if (body.no !== undefined && body.no !== null && String(body.no).trim() !== "") {
+  if (allowCustomIdNo && body.no !== undefined && body.no !== null && String(body.no).trim() !== "") {
     const parsedNo = Number(body.no);
     if (!Number.isInteger(parsedNo) || parsedNo < 1) {
       return { error: "no는 1 이상의 정수여야 합니다." };
@@ -190,12 +231,12 @@ function validateCreateQuestionBody(body) {
   }
 
   let id = null;
-  if (body.id !== undefined && body.id !== null && String(body.id).trim() !== "") {
+  if (allowCustomIdNo && body.id !== undefined && body.id !== null && String(body.id).trim() !== "") {
     id = String(body.id).trim();
   }
 
   return {
-    data: { id, no, level, topic, q, options, answer, explain },
+    data: { id, no, category, authorKey, level, topic, q, options, answer, explain },
   };
 }
 
@@ -206,6 +247,24 @@ function validateUpdateQuestionBody(body) {
 
   const patch = {};
   let hasField = false;
+
+  if (body.category !== undefined) {
+    const normalized = normalizeCategoryValue(body.category);
+    if (normalized !== "essential" && normalized !== "anyone") {
+      return {
+        error: "category는 essential(필수 문제) 또는 anyone(누구나 문제) 이어야 합니다.",
+      };
+    }
+    patch.category = normalized;
+    hasField = true;
+  }
+
+  if (body.authorKey !== undefined || body.author_key !== undefined) {
+    const authorKey = String(body.authorKey ?? body.author_key ?? "").trim();
+    if (!authorKey) return { error: "authorKey 값은 비어 있을 수 없습니다." };
+    patch.authorKey = authorKey;
+    hasField = true;
+  }
 
   if (body.level !== undefined) {
     const level = String(body.level ?? "").trim();
@@ -388,6 +447,7 @@ export default {
       }
       try {
         const { questions, summary } = await getQuestionsWithStatsFromDb(env.DB, {
+          category: parsed.categoryFilter,
           source: statsParsed.source,
         });
         const responsePayload = buildQuestionsResponse(
@@ -399,6 +459,8 @@ export default {
         return jsonResponse({
           ok: responsePayload.ok,
           dataSource: responsePayload.dataSource,
+          category: parsed.categoryFilter ?? "all",
+          ...(parsed.categoryFilter ? { categoryLabel: getCategoryLabel(parsed.categoryFilter) } : {}),
           source: statsParsed.source ?? "all",
           title: responsePayload.title,
           mode: responsePayload.mode,
@@ -439,8 +501,16 @@ export default {
         return jsonResponse({ ok: false, error: statsParsed.error }, 400);
       }
       try {
+        const categoryMeta = parsed.categoryFilter
+          ? {
+              category: parsed.categoryFilter,
+              categoryLabel: getCategoryLabel(parsed.categoryFilter),
+            }
+          : {};
+
         if (statsParsed.includeStats) {
           const { questions, summary } = await getQuestionsWithStatsFromDb(env.DB, {
+            category: parsed.categoryFilter,
             source: statsParsed.source,
           });
           const payload = buildQuestionsResponse(
@@ -451,15 +521,25 @@ export default {
           );
           return jsonResponse({
             ...payload,
+            ...categoryMeta,
             source: statsParsed.source ?? "all",
             summary,
           });
         }
 
-        const dbQuestions = await getQuestionsFromDb(env.DB);
-        return jsonResponse(
-          buildQuestionsResponse(dbQuestions, "db", parsed.dayNum, parsed.limitNum)
+        const dbQuestions = await getQuestionsFromDb(env.DB, {
+          category: parsed.categoryFilter,
+        });
+        const payload = buildQuestionsResponse(
+          dbQuestions,
+          "db",
+          parsed.dayNum,
+          parsed.limitNum
         );
+        return jsonResponse({
+          ...payload,
+          ...categoryMeta,
+        });
       } catch (err) {
         return jsonResponse(
           {
@@ -468,6 +548,57 @@ export default {
             detail: err instanceof Error ? err.message : String(err),
           },
           500
+        );
+      }
+    }
+
+    if (url.pathname === "/api/questions" && request.method === "POST") {
+      if (!env.DB) {
+        return jsonResponse(
+          {
+            ok: false,
+            error: "D1 바인딩(DB)이 연결되어 있지 않습니다.",
+          },
+          500
+        );
+      }
+      try {
+        const body = await request.json();
+        const validated = validateCreateQuestionBody(body, {
+          forceCategory: "anyone",
+          defaultAuthorKey: "anonymous",
+          allowCustomIdNo: false,
+        });
+        if (validated.error) {
+          return jsonResponse({ ok: false, error: validated.error }, 400);
+        }
+
+        const created = await insertQuestionToDb(env.DB, validated.data);
+        return jsonResponse(
+          {
+            ok: true,
+            dataSource: "db",
+            category: created.question.category,
+            categoryLabel: created.question.categoryLabel,
+            total: created.total,
+            question: created.question,
+          },
+          201
+        );
+      } catch (err) {
+        const status = err && typeof err === "object" && err.status === 409 ? 409 : 500;
+        return jsonResponse(
+          {
+            ok: false,
+            error:
+              status === 409
+                ? err.message
+                : "누구나 문제를 DB에 등록하는 중 오류가 발생했습니다.",
+            ...(status === 500
+              ? { detail: err instanceof Error ? err.message : String(err) }
+              : {}),
+          },
+          status
         );
       }
     }

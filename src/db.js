@@ -4,10 +4,36 @@
  * requiring manual SQL execution in the Cloudflare dashboard.
  */
 
+export const QUESTION_CATEGORIES = {
+  essential: { code: "essential", label: "필수 문제" },
+  anyone: { code: "anyone", label: "누구나 문제" },
+};
+
+export function getCategoryLabel(category) {
+  return category === "anyone"
+    ? QUESTION_CATEGORIES.anyone.label
+    : QUESTION_CATEGORIES.essential.label;
+}
+
+export function normalizeCategoryValue(rawCategory) {
+  if (rawCategory === undefined || rawCategory === null) return null;
+  const val = String(rawCategory).trim().toLowerCase();
+  if (!val || val === "all" || val === "전체") return "all";
+  if (val === "essential" || val === "필수" || val === "필수문제" || val === "필수 문제") {
+    return "essential";
+  }
+  if (val === "anyone" || val === "누구나" || val === "누구나문제" || val === "누구나 문제") {
+    return "anyone";
+  }
+  return undefined;
+}
+
 export const QUESTIONS_TABLE_SQL = `
 CREATE TABLE IF NOT EXISTS questions (
   id TEXT PRIMARY KEY,
   no INTEGER NOT NULL UNIQUE,
+  category TEXT NOT NULL DEFAULT 'essential',
+  author_key TEXT NOT NULL DEFAULT 'admin',
   level TEXT NOT NULL,
   topic TEXT NOT NULL,
   q TEXT NOT NULL,
@@ -20,6 +46,9 @@ CREATE TABLE IF NOT EXISTS questions (
 
 export const QUESTIONS_INDEX_SQL = `
 CREATE INDEX IF NOT EXISTS idx_questions_no ON questions (no)`;
+
+export const QUESTIONS_CATEGORY_INDEX_SQL = `
+CREATE INDEX IF NOT EXISTS idx_questions_category ON questions (category)`;
 
 export const SUBMISSIONS_TABLE_SQL = `
 CREATE TABLE IF NOT EXISTS submissions (
@@ -37,6 +66,28 @@ CREATE INDEX IF NOT EXISTS idx_submissions_question_id ON submissions (question_
 
 let schemaInitPromise = null;
 
+async function migrateQuestionsColumnsIfNeeded(db) {
+  const pragmaRes = await db.prepare("PRAGMA table_info(questions)").all();
+  const existingCols = new Set((pragmaRes?.results || []).map((col) => col.name));
+
+  const migrations = [];
+  if (!existingCols.has("category")) {
+    migrations.push(
+      db.prepare("ALTER TABLE questions ADD COLUMN category TEXT NOT NULL DEFAULT 'essential'")
+    );
+  }
+  if (!existingCols.has("author_key")) {
+    migrations.push(
+      db.prepare("ALTER TABLE questions ADD COLUMN author_key TEXT NOT NULL DEFAULT 'admin'")
+    );
+  }
+
+  if (migrations.length > 0) {
+    await db.batch(migrations);
+  }
+  await db.prepare(QUESTIONS_CATEGORY_INDEX_SQL).run();
+}
+
 export async function ensureQuestionsSchema(db, options = {}) {
   const { force = false } = options;
   if (!db) {
@@ -44,17 +95,18 @@ export async function ensureQuestionsSchema(db, options = {}) {
   }
 
   if (force || !schemaInitPromise) {
-    schemaInitPromise = db
-      .batch([
+    schemaInitPromise = (async () => {
+      await db.batch([
         db.prepare(QUESTIONS_TABLE_SQL),
         db.prepare(QUESTIONS_INDEX_SQL),
         db.prepare(SUBMISSIONS_TABLE_SQL),
         db.prepare(SUBMISSIONS_INDEX_SQL),
-      ])
-      .catch((err) => {
-        schemaInitPromise = null;
-        throw err;
-      });
+      ]);
+      await migrateQuestionsColumnsIfNeeded(db);
+    })().catch((err) => {
+      schemaInitPromise = null;
+      throw err;
+    });
   }
 
   await schemaInitPromise;
@@ -64,10 +116,12 @@ export async function seedQuestionsToDb(db, questions) {
   await ensureQuestionsSchema(db, { force: true });
 
   const upsertSql = `
-    INSERT INTO questions (id, no, level, topic, q, options, answer, explain, updated_at)
-    VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, datetime('now'))
+    INSERT INTO questions (id, no, category, author_key, level, topic, q, options, answer, explain, updated_at)
+    VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, datetime('now'))
     ON CONFLICT(id) DO UPDATE SET
       no = excluded.no,
+      category = excluded.category,
+      author_key = excluded.author_key,
       level = excluded.level,
       topic = excluded.topic,
       q = excluded.q,
@@ -83,6 +137,8 @@ export async function seedQuestionsToDb(db, questions) {
       .bind(
         item.id,
         item.no,
+        item.category === "anyone" ? "anyone" : "essential",
+        String(item.authorKey ?? "admin"),
         String(item.level ?? ""),
         String(item.topic ?? ""),
         String(item.q ?? ""),
@@ -138,14 +194,21 @@ export async function getQuestionsSchemaStatus(db) {
   };
 }
 
-export async function getQuestionsFromDb(db) {
+export async function getQuestionsFromDb(db, options = {}) {
+  const { category = null } = options;
   await ensureQuestionsSchema(db);
 
-  const res = await db
-    .prepare(
-      "SELECT id, no, level, topic, q, options, answer, explain FROM questions ORDER BY no ASC"
-    )
-    .all();
+  let sql =
+    "SELECT id, no, category, author_key, level, topic, q, options, answer, explain FROM questions";
+  const bindings = [];
+  if (category === "essential" || category === "anyone") {
+    sql += " WHERE category = ?1";
+    bindings.push(category);
+  }
+  sql += " ORDER BY no ASC";
+
+  const stmt = db.prepare(sql);
+  const res = bindings.length > 0 ? await stmt.bind(...bindings).all() : await stmt.all();
 
   return (res?.results || []).map((row) => {
     let parsedOptions = [];
@@ -155,9 +218,13 @@ export async function getQuestionsFromDb(db) {
     } catch {
       parsedOptions = [];
     }
+    const normalizedCategory = row.category === "anyone" ? "anyone" : "essential";
     return {
       id: row.id,
       no: Number(row.no),
+      category: normalizedCategory,
+      categoryLabel: getCategoryLabel(normalizedCategory),
+      authorKey: row.author_key || "admin",
       level: row.level,
       topic: row.topic,
       q: row.q,
@@ -172,7 +239,7 @@ export async function insertQuestionToDb(db, input) {
   await ensureQuestionsSchema(db);
 
   const maxRow = await db.prepare("SELECT COALESCE(MAX(no), 0) AS maxNo FROM questions").first();
-  const nextNo = input.no !== null ? input.no : Number(maxRow?.maxNo ?? 0) + 1;
+  const nextNo = input.no !== null && input.no !== undefined ? input.no : Number(maxRow?.maxNo ?? 0) + 1;
 
   let nextId = input.id;
   if (!nextId) {
@@ -202,14 +269,19 @@ export async function insertQuestionToDb(db, input) {
     throw err;
   }
 
+  const category = input.category === "anyone" ? "anyone" : "essential";
+  const authorKey = String(input.authorKey ?? (category === "anyone" ? "anonymous" : "admin")).trim() || "admin";
+
   await db
     .prepare(
-      `INSERT INTO questions (id, no, level, topic, q, options, answer, explain, created_at, updated_at)
-       VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, datetime('now'), datetime('now'))`
+      `INSERT INTO questions (id, no, category, author_key, level, topic, q, options, answer, explain, created_at, updated_at)
+       VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, datetime('now'), datetime('now'))`
     )
     .bind(
       nextId,
       nextNo,
+      category,
+      authorKey,
       input.level,
       input.topic,
       input.q,
@@ -226,6 +298,9 @@ export async function insertQuestionToDb(db, input) {
     question: {
       id: nextId,
       no: nextNo,
+      category,
+      categoryLabel: getCategoryLabel(category),
+      authorKey,
       level: input.level,
       topic: input.topic,
       q: input.q,
@@ -241,7 +316,7 @@ export async function updateQuestionInDb(db, id, patch) {
 
   const existing = await db
     .prepare(
-      "SELECT id, no, level, topic, q, options, answer, explain FROM questions WHERE id = ?1"
+      "SELECT id, no, category, author_key, level, topic, q, options, answer, explain FROM questions WHERE id = ?1"
     )
     .bind(id)
     .first();
@@ -260,7 +335,11 @@ export async function updateQuestionInDb(db, id, patch) {
     existingOptions = [];
   }
 
+  const existingCategory = existing.category === "anyone" ? "anyone" : "essential";
   const nextNo = patch.no !== undefined ? patch.no : Number(existing.no);
+  const nextCategory = patch.category !== undefined ? patch.category : existingCategory;
+  const nextAuthorKey =
+    patch.authorKey !== undefined ? patch.authorKey : existing.author_key || "admin";
   const nextLevel = patch.level !== undefined ? patch.level : existing.level;
   const nextTopic = patch.topic !== undefined ? patch.topic : existing.topic;
   const nextQ = patch.q !== undefined ? patch.q : existing.q;
@@ -291,11 +370,13 @@ export async function updateQuestionInDb(db, id, patch) {
   await db
     .prepare(
       `UPDATE questions
-       SET no = ?1, level = ?2, topic = ?3, q = ?4, options = ?5, answer = ?6, explain = ?7, updated_at = datetime('now')
-       WHERE id = ?8`
+       SET no = ?1, category = ?2, author_key = ?3, level = ?4, topic = ?5, q = ?6, options = ?7, answer = ?8, explain = ?9, updated_at = datetime('now')
+       WHERE id = ?10`
     )
     .bind(
       nextNo,
+      nextCategory,
+      nextAuthorKey,
       nextLevel,
       nextTopic,
       nextQ,
@@ -309,6 +390,9 @@ export async function updateQuestionInDb(db, id, patch) {
   return {
     id,
     no: nextNo,
+    category: nextCategory,
+    categoryLabel: getCategoryLabel(nextCategory),
+    authorKey: nextAuthorKey,
     level: nextLevel,
     topic: nextTopic,
     q: nextQ,
@@ -329,8 +413,8 @@ export async function resetQuestionsInDb(db, defaultQuestions, options = {}) {
 
   if (reseed && Array.isArray(defaultQuestions) && defaultQuestions.length > 0) {
     const insertSql = `
-      INSERT INTO questions (id, no, level, topic, q, options, answer, explain, created_at, updated_at)
-      VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, datetime('now'), datetime('now'))
+      INSERT INTO questions (id, no, category, author_key, level, topic, q, options, answer, explain, created_at, updated_at)
+      VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, datetime('now'), datetime('now'))
     `;
     for (const item of defaultQuestions) {
       statements.push(
@@ -339,6 +423,8 @@ export async function resetQuestionsInDb(db, defaultQuestions, options = {}) {
           .bind(
             item.id,
             item.no,
+            "essential",
+            "admin",
             String(item.level ?? ""),
             String(item.topic ?? ""),
             String(item.q ?? ""),
@@ -477,12 +563,25 @@ export function applyStatsToQuestions(questions, aggregateRows) {
   }
 
   let answeredQuestions = 0;
+  let matchedSubmissions = 0;
+  let matchedCorrectCount = 0;
+  const categoryCounts = { essential: 0, anyone: 0 };
+
   const enrichedQuestions = questions.map((q) => {
+    if (q.category === "anyone") {
+      categoryCounts.anyone += 1;
+    } else {
+      categoryCounts.essential += 1;
+    }
+
     const acc = accumulatorById.get(q.id);
     const total = acc.totalSubmissions;
     if (total > 0) {
       answeredQuestions += 1;
     }
+    matchedSubmissions += total;
+    matchedCorrectCount += acc.correctCount;
+
     const incorrectCount = total - acc.correctCount;
     const correctRate = total > 0 ? roundOneDecimal((acc.correctCount / total) * 100) : 0;
 
@@ -512,30 +611,32 @@ export function applyStatsToQuestions(questions, aggregateRows) {
     };
   });
 
-  const globalIncorrectCount = globalTotalSubmissions - globalCorrectCount;
-  const globalCorrectRate =
-    globalTotalSubmissions > 0
-      ? roundOneDecimal((globalCorrectCount / globalTotalSubmissions) * 100)
+  const matchedIncorrectCount = matchedSubmissions - matchedCorrectCount;
+  const matchedCorrectRate =
+    matchedSubmissions > 0
+      ? roundOneDecimal((matchedCorrectCount / matchedSubmissions) * 100)
       : 0;
 
   return {
     questions: enrichedQuestions,
     summary: {
       totalQuestions: questions.length,
+      categoryCounts,
       answeredQuestions,
-      totalSubmissions: globalTotalSubmissions,
-      correctCount: globalCorrectCount,
-      incorrectCount: globalIncorrectCount,
-      correctRate: globalCorrectRate,
+      totalSubmissions: matchedSubmissions,
+      correctCount: matchedCorrectCount,
+      incorrectCount: matchedIncorrectCount,
+      correctRate: matchedCorrectRate,
       unmatchedQuestionSubmissions,
     },
   };
 }
 
 export async function getQuestionsWithStatsFromDb(db, options = {}) {
+  const { category = null, source = null } = options;
   const [questions, aggregateRows] = await Promise.all([
-    getQuestionsFromDb(db),
-    getSubmissionAggregatesFromDb(db, options),
+    getQuestionsFromDb(db, { category }),
+    getSubmissionAggregatesFromDb(db, { source }),
   ]);
   return applyStatsToQuestions(questions, aggregateRows);
 }

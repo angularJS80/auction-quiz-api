@@ -4,9 +4,20 @@
  * so both `/openapi.json` and `/docs` stay in sync for frontend developers.
  */
 
-export const API_VERSION = "1.10.0";
+export const API_VERSION = "1.11.0";
 
 export const API_CHANGELOG = [
+  {
+    version: "1.11.0",
+    date: "2026-12-15",
+    summary: "문제 2분류(필수 문제: essential / 누구나 문제: anyone) 도입 및 사용자 누구나 문제 등록 API(POST /api/questions) 추가",
+    changes: [
+      "모든 문항에 category('essential' | 'anyone'), categoryLabel('필수 문제' | '누구나 문제'), authorKey 필드 추가 (기존 D1 테이블 자동 ALTER MIGRATION 지원)",
+      "POST /api/questions 엔드포인트 추가 (일반 사용자가 '누구나 문제'를 직접 등록, category는 서버에서 'anyone'으로 고정)",
+      "GET /api/db/questions 및 GET /api/admin/questions/stats 에 ?category=essential|anyone|all 필터 지원 및 categoryCounts 요약 추가",
+      "PATCH / PUT /api/admin/questions/{id} 를 통해 관리자가 '누구나 문제'를 검토 후 '필수 문제'로 승격 가능",
+    ],
+  },
   {
     version: "1.10.0",
     date: "2026-12-15",
@@ -174,8 +185,20 @@ export function getOpenApiSpec(serverOrigin = "") {
           operationId: "getQuizQuestionsFromDb",
           summary: "퀴즈 문제은행 조회 (D1 SQLite DB 기반)",
           description:
-            "Cloudflare D1 `questions` 테이블에서 문제를 실시간 조회합니다(`ORDER BY no ASC`). `?day=1..365&limit=5` 쿼리 파라미터로 해당 일차의 순환 문항을 조회할 수 있으며, `?includeStats=true`를 전달하면 각 문항과 보기 옆에 표시할 선택 카운트(`stats`)를 함께 반환합니다.",
+            "Cloudflare D1 `questions` 테이블에서 문제를 실시간 조회합니다(`ORDER BY no ASC`). `?category=essential`(필수 문제) 또는 `?category=anyone`(누구나 문제)로 분류별 필터링이 가능하며, `?day=1..365&limit=5` 및 `?includeStats=true` 옵션을 함께 조합할 수 있습니다.",
           parameters: [
+            {
+              name: "category",
+              in: "query",
+              required: false,
+              description: "문제 분류 필터: all(전체), essential(필수 문제 - 검증된 기본 문제), anyone(누구나 문제 - 사용자 등록 문제)",
+              schema: {
+                type: "string",
+                enum: ["all", "essential", "anyone"],
+                default: "all",
+                example: "essential",
+              },
+            },
             {
               name: "day",
               in: "query",
@@ -243,6 +266,9 @@ export function getOpenApiSpec(serverOrigin = "") {
                       {
                         id: "q_1",
                         no: 1,
+                        category: "essential",
+                        categoryLabel: "필수 문제",
+                        authorKey: "admin",
                         level: "하",
                         topic: "소유자 점유 · 말소기준권리",
                         q: "소유자 겸 채무자가 직접 거주 중인 주택 등기부 을구에 2022.04.12 근저당권, 갑구에 2023.09.01 임의경매개시결정 기입등기가 있다. 말소기준권리는?",
@@ -354,6 +380,101 @@ export function getOpenApiSpec(serverOrigin = "") {
                     error: "요청 처리 중 오류가 발생했습니다.",
                     detail: "Unexpected end of JSON input",
                   },
+                },
+              },
+            },
+          },
+        },
+      },
+      "/api/questions": {
+        post: {
+          tags: ["User"],
+          operationId: "createAnyoneQuestion",
+          summary: "사용자 '누구나 문제' 등록",
+          description:
+            "관리자 권한 없이 일반 사용자가 직접 '누구나 문제'를 등록할 수 있는 API입니다(별도 인증 토큰 불필요). 등록된 문항은 서버에서 자동으로 `category: \"anyone\"`(`categoryLabel: \"누구나 문제\"`)과 순차 `id`/`no`를 부여해 저장하며, 사용자용 수정·삭제 API는 제공하지 않습니다.",
+          requestBody: {
+            required: true,
+            content: {
+              "application/json": {
+                schema: { $ref: "#/components/schemas/CreateAnyoneQuestionRequest" },
+                examples: {
+                  userSubmittedQuestion: {
+                    summary: "사용자가 '누구나 문제' 등록 예시",
+                    value: {
+                      userKey: "web-user-1024",
+                      level: "중",
+                      topic: "경매 실전 · 선순위 임차인",
+                      q: "배당요구를 하지 않은 대항력 있는 선순위 임차인의 보증금은 누가 부담하나요?",
+                      options: [
+                        "낙찰자(매수인)가 인수한다",
+                        "전 소유자가 계속 갚는다",
+                        "법원이 전액 배당한다",
+                        "자동 소멸한다",
+                      ],
+                      answer: 0,
+                      explain: "배당요구를 하지 않은 대항력 있는 선순위 임차인의 보증금은 매각으로 소멸하지 않고 낙찰자가 인수합니다.",
+                    },
+                  },
+                },
+              },
+            },
+          },
+          responses: {
+            201: {
+              description: "누구나 문제 등록 성공",
+              content: {
+                "application/json": {
+                  schema: { $ref: "#/components/schemas/CreateAnyoneQuestionResponse" },
+                  example: {
+                    ok: true,
+                    dataSource: "db",
+                    category: "anyone",
+                    categoryLabel: "누구나 문제",
+                    total: 61,
+                    question: {
+                      id: "q_61",
+                      no: 61,
+                      category: "anyone",
+                      categoryLabel: "누구나 문제",
+                      authorKey: "web-user-1024",
+                      level: "중",
+                      topic: "경매 실전 · 선순위 임차인",
+                      q: "배당요구를 하지 않은 대항력 있는 선순위 임차인의 보증금은 누가 부담하나요?",
+                      options: [
+                        "낙찰자(매수인)가 인수한다",
+                        "전 소유자가 계속 갚는다",
+                        "법원이 전액 배당한다",
+                        "자동 소멸한다",
+                      ],
+                      answer: 0,
+                      explain: "배당요구를 하지 않은 대항력 있는 선순위 임차인의 보증금은 매각으로 소멸하지 않고 낙찰자가 인수합니다.",
+                    },
+                  },
+                },
+              },
+            },
+            400: {
+              description: "필수 필드 누락 또는 보기/정답 인덱스 오류",
+              content: {
+                "application/json": {
+                  schema: { $ref: "#/components/schemas/ErrorResponse" },
+                },
+              },
+            },
+            409: {
+              description: "중복된 문항 ID 또는 번호(no)",
+              content: {
+                "application/json": {
+                  schema: { $ref: "#/components/schemas/ErrorResponse" },
+                },
+              },
+            },
+            500: {
+              description: "D1 바인딩 누락 또는 저장 오류",
+              content: {
+                "application/json": {
+                  schema: { $ref: "#/components/schemas/ErrorResponse" },
                 },
               },
             },
@@ -732,6 +853,18 @@ export function getOpenApiSpec(serverOrigin = "") {
             "D1 `questions` 테이블의 모든 문항(`ORDER BY no ASC`)과 `submissions` 테이블에 누적된 문항별·보기별 선택 횟수(`optionCounts`, `optionStats`)를 한 번에 조회합니다. 프론트엔드에서 문항 목록의 각 보기 옆에 선택 카운트를 표시하고 전체 통계를 시각화할 때 사용합니다.",
           parameters: [
             {
+              name: "category",
+              in: "query",
+              required: false,
+              description: "문제 분류 필터: all(전체), essential(필수 문제), anyone(누구나 문제)",
+              schema: {
+                type: "string",
+                enum: ["all", "essential", "anyone"],
+                default: "all",
+                example: "all",
+              },
+            },
+            {
               name: "source",
               in: "query",
               required: false,
@@ -774,12 +907,17 @@ export function getOpenApiSpec(serverOrigin = "") {
                   example: {
                     ok: true,
                     dataSource: "db",
+                    category: "all",
                     source: "all",
                     title: "365 퀴즈 주택 경매 권리분석 문제은행",
                     mode: "365-day-cyclic-bank",
                     total: 60,
                     summary: {
                       totalQuestions: 60,
+                      categoryCounts: {
+                        essential: 60,
+                        anyone: 0,
+                      },
                       answeredQuestions: 42,
                       totalSubmissions: 185,
                       correctCount: 132,
@@ -1002,7 +1140,18 @@ export function getOpenApiSpec(serverOrigin = "") {
         },
         QuestionItem: {
           type: "object",
-          required: ["id", "no", "level", "topic", "q", "options", "answer", "explain"],
+          required: [
+            "id",
+            "no",
+            "category",
+            "categoryLabel",
+            "level",
+            "topic",
+            "q",
+            "options",
+            "answer",
+            "explain",
+          ],
           properties: {
             id: {
               type: "string",
@@ -1013,6 +1162,23 @@ export function getOpenApiSpec(serverOrigin = "") {
               type: "integer",
               description: "문항 순번 (1 ~ 60)",
               example: 1,
+            },
+            category: {
+              type: "string",
+              enum: ["essential", "anyone"],
+              description: "문제 분류 코드 ('essential': 필수 문제, 'anyone': 누구나 문제)",
+              example: "essential",
+            },
+            categoryLabel: {
+              type: "string",
+              enum: ["필수 문제", "누구나 문제"],
+              description: "화면 표시용 문제 분류명 ('필수 문제' 또는 '누구나 문제')",
+              example: "필수 문제",
+            },
+            authorKey: {
+              type: "string",
+              description: "문항 등록자 식별 키 (기본 필수 문제는 'admin', 사용자 등록 문제는 userKey)",
+              example: "admin",
             },
             level: {
               type: "string",
@@ -1104,6 +1270,7 @@ export function getOpenApiSpec(serverOrigin = "") {
           type: "object",
           required: [
             "totalQuestions",
+            "categoryCounts",
             "answeredQuestions",
             "totalSubmissions",
             "correctCount",
@@ -1112,7 +1279,12 @@ export function getOpenApiSpec(serverOrigin = "") {
             "unmatchedQuestionSubmissions",
           ],
           properties: {
-            totalQuestions: { type: "integer", description: "DB에 등록된 전체 문항 수", example: 60 },
+            totalQuestions: { type: "integer", description: "조회된 전체 문항 수", example: 60 },
+            categoryCounts: {
+              type: "object",
+              description: "분류별 문항 수 ({ essential: 필수 문제 수, anyone: 누구나 문제 수 })",
+              example: { essential: 60, anyone: 5 },
+            },
             answeredQuestions: { type: "integer", description: "1건 이상 답변이 제출된 문항 수", example: 42 },
             totalSubmissions: { type: "integer", description: "전체 누적 답변 제출 수", example: 185 },
             correctCount: { type: "integer", description: "전체 정답 제출 수", example: 132 },
@@ -1127,14 +1299,16 @@ export function getOpenApiSpec(serverOrigin = "") {
         },
         QuestionsStatsResponse: {
           type: "object",
-          required: ["ok", "dataSource", "source", "title", "mode", "total", "summary", "questions"],
+          required: ["ok", "dataSource", "category", "source", "title", "mode", "total", "summary", "questions"],
           properties: {
             ok: { type: "boolean", description: "요청 성공 여부", example: true },
             dataSource: { type: "string", enum: ["db"], description: "데이터 출처 ('db')", example: "db" },
+            category: { type: "string", enum: ["all", "essential", "anyone"], description: "문제 분류 필터", example: "all" },
+            categoryLabel: { type: "string", description: "특정 분류 필터링 시 포함되는 분류명 ('필수 문제' | '누구나 문제')", example: "필수 문제" },
             source: { type: "string", enum: ["all", "web", "android"], description: "통계 필터 출처", example: "all" },
             title: { type: "string", description: "문제은행 제목", example: "365 퀴즈 주택 경매 권리분석 문제은행" },
             mode: { type: "string", description: "문제은행 순환 모드", example: "365-day-cyclic-bank" },
-            total: { type: "integer", description: "전체 DB 문항 수", example: 60 },
+            total: { type: "integer", description: "조회된 DB 문항 수", example: 60 },
             day: { type: "integer", description: "day 쿼리 전달 시 포함되는 일차 값", example: 1 },
             limit: { type: "integer", description: "day 또는 limit 쿼리 전달 시 포함되는 반환 문항 수", example: 5 },
             summary: { $ref: "#/components/schemas/QuestionsStatsSummary" },
@@ -1155,6 +1329,18 @@ export function getOpenApiSpec(serverOrigin = "") {
               enum: ["db"],
               description: "문제 데이터 출처 ('db': D1 questions 테이블)",
               example: "db",
+            },
+            category: {
+              type: "string",
+              enum: ["essential", "anyone"],
+              description: "category 필터 쿼리 전달 시 포함되는 분류 코드",
+              example: "essential",
+            },
+            categoryLabel: {
+              type: "string",
+              enum: ["필수 문제", "누구나 문제"],
+              description: "category 필터 쿼리 전달 시 포함되는 분류명",
+              example: "필수 문제",
             },
             source: {
               type: "string",
@@ -1197,10 +1383,79 @@ export function getOpenApiSpec(serverOrigin = "") {
             },
           },
         },
+        CreateAnyoneQuestionRequest: {
+          type: "object",
+          required: ["topic", "q", "options", "answer"],
+          properties: {
+            userKey: {
+              type: "string",
+              default: "anonymous",
+              description: "등록 사용자 식별 키 (별칭: authorKey, user_key, author_key)",
+              example: "web-user-1024",
+            },
+            level: {
+              type: "string",
+              default: "중",
+              description: "문항 난이도 (예: 상, 중, 하). 생략 시 '중'으로 저장",
+              example: "중",
+            },
+            topic: {
+              type: "string",
+              description: "권리분석 세부 주제",
+              example: "경매 실전 · 선순위 임차인",
+            },
+            q: {
+              type: "string",
+              description: "퀴즈 문제 본문",
+              example: "배당요구를 하지 않은 대항력 있는 선순위 임차인의 보증금은 누가 부담하나요?",
+            },
+            options: {
+              type: "array",
+              description: "비어 있지 않은 보기 문자열 배열 (최소 2개 이상)",
+              example: ["낙찰자가 인수한다", "전 소유자가 갚는다", "법원이 배당한다", "자동 소멸한다"],
+            },
+            answer: {
+              type: "integer",
+              description: "정답 보기 인덱스 (0 ~ options.length - 1)",
+              example: 0,
+            },
+            explain: {
+              type: "string",
+              default: "",
+              description: "정답 해설 (선택)",
+              example: "배당요구를 하지 않은 선순위 임차인의 보증금은 낙찰자가 인수합니다.",
+            },
+          },
+        },
+        CreateAnyoneQuestionResponse: {
+          type: "object",
+          required: ["ok", "dataSource", "category", "categoryLabel", "total", "question"],
+          properties: {
+            ok: { type: "boolean", description: "등록 성공 여부", example: true },
+            dataSource: { type: "string", enum: ["db"], description: "데이터 출처 ('db')", example: "db" },
+            category: { type: "string", enum: ["anyone"], description: "문제 분류 코드 ('anyone')", example: "anyone" },
+            categoryLabel: { type: "string", enum: ["누구나 문제"], description: "문제 분류명 ('누구나 문제')", example: "누구나 문제" },
+            total: { type: "integer", description: "등록 후 DB 전체 문항 수", example: 61 },
+            question: { $ref: "#/components/schemas/QuestionItem" },
+          },
+        },
         CreateQuestionRequest: {
           type: "object",
           required: ["topic", "q", "options", "answer"],
           properties: {
+            category: {
+              type: "string",
+              enum: ["essential", "anyone"],
+              default: "essential",
+              description: "문제 분류 ('essential': 필수 문제, 'anyone': 누구나 문제). 생략 시 'essential'로 저장",
+              example: "essential",
+            },
+            authorKey: {
+              type: "string",
+              default: "admin",
+              description: "등록자 식별 키 (선택, 생략 시 'admin')",
+              example: "admin",
+            },
             level: {
               type: "string",
               default: "중",
@@ -1258,6 +1513,13 @@ export function getOpenApiSpec(serverOrigin = "") {
         UpdateQuestionRequest: {
           type: "object",
           properties: {
+            category: {
+              type: "string",
+              enum: ["essential", "anyone"],
+              description: "변경할 문제 분류 ('essential': 필수 문제, 'anyone': 누구나 문제). '누구나 문제'를 '필수 문제'로 승격할 때 사용",
+              example: "essential",
+            },
+            authorKey: { type: "string", description: "변경할 작성자 키", example: "admin" },
             level: { type: "string", description: "수정할 난이도", example: "중" },
             topic: { type: "string", description: "수정할 주제", example: "말소기준권리" },
             q: { type: "string", description: "수정할 문제 본문", example: "수정된 질문 내용" },
