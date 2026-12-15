@@ -148,3 +148,197 @@ export async function getQuestionsFromDb(db) {
     };
   });
 }
+
+export async function insertQuestionToDb(db, input) {
+  await ensureQuestionsSchema(db);
+
+  const maxRow = await db.prepare("SELECT COALESCE(MAX(no), 0) AS maxNo FROM questions").first();
+  const nextNo = input.no !== null ? input.no : Number(maxRow?.maxNo ?? 0) + 1;
+
+  let nextId = input.id;
+  if (!nextId) {
+    let candidateNo = nextNo;
+    while (true) {
+      const candidateId = `q_${candidateNo}`;
+      const existing = await db
+        .prepare("SELECT id FROM questions WHERE id = ?1")
+        .bind(candidateId)
+        .first();
+      if (!existing) {
+        nextId = candidateId;
+        break;
+      }
+      candidateNo += 1;
+    }
+  }
+
+  const duplicateCheck = await db
+    .prepare("SELECT id, no FROM questions WHERE id = ?1 OR no = ?2 LIMIT 1")
+    .bind(nextId, nextNo)
+    .first();
+
+  if (duplicateCheck) {
+    const err = new Error("이미 존재하는 문항 ID 또는 문항 번호(no)입니다.");
+    err.status = 409;
+    throw err;
+  }
+
+  await db
+    .prepare(
+      `INSERT INTO questions (id, no, level, topic, q, options, answer, explain, created_at, updated_at)
+       VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, datetime('now'), datetime('now'))`
+    )
+    .bind(
+      nextId,
+      nextNo,
+      input.level,
+      input.topic,
+      input.q,
+      JSON.stringify(input.options),
+      input.answer,
+      input.explain
+    )
+    .run();
+
+  const countRow = await db.prepare("SELECT COUNT(*) AS count FROM questions").first();
+
+  return {
+    total: Number(countRow?.count ?? 0),
+    question: {
+      id: nextId,
+      no: nextNo,
+      level: input.level,
+      topic: input.topic,
+      q: input.q,
+      options: input.options,
+      answer: input.answer,
+      explain: input.explain,
+    },
+  };
+}
+
+export async function updateQuestionInDb(db, id, patch) {
+  await ensureQuestionsSchema(db);
+
+  const existing = await db
+    .prepare(
+      "SELECT id, no, level, topic, q, options, answer, explain FROM questions WHERE id = ?1"
+    )
+    .bind(id)
+    .first();
+
+  if (!existing) {
+    const err = new Error("수정할 문항을 찾을 수 없습니다.");
+    err.status = 404;
+    throw err;
+  }
+
+  let existingOptions = [];
+  try {
+    const parsed = JSON.parse(existing.options);
+    existingOptions = Array.isArray(parsed) ? parsed : [];
+  } catch {
+    existingOptions = [];
+  }
+
+  const nextNo = patch.no !== undefined ? patch.no : Number(existing.no);
+  const nextLevel = patch.level !== undefined ? patch.level : existing.level;
+  const nextTopic = patch.topic !== undefined ? patch.topic : existing.topic;
+  const nextQ = patch.q !== undefined ? patch.q : existing.q;
+  const nextOptions = patch.options !== undefined ? patch.options : existingOptions;
+  const nextAnswer = patch.answer !== undefined ? patch.answer : Number(existing.answer);
+  const nextExplain = patch.explain !== undefined ? patch.explain : existing.explain;
+
+  if (!Number.isInteger(nextAnswer) || nextAnswer < 0 || nextAnswer >= nextOptions.length) {
+    const err = new Error(
+      `answer는 0 이상 ${nextOptions.length - 1} 이하의 정수 인덱스여야 합니다.`
+    );
+    err.status = 400;
+    throw err;
+  }
+
+  if (nextNo !== Number(existing.no)) {
+    const conflict = await db
+      .prepare("SELECT id FROM questions WHERE no = ?1 AND id != ?2 LIMIT 1")
+      .bind(nextNo, id)
+      .first();
+    if (conflict) {
+      const err = new Error("이미 사용 중인 문항 번호(no)입니다.");
+      err.status = 409;
+      throw err;
+    }
+  }
+
+  await db
+    .prepare(
+      `UPDATE questions
+       SET no = ?1, level = ?2, topic = ?3, q = ?4, options = ?5, answer = ?6, explain = ?7, updated_at = datetime('now')
+       WHERE id = ?8`
+    )
+    .bind(
+      nextNo,
+      nextLevel,
+      nextTopic,
+      nextQ,
+      JSON.stringify(nextOptions),
+      nextAnswer,
+      nextExplain,
+      id
+    )
+    .run();
+
+  return {
+    id,
+    no: nextNo,
+    level: nextLevel,
+    topic: nextTopic,
+    q: nextQ,
+    options: nextOptions,
+    answer: nextAnswer,
+    explain: nextExplain,
+  };
+}
+
+export async function resetQuestionsInDb(db, defaultQuestions, options = {}) {
+  const { reseed = true } = options;
+  await ensureQuestionsSchema(db, { force: true });
+
+  const beforeRow = await db.prepare("SELECT COUNT(*) AS count FROM questions").first();
+  const deletedCount = Number(beforeRow?.count ?? 0);
+
+  const statements = [db.prepare("DELETE FROM questions")];
+
+  if (reseed && Array.isArray(defaultQuestions) && defaultQuestions.length > 0) {
+    const insertSql = `
+      INSERT INTO questions (id, no, level, topic, q, options, answer, explain, created_at, updated_at)
+      VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, datetime('now'), datetime('now'))
+    `;
+    for (const item of defaultQuestions) {
+      statements.push(
+        db
+          .prepare(insertSql)
+          .bind(
+            item.id,
+            item.no,
+            String(item.level ?? ""),
+            String(item.topic ?? ""),
+            String(item.q ?? ""),
+            JSON.stringify(Array.isArray(item.options) ? item.options : []),
+            Number(item.answer ?? 0),
+            String(item.explain ?? "")
+          )
+      );
+    }
+  }
+
+  await db.batch(statements);
+
+  const afterRow = await db.prepare("SELECT COUNT(*) AS count FROM questions").first();
+
+  return {
+    deletedCount,
+    reseeded: Boolean(reseed),
+    restoredCount: reseed && Array.isArray(defaultQuestions) ? defaultQuestions.length : 0,
+    total: Number(afterRow?.count ?? 0),
+  };
+}

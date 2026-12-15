@@ -4,13 +4,16 @@ import {
   ensureQuestionsSchema,
   getQuestionsFromDb,
   getQuestionsSchemaStatus,
+  insertQuestionToDb,
+  resetQuestionsInDb,
   seedQuestionsToDb,
+  updateQuestionInDb,
 } from "./db.js";
 import questionBank from "./question.json" with { type: "json" };
 
 const CORS_HEADERS = {
   "Access-Control-Allow-Origin": "*",
-  "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
+  "Access-Control-Allow-Methods": "GET, POST, PUT, PATCH, OPTIONS",
   "Access-Control-Allow-Headers": "Content-Type, Authorization, X-Admin-Token",
 };
 
@@ -116,6 +119,128 @@ function buildQuestionsResponse(allItems, dataSource, dayNum, limitNum) {
   return payload;
 }
 
+function validateCreateQuestionBody(body) {
+  if (!body || typeof body !== "object" || Array.isArray(body)) {
+    return { error: "JSON 객체 형식의 요청 본문이 필요합니다." };
+  }
+
+  const topic = String(body.topic ?? "").trim();
+  const q = String(body.q ?? "").trim();
+  const level = String(body.level ?? "중").trim() || "중";
+  const explain = String(body.explain ?? "").trim();
+
+  if (!topic) {
+    return { error: "topic(주제) 값이 필요합니다." };
+  }
+  if (!q) {
+    return { error: "q(문제 본문) 값이 필요합니다." };
+  }
+
+  if (!Array.isArray(body.options)) {
+    return { error: "options는 최소 2개 이상의 보기 문자열 배열이어야 합니다." };
+  }
+  const options = body.options.map((opt) => String(opt ?? "").trim()).filter(Boolean);
+  if (options.length < 2) {
+    return { error: "options는 비어 있지 않은 보기 2개 이상이 필요합니다." };
+  }
+
+  const answer = Number(body.answer);
+  if (!Number.isInteger(answer) || answer < 0 || answer >= options.length) {
+    return {
+      error: `answer는 0 이상 ${options.length - 1} 이하의 정수 인덱스여야 합니다.`,
+    };
+  }
+
+  let no = null;
+  if (body.no !== undefined && body.no !== null && String(body.no).trim() !== "") {
+    const parsedNo = Number(body.no);
+    if (!Number.isInteger(parsedNo) || parsedNo < 1) {
+      return { error: "no는 1 이상의 정수여야 합니다." };
+    }
+    no = parsedNo;
+  }
+
+  let id = null;
+  if (body.id !== undefined && body.id !== null && String(body.id).trim() !== "") {
+    id = String(body.id).trim();
+  }
+
+  return {
+    data: { id, no, level, topic, q, options, answer, explain },
+  };
+}
+
+function validateUpdateQuestionBody(body) {
+  if (!body || typeof body !== "object" || Array.isArray(body)) {
+    return { error: "JSON 객체 형식의 요청 본문이 필요합니다." };
+  }
+
+  const patch = {};
+  let hasField = false;
+
+  if (body.level !== undefined) {
+    const level = String(body.level ?? "").trim();
+    if (!level) return { error: "level 값은 비어 있을 수 없습니다." };
+    patch.level = level;
+    hasField = true;
+  }
+
+  if (body.topic !== undefined) {
+    const topic = String(body.topic ?? "").trim();
+    if (!topic) return { error: "topic(주제) 값은 비어 있을 수 없습니다." };
+    patch.topic = topic;
+    hasField = true;
+  }
+
+  if (body.q !== undefined) {
+    const q = String(body.q ?? "").trim();
+    if (!q) return { error: "q(문제 본문) 값은 비어 있을 수 없습니다." };
+    patch.q = q;
+    hasField = true;
+  }
+
+  if (body.options !== undefined) {
+    if (!Array.isArray(body.options)) {
+      return { error: "options는 최소 2개 이상의 보기 문자열 배열이어야 합니다." };
+    }
+    const options = body.options.map((opt) => String(opt ?? "").trim()).filter(Boolean);
+    if (options.length < 2) {
+      return { error: "options는 비어 있지 않은 보기 2개 이상이 필요합니다." };
+    }
+    patch.options = options;
+    hasField = true;
+  }
+
+  if (body.answer !== undefined) {
+    const answer = Number(body.answer);
+    if (!Number.isInteger(answer) || answer < 0) {
+      return { error: "answer는 0 이상의 정수 인덱스여야 합니다." };
+    }
+    patch.answer = answer;
+    hasField = true;
+  }
+
+  if (body.explain !== undefined) {
+    patch.explain = String(body.explain ?? "").trim();
+    hasField = true;
+  }
+
+  if (body.no !== undefined) {
+    const parsedNo = Number(body.no);
+    if (!Number.isInteger(parsedNo) || parsedNo < 1) {
+      return { error: "no는 1 이상의 정수여야 합니다." };
+    }
+    patch.no = parsedNo;
+    hasField = true;
+  }
+
+  if (!hasField) {
+    return { error: "수정할 필드를 하나 이상 전달해야 합니다." };
+  }
+
+  return { data: patch };
+}
+
 export default {
   async fetch(request, env) {
     const url = new URL(request.url);
@@ -148,7 +273,16 @@ export default {
       return jsonResponse({ ok: true, service: "auction-quiz-api" });
     }
 
-    if (url.pathname === "/api/admin/schema-status" && request.method === "GET") {
+    if (url.pathname.startsWith("/api/admin/")) {
+      if (!isAdminAuthorized(request, env)) {
+        return jsonResponse(
+          {
+            ok: false,
+            error: "관리자 인증 토큰이 올바르지 않습니다.",
+          },
+          401
+        );
+      }
       if (!env.DB) {
         return jsonResponse(
           {
@@ -158,6 +292,9 @@ export default {
           500
         );
       }
+    }
+
+    if (url.pathname === "/api/admin/schema-status" && request.method === "GET") {
       try {
         const status = await getQuestionsSchemaStatus(env.DB);
         return jsonResponse({
@@ -177,24 +314,6 @@ export default {
     }
 
     if (url.pathname === "/api/admin/init-questions" && request.method === "POST") {
-      if (!isAdminAuthorized(request, env)) {
-        return jsonResponse(
-          {
-            ok: false,
-            error: "관리자 인증 토큰이 올바르지 않습니다.",
-          },
-          401
-        );
-      }
-      if (!env.DB) {
-        return jsonResponse(
-          {
-            ok: false,
-            error: "D1 바인딩(DB)이 연결되어 있지 않습니다.",
-          },
-          500
-        );
-      }
       try {
         let body = {};
         const rawText = await request.text();
@@ -266,6 +385,113 @@ export default {
             detail: err instanceof Error ? err.message : String(err),
           },
           500
+        );
+      }
+    }
+
+    if (url.pathname === "/api/admin/questions" && request.method === "POST") {
+      try {
+        const body = await request.json();
+        const validated = validateCreateQuestionBody(body);
+        if (validated.error) {
+          return jsonResponse({ ok: false, error: validated.error }, 400);
+        }
+
+        const created = await insertQuestionToDb(env.DB, validated.data);
+        return jsonResponse(
+          {
+            ok: true,
+            dataSource: "db",
+            total: created.total,
+            question: created.question,
+          },
+          201
+        );
+      } catch (err) {
+        const status = err && typeof err === "object" && err.status === 409 ? 409 : 500;
+        return jsonResponse(
+          {
+            ok: false,
+            error:
+              status === 409
+                ? err.message
+                : "문제를 DB에 저장하는 중 오류가 발생했습니다.",
+            ...(status === 500
+              ? { detail: err instanceof Error ? err.message : String(err) }
+              : {}),
+          },
+          status
+        );
+      }
+    }
+
+    if (url.pathname === "/api/admin/questions/reset" && request.method === "POST") {
+      try {
+        let body = {};
+        const rawText = await request.text();
+        if (rawText.trim()) {
+          body = JSON.parse(rawText);
+          if (!body || typeof body !== "object" || Array.isArray(body)) {
+            return jsonResponse(
+              { ok: false, error: "JSON 객체 형식의 요청 본문이 필요합니다." },
+              400
+            );
+          }
+        }
+        const reseed = body.reseed !== false;
+        const result = await resetQuestionsInDb(env.DB, ALL_QUESTIONS, { reseed });
+
+        return jsonResponse({
+          ok: true,
+          dataSource: "db",
+          ...result,
+        });
+      } catch (err) {
+        return jsonResponse(
+          {
+            ok: false,
+            error: "DB 문항 전체 초기화 중 오류가 발생했습니다.",
+            detail: err instanceof Error ? err.message : String(err),
+          },
+          500
+        );
+      }
+    }
+
+    const adminQuestionMatch = url.pathname.match(/^\/api\/admin\/questions\/([^/]+)$/);
+    if (adminQuestionMatch && (request.method === "PATCH" || request.method === "PUT")) {
+      const targetId = decodeURIComponent(adminQuestionMatch[1]).trim();
+      if (!targetId) {
+        return jsonResponse({ ok: false, error: "수정할 문항 ID가 필요합니다." }, 400);
+      }
+      try {
+        const body = await request.json();
+        const validated = validateUpdateQuestionBody(body);
+        if (validated.error) {
+          return jsonResponse({ ok: false, error: validated.error }, 400);
+        }
+
+        const updated = await updateQuestionInDb(env.DB, targetId, validated.data);
+        return jsonResponse({
+          ok: true,
+          dataSource: "db",
+          question: updated,
+        });
+      } catch (err) {
+        const status =
+          err && typeof err === "object" && typeof err.status === "number" ? err.status : 500;
+        return jsonResponse(
+          {
+            ok: false,
+            error:
+              status !== 500
+                ? err.message
+                : "문항을 수정하는 중 오류가 발생했습니다.",
+            ...(status === 500
+              ? { detail: err instanceof Error ? err.message : String(err) }
+              : {}),
+          },
+          status
         );
       }
     }

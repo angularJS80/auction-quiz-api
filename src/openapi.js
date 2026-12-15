@@ -4,9 +4,45 @@
  * so both `/openapi.json` and `/docs` stay in sync for frontend developers.
  */
 
-export const API_VERSION = "1.4.0";
+export const API_VERSION = "1.8.0";
 
 export const API_CHANGELOG = [
+  {
+    version: "1.8.0",
+    date: "2026-12-15",
+    summary: "사용자용 API(/api/*)와 관리자용 API(/api/admin/*) 경로 구조 정리",
+    changes: [
+      "문항 추가 API 경로 정리: POST /api/admin/questions",
+      "문항 수정 API 경로 정리: PATCH / PUT /api/admin/questions/{id}",
+      "전체 문항 초기화 API 경로 정리: POST /api/admin/questions/reset",
+      "사용자용 조회/제출 API(/api/questions, /api/db/questions, /api/submit)와 관리자용 API(/api/admin/*) 태그 및 경로 분리",
+    ],
+  },
+  {
+    version: "1.7.0",
+    date: "2026-12-15",
+    summary: "D1 DB 전체 문항 초기화 API(POST /api/db/questions/reset) 추가",
+    changes: [
+      "POST /api/db/questions/reset 엔드포인트 추가 (DB의 모든 문항을 삭제 후 기본 60문항 복구 또는 0건으로 비우기, submissions 테이블에는 영향 없음)",
+    ],
+  },
+  {
+    version: "1.6.0",
+    date: "2026-12-15",
+    summary: "D1 DB 문제 수정 API(PATCH / PUT /api/db/questions/{id}) 추가 및 CORS 메서드 확장",
+    changes: [
+      "PATCH /api/db/questions/{id} 및 PUT /api/db/questions/{id} 엔드포인트 추가 (질문, 보기, 정답, 해설, 난이도 등 부분/전체 수정)",
+      "CORS Access-Control-Allow-Methods에 PUT, PATCH 추가",
+    ],
+  },
+  {
+    version: "1.5.0",
+    date: "2026-12-15",
+    summary: "D1 DB 문제 추가 API(POST /api/db/questions) 추가",
+    changes: [
+      "POST /api/db/questions 엔드포인트 추가 (프론트엔드에서 새 문항 등록 시 D1 questions 테이블에 저장, id/no 자동 부여)",
+    ],
+  },
   {
     version: "1.4.0",
     date: "2026-12-15",
@@ -77,16 +113,16 @@ export function getOpenApiSpec(serverOrigin = "") {
     servers,
     tags: [
       {
-        name: "System",
-        description: "서비스 상태 및 API 명세 확인 엔드포인트",
-      },
-      {
-        name: "Quiz",
-        description: "퀴즈 문제 조회 및 풀이 결과 저장 엔드포인트",
+        name: "User",
+        description: "일반 사용자 클라이언트(웹/안드로이드)가 호출하는 문제 조회 및 답안 제출 API",
       },
       {
         name: "Admin",
-        description: "D1 SQLite 스키마 자동 초기화 및 테이블 상태 조회 엔드포인트",
+        description: "관리자 전용 문항 등록·수정·초기화 및 D1 스키마 관리 API (/api/admin/*)",
+      },
+      {
+        name: "System",
+        description: "서비스 상태 및 API 명세 확인 엔드포인트",
       },
     ],
     "x-changelog": API_CHANGELOG,
@@ -115,7 +151,7 @@ export function getOpenApiSpec(serverOrigin = "") {
       },
       "/api/questions": {
         get: {
-          tags: ["Quiz"],
+          tags: ["User"],
           operationId: "getQuizQuestionsFromJson",
           summary: "퀴즈 문제은행 조회 (JSON 파일 기반)",
           description:
@@ -200,7 +236,7 @@ export function getOpenApiSpec(serverOrigin = "") {
       },
       "/api/db/questions": {
         get: {
-          tags: ["Quiz"],
+          tags: ["User"],
           operationId: "getQuizQuestionsFromDb",
           summary: "퀴즈 문제은행 조회 (D1 SQLite DB 기반)",
           description:
@@ -289,7 +325,7 @@ export function getOpenApiSpec(serverOrigin = "") {
       },
       "/api/submit": {
         post: {
-          tags: ["Quiz"],
+          tags: ["User"],
           operationId: "submitQuizAnswer",
           summary: "퀴즈 답안 제출 저장",
           description:
@@ -361,6 +397,369 @@ export function getOpenApiSpec(serverOrigin = "") {
                     error: "요청 처리 중 오류가 발생했습니다.",
                     detail: "Unexpected end of JSON input",
                   },
+                },
+              },
+            },
+          },
+        },
+      },
+      "/api/admin/questions": {
+        post: {
+          tags: ["Admin"],
+          operationId: "createQuizQuestionInDb",
+          summary: "[관리자] 새 퀴즈 문항 추가 (D1 SQLite DB)",
+          description:
+            "관리자 화면에서 새로운 퀴즈 문항을 추가할 때 호출하는 API입니다. `id`와 `no`를 생략하면 현재 DB의 최대 번호 다음 값(`q_61`, `61` 등)을 자동 부여해 D1 `questions` 테이블에 저장합니다. (`ADMIN_TOKEN` 설정 시 관리자 인증 헤더 필요)",
+          requestBody: {
+            required: true,
+            content: {
+              "application/json": {
+                schema: { $ref: "#/components/schemas/CreateQuestionRequest" },
+                examples: {
+                  newQuestion: {
+                    summary: "새 문항 추가 예시",
+                    value: {
+                      level: "중",
+                      topic: "주택임대차보호법 · 최우선변제권",
+                      q: "소액임차인이 경매개시결정 등기 전에 대항요건을 갖춘 경우 배당요구 종기까지 유지해야 하는 요건은?",
+                      options: [
+                        "대항력(점유와 주민등록) 유지",
+                        "확정일자 재발급",
+                        "소유자 동의서 제출",
+                        "전세권 설정등기",
+                      ],
+                      answer: 0,
+                      explain:
+                        "소액임차인의 최우선변제권을 인정받으려면 경매개시결정 등기 전 대항요건을 갖추고 배당요구 종기까지 대항력을 유지해야 합니다.",
+                    },
+                  },
+                },
+              },
+            },
+          },
+          responses: {
+            201: {
+              description: "문항 추가 성공",
+              content: {
+                "application/json": {
+                  schema: { $ref: "#/components/schemas/CreateQuestionResponse" },
+                  example: {
+                    ok: true,
+                    dataSource: "db",
+                    total: 61,
+                    question: {
+                      id: "q_61",
+                      no: 61,
+                      level: "중",
+                      topic: "주택임대차보호법 · 최우선변제권",
+                      q: "소액임차인이 경매개시결정 등기 전에 대항요건을 갖춘 경우 배당요구 종기까지 유지해야 하는 요건은?",
+                      options: [
+                        "대항력(점유와 주민등록) 유지",
+                        "확정일자 재발급",
+                        "소유자 동의서 제출",
+                        "전세권 설정등기",
+                      ],
+                      answer: 0,
+                      explain:
+                        "소액임차인의 최우선변제권을 인정받으려면 경매개시결정 등기 전 대항요건을 갖추고 배당요구 종기까지 대항력을 유지해야 합니다.",
+                    },
+                  },
+                },
+              },
+            },
+            400: {
+              description: "필수 필드 누락 또는 보기/정답 인덱스 형식 오류",
+              content: {
+                "application/json": {
+                  schema: { $ref: "#/components/schemas/ErrorResponse" },
+                  example: {
+                    ok: false,
+                    error: "options는 비어 있지 않은 보기 2개 이상이 필요합니다.",
+                  },
+                },
+              },
+            },
+            401: {
+              description: "ADMIN_TOKEN 인증 실패",
+              content: {
+                "application/json": {
+                  schema: { $ref: "#/components/schemas/ErrorResponse" },
+                },
+              },
+            },
+            409: {
+              description: "중복된 문항 ID 또는 번호(no)",
+              content: {
+                "application/json": {
+                  schema: { $ref: "#/components/schemas/ErrorResponse" },
+                  example: {
+                    ok: false,
+                    error: "이미 존재하는 문항 ID 또는 문항 번호(no)입니다.",
+                  },
+                },
+              },
+            },
+            500: {
+              description: "D1 바인딩 누락 또는 저장 오류",
+              content: {
+                "application/json": {
+                  schema: { $ref: "#/components/schemas/ErrorResponse" },
+                },
+              },
+            },
+          },
+        },
+      },
+      "/api/admin/questions/{id}": {
+        patch: {
+          tags: ["Admin"],
+          operationId: "patchQuizQuestionInDb",
+          summary: "[관리자] 퀴즈 문항 부분 수정 (D1 SQLite DB)",
+          description:
+            "관리자가 잘못된 질문(`q`), 보기(`options`), 정답 인덱스(`answer`), 해설(`explain`), 주제(`topic`), 난이도(`level`) 중 수정이 필요한 필드만 전달해 D1 `questions` 테이블의 문항을 업데이트합니다.",
+          parameters: [
+            {
+              name: "id",
+              in: "path",
+              required: true,
+              description: "수정할 문항 ID (예: q_1)",
+              schema: {
+                type: "string",
+                example: "q_1",
+              },
+            },
+          ],
+          requestBody: {
+            required: true,
+            content: {
+              "application/json": {
+                schema: { $ref: "#/components/schemas/UpdateQuestionRequest" },
+                examples: {
+                  fixQuestionAndAnswer: {
+                    summary: "질문 및 정답 수정 예시",
+                    value: {
+                      q: "수정된 퀴즈 질문 내용입니다.",
+                      answer: 1,
+                      explain: "수정된 정답 해설입니다.",
+                    },
+                  },
+                },
+              },
+            },
+          },
+          responses: {
+            200: {
+              description: "문항 수정 성공",
+              content: {
+                "application/json": {
+                  schema: { $ref: "#/components/schemas/UpdateQuestionResponse" },
+                  example: {
+                    ok: true,
+                    dataSource: "db",
+                    question: {
+                      id: "q_1",
+                      no: 1,
+                      level: "하",
+                      topic: "소유자 점유 · 말소기준권리",
+                      q: "수정된 퀴즈 질문 내용입니다.",
+                      options: [
+                        "2022.04.12 근저당권",
+                        "2023.09.01 임의경매개시결정",
+                        "소유자 전입일",
+                        "말소기준권리 없음",
+                      ],
+                      answer: 1,
+                      explain: "수정된 정답 해설입니다.",
+                    },
+                  },
+                },
+              },
+            },
+            400: {
+              description: "유효하지 않은 수정 값 또는 정답 인덱스 범위 초과",
+              content: {
+                "application/json": {
+                  schema: { $ref: "#/components/schemas/ErrorResponse" },
+                },
+              },
+            },
+            401: {
+              description: "ADMIN_TOKEN 인증 실패",
+              content: {
+                "application/json": {
+                  schema: { $ref: "#/components/schemas/ErrorResponse" },
+                },
+              },
+            },
+            404: {
+              description: "해당 ID의 문항이 DB에 존재하지 않음",
+              content: {
+                "application/json": {
+                  schema: { $ref: "#/components/schemas/ErrorResponse" },
+                  example: {
+                    ok: false,
+                    error: "수정할 문항을 찾을 수 없습니다.",
+                  },
+                },
+              },
+            },
+            409: {
+              description: "변경하려는 문항 번호(no)가 다른 문항과 중복됨",
+              content: {
+                "application/json": {
+                  schema: { $ref: "#/components/schemas/ErrorResponse" },
+                },
+              },
+            },
+          },
+        },
+        put: {
+          tags: ["Admin"],
+          operationId: "putQuizQuestionInDb",
+          summary: "[관리자] 퀴즈 문항 수정 (PUT 지원)",
+          description:
+            "`PATCH /api/admin/questions/{id}` 와 동일하게 문항을 수정하며, `PUT` 메서드를 사용하는 관리자 클라이언트 호환을 위해 함께 제공합니다.",
+          parameters: [
+            {
+              name: "id",
+              in: "path",
+              required: true,
+              description: "수정할 문항 ID (예: q_1)",
+              schema: {
+                type: "string",
+                example: "q_1",
+              },
+            },
+          ],
+          requestBody: {
+            required: true,
+            content: {
+              "application/json": {
+                schema: { $ref: "#/components/schemas/UpdateQuestionRequest" },
+                examples: {
+                  fullUpdate: {
+                    summary: "문항 전체 수정 예시",
+                    value: {
+                      level: "중",
+                      topic: "소유자 점유 · 말소기준권리",
+                      q: "수정된 퀴즈 질문 내용입니다.",
+                      options: [
+                        "2022.04.12 근저당권",
+                        "2023.09.01 임의경매개시결정",
+                        "소유자 전입일",
+                        "말소기준권리 없음",
+                      ],
+                      answer: 0,
+                      explain: "수정된 정답 해설입니다.",
+                    },
+                  },
+                },
+              },
+            },
+          },
+          responses: {
+            200: {
+              description: "문항 수정 성공",
+              content: {
+                "application/json": {
+                  schema: { $ref: "#/components/schemas/UpdateQuestionResponse" },
+                },
+              },
+            },
+            400: {
+              description: "유효하지 않은 수정 값",
+              content: {
+                "application/json": {
+                  schema: { $ref: "#/components/schemas/ErrorResponse" },
+                },
+              },
+            },
+            401: {
+              description: "ADMIN_TOKEN 인증 실패",
+              content: {
+                "application/json": {
+                  schema: { $ref: "#/components/schemas/ErrorResponse" },
+                },
+              },
+            },
+            404: {
+              description: "해당 ID의 문항이 DB에 존재하지 않음",
+              content: {
+                "application/json": {
+                  schema: { $ref: "#/components/schemas/ErrorResponse" },
+                },
+              },
+            },
+          },
+        },
+      },
+      "/api/admin/questions/reset": {
+        post: {
+          tags: ["Admin"],
+          operationId: "resetQuizQuestionsInDb",
+          summary: "[관리자] DB 전체 문항 초기화",
+          description:
+            "DB에 추가/수정된 문항 데이터에 오류가 발생했을 때 `questions` 테이블의 모든 문항을 한 번의 트랜잭션으로 초기화합니다(`submissions` 제출 이력은 건드리지 않음). 기본값(`reseed: true`)은 전체 삭제 후 `src/question.json` 원본 60문항을 복구하며, `reseed: false`를 전달하면 테이블을 0건으로 비웁니다.",
+          requestBody: {
+            required: false,
+            content: {
+              "application/json": {
+                schema: { $ref: "#/components/schemas/ResetQuestionsRequest" },
+                examples: {
+                  restoreDefault: {
+                    summary: "원본 60문항으로 복구 초기화",
+                    value: {
+                      reseed: true,
+                    },
+                  },
+                  truncateOnly: {
+                    summary: "DB 문항 전체 비우기 (0건)",
+                    value: {
+                      reseed: false,
+                    },
+                  },
+                },
+              },
+            },
+          },
+          responses: {
+            200: {
+              description: "DB 문항 초기화 성공",
+              content: {
+                "application/json": {
+                  schema: { $ref: "#/components/schemas/ResetQuestionsResponse" },
+                  example: {
+                    ok: true,
+                    dataSource: "db",
+                    deletedCount: 62,
+                    reseeded: true,
+                    restoredCount: 60,
+                    total: 60,
+                  },
+                },
+              },
+            },
+            400: {
+              description: "잘못된 JSON 요청 본문 형식",
+              content: {
+                "application/json": {
+                  schema: { $ref: "#/components/schemas/ErrorResponse" },
+                },
+              },
+            },
+            401: {
+              description: "ADMIN_TOKEN 인증 실패",
+              content: {
+                "application/json": {
+                  schema: { $ref: "#/components/schemas/ErrorResponse" },
+                },
+              },
+            },
+            500: {
+              description: "D1 바인딩 누락 또는 초기화 오류",
+              content: {
+                "application/json": {
+                  schema: { $ref: "#/components/schemas/ErrorResponse" },
                 },
               },
             },
@@ -614,6 +1013,116 @@ export function getOpenApiSpec(serverOrigin = "") {
               type: "array",
               description: "조회된 문항 목록 (QuestionItem[])",
             },
+          },
+        },
+        CreateQuestionRequest: {
+          type: "object",
+          required: ["topic", "q", "options", "answer"],
+          properties: {
+            level: {
+              type: "string",
+              default: "중",
+              description: "문항 난이도 (예: 상, 중, 하). 생략 시 '중'으로 저장",
+              example: "중",
+            },
+            topic: {
+              type: "string",
+              description: "권리분석 세부 주제",
+              example: "주택임대차보호법 · 최우선변제권",
+            },
+            q: {
+              type: "string",
+              description: "퀴즈 문제 본문",
+              example: "소액임차인이 배당요구 종기까지 유지해야 하는 요건은?",
+            },
+            options: {
+              type: "array",
+              description: "비어 있지 않은 보기 문자열 배열 (최소 2개 이상)",
+              example: ["대항력 유지", "확정일자 재발급", "소유자 동의서", "전세권 등기"],
+            },
+            answer: {
+              type: "integer",
+              description: "정답 보기 인덱스 (0 ~ options.length - 1)",
+              example: 0,
+            },
+            explain: {
+              type: "string",
+              default: "",
+              description: "정답 해설 (선택)",
+              example: "배당요구 종기까지 대항력(점유+주민등록)을 유지해야 합니다.",
+            },
+            no: {
+              type: "integer",
+              description: "문항 순번 (선택, 생략 시 현재 최대값 + 1 자동 부여)",
+              example: 61,
+            },
+            id: {
+              type: "string",
+              description: "문항 ID (선택, 생략 시 q_{no} 자동 부여)",
+              example: "q_61",
+            },
+          },
+        },
+        CreateQuestionResponse: {
+          type: "object",
+          required: ["ok", "dataSource", "total", "question"],
+          properties: {
+            ok: { type: "boolean", description: "저장 성공 여부", example: true },
+            dataSource: { type: "string", enum: ["db"], description: "데이터 출처 ('db')", example: "db" },
+            total: { type: "integer", description: "추가 후 DB 전체 문항 수", example: 61 },
+            question: { $ref: "#/components/schemas/QuestionItem" },
+          },
+        },
+        UpdateQuestionRequest: {
+          type: "object",
+          properties: {
+            level: { type: "string", description: "수정할 난이도", example: "중" },
+            topic: { type: "string", description: "수정할 주제", example: "말소기준권리" },
+            q: { type: "string", description: "수정할 문제 본문", example: "수정된 질문 내용" },
+            options: {
+              type: "array",
+              description: "수정할 보기 배열 (최소 2개 이상)",
+              example: ["보기1", "보기2", "보기3", "보기4"],
+            },
+            answer: {
+              type: "integer",
+              description: "수정할 정답 인덱스 (0 ~ options.length - 1)",
+              example: 1,
+            },
+            explain: { type: "string", description: "수정할 해설", example: "수정된 해설" },
+            no: { type: "integer", description: "변경할 문항 순번", example: 1 },
+          },
+        },
+        UpdateQuestionResponse: {
+          type: "object",
+          required: ["ok", "dataSource", "question"],
+          properties: {
+            ok: { type: "boolean", description: "수정 성공 여부", example: true },
+            dataSource: { type: "string", enum: ["db"], description: "데이터 출처 ('db')", example: "db" },
+            question: { $ref: "#/components/schemas/QuestionItem" },
+          },
+        },
+        ResetQuestionsRequest: {
+          type: "object",
+          properties: {
+            reseed: {
+              type: "boolean",
+              default: true,
+              description: "true(기본값)면 전체 삭제 후 원본 60문항 복구, false면 0건으로 비움",
+              example: true,
+            },
+          },
+        },
+        ResetQuestionsResponse: {
+          type: "object",
+          required: ["ok", "dataSource", "deletedCount", "reseeded", "restoredCount", "total"],
+          properties: {
+            ok: { type: "boolean", description: "초기화 성공 여부", example: true },
+            dataSource: { type: "string", enum: ["db"], description: "데이터 출처 ('db')", example: "db" },
+            deletedCount: { type: "integer", description: "초기화 직전 삭제된 기존 DB 문항 수", example: 62 },
+            reseeded: { type: "boolean", description: "원본 60문항 복구 여부", example: true },
+            restoredCount: { type: "integer", description: "복구 삽입된 문항 수", example: 60 },
+            total: { type: "integer", description: "초기화 완료 후 DB에 남아 있는 전체 문항 수", example: 60 },
           },
         },
         SubmitRequest: {

@@ -274,6 +274,12 @@ export function renderDocsHtml(spec) {
         background: var(--post-bg);
       }
 
+      .method-PATCH,
+      .method-PUT {
+        color: #b45309;
+        background: #fffbeb;
+      }
+
       .sidebar-path {
         font-family: var(--font-mono);
         font-size: 12px;
@@ -748,10 +754,7 @@ export function renderDocsHtml(spec) {
           </ul>
         </div>
 
-        <div class="sidebar-group">
-          <p class="sidebar-heading">엔드포인트</p>
-          <ul class="sidebar-list" id="sidebarEndpoints"></ul>
-        </div>
+        <div id="sidebarEndpointGroups"></div>
 
         <div class="sidebar-group">
           <p class="sidebar-heading">데이터 스키마</p>
@@ -940,18 +943,42 @@ export function renderDocsHtml(spec) {
 
         function renderSidebar(filterText) {
           const q = (filterText || "").trim().toLowerCase();
-          const epList = document.getElementById("sidebarEndpoints");
-          epList.innerHTML = "";
-          endpoints
-            .filter(function (ep) {
-              return (
-                !q ||
-                ep.path.toLowerCase().includes(q) ||
-                (ep.op.summary || "").toLowerCase().includes(q) ||
-                ep.method.toLowerCase().includes(q)
-              );
-            })
-            .forEach(function (ep) {
+          const groupsEl = document.getElementById("sidebarEndpointGroups");
+          groupsEl.innerHTML = "";
+
+          const filtered = endpoints.filter(function (ep) {
+            return (
+              !q ||
+              ep.path.toLowerCase().includes(q) ||
+              (ep.op.summary || "").toLowerCase().includes(q) ||
+              ep.method.toLowerCase().includes(q)
+            );
+          });
+
+          const tagOrder = ["User", "Admin", "System"];
+          const tagLabels = {
+            User: "사용자 API (/api/*)",
+            Admin: "관리자 API (/api/admin/*)",
+            System: "시스템 · 명세",
+          };
+
+          tagOrder.forEach(function (tagName) {
+            const items = filtered.filter(function (ep) {
+              const tags = ep.op.tags || [];
+              return tags.indexOf(tagName) !== -1;
+            });
+            if (!items.length) return;
+
+            const groupDiv = document.createElement("div");
+            groupDiv.className = "sidebar-group";
+            const heading = document.createElement("p");
+            heading.className = "sidebar-heading";
+            heading.textContent = tagLabels[tagName] || tagName;
+            groupDiv.appendChild(heading);
+
+            const ul = document.createElement("ul");
+            ul.className = "sidebar-list";
+            items.forEach(function (ep) {
               const li = document.createElement("li");
               li.innerHTML =
                 '<a class="sidebar-link" href="#' +
@@ -966,8 +993,11 @@ export function renderDocsHtml(spec) {
                 escapeHtml(ep.path) +
                 "</span>" +
                 "</a>";
-              epList.appendChild(li);
+              ul.appendChild(li);
             });
+            groupDiv.appendChild(ul);
+            groupsEl.appendChild(groupDiv);
+          });
 
           const schemaList = document.getElementById("sidebarSchemas");
           schemaList.innerHTML = "";
@@ -1029,7 +1059,35 @@ export function renderDocsHtml(spec) {
               escapeHtml(ep.op.description || "") +
               "</p>";
 
-            // Query parameters table
+            // Path & Query parameters tables
+            const pathParams = (ep.op.parameters || []).filter(function (p) {
+              return p.in === "path";
+            });
+            if (pathParams.length) {
+              html += '<div class="sub-heading">경로 파라미터 (Path Parameters)</div>';
+              html +=
+                '<div class="table-wrap"><table><thead><tr>' +
+                "<th>파라미터명</th><th>타입</th><th>필수</th><th>설명</th>" +
+                "</tr></thead><tbody>";
+              pathParams.forEach(function (param) {
+                const pSchema = param.schema || {};
+                html +=
+                  "<tr>" +
+                  '<td class="field-name">' +
+                  escapeHtml(param.name) +
+                  "</td>" +
+                  '<td class="field-type">' +
+                  escapeHtml(formatType(pSchema)) +
+                  "</td>" +
+                  '<td class="req-yes">필수</td>' +
+                  "<td>" +
+                  escapeHtml(param.description || "") +
+                  "</td>" +
+                  "</tr>";
+              });
+              html += "</tbody></table></div>";
+            }
+
             const queryParams = (ep.op.parameters || []).filter(function (p) {
               return p.in === "query";
             });
@@ -1158,6 +1216,37 @@ export function renderDocsHtml(spec) {
               '">요청 보내기</button>' +
               "</div></div>";
 
+            if (pathParams.length) {
+              html += '<div class="query-grid">';
+              pathParams.forEach(function (param) {
+                const ex = param.schema && param.schema.example !== undefined ? String(param.schema.example) : "";
+                html +=
+                  '<div class="query-field">' +
+                  '<label for="' +
+                  ep.id +
+                  "-p-" +
+                  escapeHtml(param.name) +
+                  '">{' +
+                  escapeHtml(param.name) +
+                  "}</label>" +
+                  '<input id="' +
+                  ep.id +
+                  "-p-" +
+                  escapeHtml(param.name) +
+                  '" type="text" value="' +
+                  escapeHtml(ex) +
+                  '" placeholder="예: ' +
+                  escapeHtml(ex) +
+                  '" data-path-for="' +
+                  ep.id +
+                  '" data-path-name="' +
+                  escapeHtml(param.name) +
+                  '" />' +
+                  "</div>";
+              });
+              html += "</div>";
+            }
+
             if (ep.method === "GET" && queryParams.length) {
               html += '<div class="query-grid">';
               queryParams.forEach(function (param) {
@@ -1187,7 +1276,7 @@ export function renderDocsHtml(spec) {
               html += "</div>";
             }
 
-            if (ep.method === "POST") {
+            if (ep.method === "POST" || ep.method === "PUT" || ep.method === "PATCH") {
               html +=
                 '<textarea class="code-input" aria-label="요청 JSON 입력" data-input-for="' +
                 ep.id +
@@ -1283,6 +1372,11 @@ export function renderDocsHtml(spec) {
               outputEl.textContent = "";
 
               let requestUrl = ep.path;
+              block.querySelectorAll('[data-path-for="' + ep.id + '"]').forEach(function (inputEl) {
+                const pName = inputEl.getAttribute("data-path-name");
+                const pVal = encodeURIComponent(inputEl.value.trim());
+                requestUrl = requestUrl.replace("{" + pName + "}", pVal);
+              });
               if (ep.method === "GET") {
                 const qs = new URLSearchParams();
                 block.querySelectorAll('[data-query-for="' + ep.id + '"]').forEach(function (inputEl) {
@@ -1297,7 +1391,7 @@ export function renderDocsHtml(spec) {
               }
 
               const fetchOpts = { method: ep.method, headers: {} };
-              if (ep.method === "POST" && textarea) {
+              if ((ep.method === "POST" || ep.method === "PUT" || ep.method === "PATCH") && textarea) {
                 fetchOpts.headers["Content-Type"] = "application/json";
                 fetchOpts.body = textarea.value;
               }
