@@ -1,0 +1,8 @@
+name = "auction-quiz-api"
+main = "src/index.js"
+compatibility_date = "2026-04-01"
+
+[[d1_databases]]
+binding = "DB"
+database_name = "auction-quiz-app"
+database_id = "ac1e3cc0-cfdc-4ae5-91b3-a60fa327f7cd"

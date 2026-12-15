@@ -1,0 +1,14 @@
+{
+  "name": "auction-quiz-api",
+  "private": true,
+  "version": "0.1.0",
+  "scripts": {
+    "dev": "wrangler dev --port 3000 --ip 0.0.0.0",
+    "build": "wrangler deploy --dry-run --outdir dist",
+    "lint": "node --check src/index.js",
+    "deploy": "wrangler deploy"
+  },
+  "devDependencies": {
+    "wrangler": "^4.0.0"
+  }
+}
