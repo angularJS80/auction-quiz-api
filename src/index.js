@@ -1,11 +1,22 @@
 import { getOpenApiSpec } from "./openapi.js";
 import { renderDocsHtml } from "./docsPage.js";
+import questionBank from "./question.json" with { type: "json" };
 
 const CORS_HEADERS = {
   "Access-Control-Allow-Origin": "*",
   "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
   "Access-Control-Allow-Headers": "Content-Type",
 };
+
+const BANK_TITLE = questionBank.title || "365 퀴즈 · 주택 경매 권리분석 문제은행";
+const BANK_MODE = questionBank.mode || "365-day-cyclic-bank";
+const ALL_QUESTIONS = (Array.isArray(questionBank.questions) ? questionBank.questions : []).map(
+  (q, index) => ({
+    id: `q_${index + 1}`,
+    no: index + 1,
+    ...q,
+  })
+);
 
 function jsonResponse(data, status = 200) {
   return new Response(JSON.stringify(data), {
@@ -49,6 +60,72 @@ export default {
 
     if (url.pathname === "/health" && request.method === "GET") {
       return jsonResponse({ ok: true, service: "auction-quiz-api" });
+    }
+
+    if (url.pathname === "/api/questions" && request.method === "GET") {
+      const dayParam = url.searchParams.get("day");
+      const limitParam = url.searchParams.get("limit");
+      const total = ALL_QUESTIONS.length;
+
+      let dayNum = null;
+      if (dayParam !== null && dayParam.trim() !== "") {
+        const parsedDay = Number(dayParam);
+        if (!Number.isInteger(parsedDay) || parsedDay < 1 || parsedDay > 365) {
+          return jsonResponse(
+            {
+              ok: false,
+              error: "day 파라미터는 1 이상 365 이하의 정수여야 합니다.",
+            },
+            400
+          );
+        }
+        dayNum = parsedDay;
+      }
+
+      let limitNum = null;
+      if (limitParam !== null && limitParam.trim() !== "") {
+        const parsedLimit = Number(limitParam);
+        if (!Number.isInteger(parsedLimit) || parsedLimit < 1) {
+          return jsonResponse(
+            {
+              ok: false,
+              error: "limit 파라미터는 1 이상의 정수여야 합니다.",
+            },
+            400
+          );
+        }
+        limitNum = Math.min(parsedLimit, total);
+      }
+
+      let questions = ALL_QUESTIONS;
+      if (dayNum !== null && total > 0) {
+        const count = Math.min(limitNum ?? 5, total);
+        const startIdx = (dayNum - 1) % total;
+        const picked = [];
+        for (let slot = 0; slot < count; slot++) {
+          const idx = (startIdx + slot) % total;
+          picked.push(ALL_QUESTIONS[idx]);
+        }
+        questions = picked;
+      } else if (limitNum !== null) {
+        questions = ALL_QUESTIONS.slice(0, limitNum);
+      }
+
+      const payload = {
+        ok: true,
+        title: BANK_TITLE,
+        mode: BANK_MODE,
+        total,
+      };
+      if (dayNum !== null) {
+        payload.day = dayNum;
+      }
+      if (dayNum !== null || limitNum !== null) {
+        payload.limit = questions.length;
+      }
+      payload.questions = questions;
+
+      return jsonResponse(payload);
     }
 
     if (url.pathname === "/api/submit" && request.method === "POST") {

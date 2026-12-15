@@ -579,6 +579,33 @@ export function renderDocsHtml(spec) {
         margin-bottom: 12px;
       }
 
+      .query-grid {
+        display: grid;
+        grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
+        gap: 12px;
+        margin-bottom: 12px;
+      }
+
+      .query-field label {
+        display: block;
+        font-family: var(--font-mono);
+        font-size: 12px;
+        font-weight: 600;
+        color: var(--ink-muted);
+        margin-bottom: 4px;
+      }
+
+      .query-field input {
+        width: 100%;
+        padding: 8px 10px;
+        font-family: var(--font-mono);
+        font-size: 13px;
+        color: var(--ink);
+        background: var(--bg);
+        border: 1px solid var(--border-strong);
+        border-radius: 6px;
+      }
+
       .runner-result {
         margin-top: 12px;
         display: none;
@@ -818,6 +845,17 @@ export function renderDocsHtml(spec) {
         const snippet = [
           "const API_BASE = " + JSON.stringify(origin) + ";",
           "",
+          "export async function fetchQuestions(day?: number, limit = 5) {",
+          "  const params = new URLSearchParams();",
+          "  if (day !== undefined) params.set('day', String(day));",
+          "  if (day !== undefined) params.set('limit', String(limit));",
+          "  const qs = params.toString() ? '?' + params.toString() : '';",
+          "  const res = await fetch(API_BASE + '/api/questions' + qs);",
+          "  const data = await res.json();",
+          '  if (!res.ok || !data.ok) throw new Error(data.error || "문제 조회 실패");',
+          "  return data;",
+          "}",
+          "",
           "export async function submitQuizAnswer(payload: {",
           "  userKey: string;",
           "  questionId: string;",
@@ -991,6 +1029,39 @@ export function renderDocsHtml(spec) {
               escapeHtml(ep.op.description || "") +
               "</p>";
 
+            // Query parameters table
+            const queryParams = (ep.op.parameters || []).filter(function (p) {
+              return p.in === "query";
+            });
+            if (queryParams.length) {
+              html += '<div class="sub-heading">쿼리 파라미터 (Query Parameters)</div>';
+              html +=
+                '<div class="table-wrap"><table><thead><tr>' +
+                "<th>파라미터명</th><th>타입</th><th>필수</th><th>설명</th>" +
+                "</tr></thead><tbody>";
+              queryParams.forEach(function (param) {
+                const pSchema = param.schema || {};
+                html +=
+                  "<tr>" +
+                  '<td class="field-name">' +
+                  escapeHtml(param.name) +
+                  "</td>" +
+                  '<td class="field-type">' +
+                  escapeHtml(formatType(pSchema)) +
+                  "</td>" +
+                  '<td class="' +
+                  (param.required ? "req-yes" : "req-no") +
+                  '">' +
+                  (param.required ? "필수" : "선택") +
+                  "</td>" +
+                  "<td>" +
+                  escapeHtml(param.description || "") +
+                  "</td>" +
+                  "</tr>";
+              });
+              html += "</tbody></table></div>";
+            }
+
             // Request body table
             const reqJson =
               ep.op.requestBody &&
@@ -1087,6 +1158,35 @@ export function renderDocsHtml(spec) {
               '">요청 보내기</button>' +
               "</div></div>";
 
+            if (ep.method === "GET" && queryParams.length) {
+              html += '<div class="query-grid">';
+              queryParams.forEach(function (param) {
+                const ex = param.schema && param.schema.example !== undefined ? String(param.schema.example) : "";
+                html +=
+                  '<div class="query-field">' +
+                  '<label for="' +
+                  ep.id +
+                  "-q-" +
+                  escapeHtml(param.name) +
+                  '">?' +
+                  escapeHtml(param.name) +
+                  "</label>" +
+                  '<input id="' +
+                  ep.id +
+                  "-q-" +
+                  escapeHtml(param.name) +
+                  '" type="text" value="" placeholder="예: ' +
+                  escapeHtml(ex) +
+                  ' (비워두면 미적용)" data-query-for="' +
+                  ep.id +
+                  '" data-query-name="' +
+                  escapeHtml(param.name) +
+                  '" />' +
+                  "</div>";
+              });
+              html += "</div>";
+            }
+
             if (ep.method === "POST") {
               html +=
                 '<textarea class="code-input" aria-label="요청 JSON 입력" data-input-for="' +
@@ -1182,6 +1282,20 @@ export function renderDocsHtml(spec) {
               statusLine.textContent = "요청 중...";
               outputEl.textContent = "";
 
+              let requestUrl = ep.path;
+              if (ep.method === "GET") {
+                const qs = new URLSearchParams();
+                block.querySelectorAll('[data-query-for="' + ep.id + '"]').forEach(function (inputEl) {
+                  const val = inputEl.value.trim();
+                  if (val !== "") {
+                    qs.set(inputEl.getAttribute("data-query-name"), val);
+                  }
+                });
+                if (qs.toString()) {
+                  requestUrl += "?" + qs.toString();
+                }
+              }
+
               const fetchOpts = { method: ep.method, headers: {} };
               if (ep.method === "POST" && textarea) {
                 fetchOpts.headers["Content-Type"] = "application/json";
@@ -1190,7 +1304,7 @@ export function renderDocsHtml(spec) {
 
               const start = performance.now();
               try {
-                const res = await fetch(ep.path, fetchOpts);
+                const res = await fetch(requestUrl, fetchOpts);
                 const elapsed = Math.round(performance.now() - start);
                 const text = await res.text();
                 let formatted = text;

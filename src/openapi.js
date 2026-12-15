@@ -4,9 +4,18 @@
  * so both `/openapi.json` and `/docs` stay in sync for frontend developers.
  */
 
-export const API_VERSION = "1.1.0";
+export const API_VERSION = "1.2.0";
 
 export const API_CHANGELOG = [
+  {
+    version: "1.2.0",
+    date: "2026-12-15",
+    summary: "퀴즈 문제은행 조회 API(GET /api/questions) 추가",
+    changes: [
+      "GET /api/questions 엔드포인트 추가 (60문항 전체 반환 및 id: q_1..q_60, no: 1..60 부여)",
+      "선택 쿼리 파라미터 ?day=1..365&limit=5 기반 365일 순환 문항 슬라이싱 지원",
+    ],
+  },
   {
     version: "1.1.0",
     date: "2026-12-15",
@@ -74,6 +83,90 @@ export function getOpenApiSpec(serverOrigin = "") {
                   example: {
                     ok: true,
                     service: "auction-quiz-api",
+                  },
+                },
+              },
+            },
+          },
+        },
+      },
+      "/api/questions": {
+        get: {
+          tags: ["Quiz"],
+          operationId: "getQuizQuestions",
+          summary: "퀴즈 문제은행 목록 조회",
+          description:
+            "내부 문제은행(`src/question.json`, 총 60문항)에 `id`(`q_1`~`q_60`)와 `no`(`1`~`60`)를 부여해 반환합니다. 쿼리 파라미터 없이 호출하면 전체 60문항을 반환하며, `?day=1..365&limit=5`를 전달하면 해당 일차의 순환 문항만 잘라서 반환합니다.",
+          parameters: [
+            {
+              name: "day",
+              in: "query",
+              required: false,
+              description: "조회할 연중 일차 (1~365). 지정 시 해당 일차부터 순환 슬라이싱하며 limit 기본값은 5입니다.",
+              schema: {
+                type: "integer",
+                minimum: 1,
+                maximum: 365,
+                example: 1,
+              },
+            },
+            {
+              name: "limit",
+              in: "query",
+              required: false,
+              description: "반환할 문항 수 (1 이상, 최대 전체 문항 수). day와 함께 사용하거나 단독으로 사용할 수 있습니다.",
+              schema: {
+                type: "integer",
+                minimum: 1,
+                maximum: 60,
+                default: 5,
+                example: 5,
+              },
+            },
+          ],
+          responses: {
+            200: {
+              description: "퀴즈 문제 목록 조회 성공",
+              content: {
+                "application/json": {
+                  schema: { $ref: "#/components/schemas/QuestionsResponse" },
+                  example: {
+                    ok: true,
+                    title: "365 퀴즈 주택 경매 권리분석 문제은행",
+                    mode: "365-day-cyclic-bank",
+                    total: 60,
+                    day: 1,
+                    limit: 5,
+                    questions: [
+                      {
+                        id: "q_1",
+                        no: 1,
+                        level: "하",
+                        topic: "소유자 점유 · 말소기준권리",
+                        q: "소유자 겸 채무자가 직접 거주 중인 주택 등기부 을구에 2022.04.12 근저당권, 갑구에 2023.09.01 임의경매개시결정 기입등기가 있다. 말소기준권리는?",
+                        options: [
+                          "2022.04.12 근저당권",
+                          "2023.09.01 임의경매개시결정",
+                          "소유자 전입일",
+                          "말소기준권리 없음",
+                        ],
+                        answer: 0,
+                        explain:
+                          "저당권·근저당권·압류·가압류·담보가등기·경매개시결정 중 가장 빠른 2022.04.12 근저당권이 말소기준권리입니다.",
+                      },
+                    ],
+                  },
+                },
+              },
+            },
+            400: {
+              description: "유효하지 않은 day 또는 limit 쿼리 파라미터",
+              content: {
+                "application/json": {
+                  schema: { $ref: "#/components/schemas/ErrorResponse" },
+                  example: {
+                    ok: false,
+                    error: "day 파라미터는 1 이상 365 이하의 정수여야 합니다.",
                   },
                 },
               },
@@ -199,6 +292,99 @@ export function getOpenApiSpec(serverOrigin = "") {
               type: "string",
               description: "서비스 식별 이름",
               example: "auction-quiz-api",
+            },
+          },
+        },
+        QuestionItem: {
+          type: "object",
+          required: ["id", "no", "level", "topic", "q", "options", "answer", "explain"],
+          properties: {
+            id: {
+              type: "string",
+              description: "POST /api/submit의 questionId와 매칭되는 문항 고유 ID (q_1 ~ q_60)",
+              example: "q_1",
+            },
+            no: {
+              type: "integer",
+              description: "문항 순번 (1 ~ 60)",
+              example: 1,
+            },
+            level: {
+              type: "string",
+              description: "문항 난이도 (상/중/하)",
+              example: "하",
+            },
+            topic: {
+              type: "string",
+              description: "권리분석 세부 주제",
+              example: "소유자 점유 · 말소기준권리",
+            },
+            q: {
+              type: "string",
+              description: "퀴즈 문제 본문",
+              example:
+                "소유자 겸 채무자가 직접 거주 중인 주택 등기부 을구에 2022.04.12 근저당권, 갑구에 2023.09.01 임의경매개시결정 기입등기가 있다. 말소기준권리는?",
+            },
+            options: {
+              type: "array",
+              description: "4지선다 보기 배열",
+              example: [
+                "2022.04.12 근저당권",
+                "2023.09.01 임의경매개시결정",
+                "소유자 전입일",
+                "말소기준권리 없음",
+              ],
+            },
+            answer: {
+              type: "integer",
+              description: "정답 보기 인덱스 (0부터 시작)",
+              example: 0,
+            },
+            explain: {
+              type: "string",
+              description: "정답 해설",
+              example:
+                "저당권·근저당권·압류·가압류·담보가등기·경매개시결정 중 가장 빠른 2022.04.12 근저당권이 말소기준권리입니다.",
+            },
+          },
+        },
+        QuestionsResponse: {
+          type: "object",
+          required: ["ok", "title", "mode", "total", "questions"],
+          properties: {
+            ok: {
+              type: "boolean",
+              description: "요청 성공 여부",
+              example: true,
+            },
+            title: {
+              type: "string",
+              description: "문제은행 제목",
+              example: "365 퀴즈 주택 경매 권리분석 문제은행",
+            },
+            mode: {
+              type: "string",
+              description: "문제은행 순환 모드",
+              example: "365-day-cyclic-bank",
+            },
+            total: {
+              type: "integer",
+              description: "전체 문제은행 문항 수",
+              example: 60,
+            },
+            day: {
+              type: "integer",
+              description: "day 쿼리 파라미터를 전달한 경우 포함되는 일차 값",
+              example: 1,
+            },
+            limit: {
+              type: "integer",
+              description: "day 또는 limit 쿼리 파라미터를 전달한 경우 포함되는 반환 문항 수",
+              example: 5,
+            },
+            questions: {
+              type: "array",
+              description: "조회된 문항 목록 (QuestionItem[])",
             },
           },
         },
