@@ -1,3 +1,6 @@
+import { getOpenApiSpec } from "./openapi.js";
+import { renderDocsHtml } from "./docsPage.js";
+
 const CORS_HEADERS = {
   "Access-Control-Allow-Origin": "*",
   "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
@@ -14,12 +17,34 @@ function jsonResponse(data, status = 200) {
   });
 }
 
+function htmlResponse(html, status = 200) {
+  return new Response(html, {
+    status,
+    headers: {
+      "Content-Type": "text/html; charset=utf-8",
+      ...CORS_HEADERS,
+    },
+  });
+}
+
 export default {
   async fetch(request, env) {
     const url = new URL(request.url);
 
     if (request.method === "OPTIONS") {
       return new Response(null, { status: 204, headers: CORS_HEADERS });
+    }
+
+    if ((url.pathname === "/" || url.pathname === "/docs") && request.method === "GET") {
+      const spec = getOpenApiSpec(url.origin);
+      return htmlResponse(renderDocsHtml(spec));
+    }
+
+    if (
+      (url.pathname === "/openapi.json" || url.pathname === "/api/openapi.json") &&
+      request.method === "GET"
+    ) {
+      return jsonResponse(getOpenApiSpec(url.origin));
     }
 
     if (url.pathname === "/health" && request.method === "GET") {
