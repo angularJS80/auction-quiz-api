@@ -4,9 +4,17 @@
  * so both `/openapi.json` and `/docs` stay in sync for frontend developers.
  */
 
-export const API_VERSION = "1.12.0";
+export const API_VERSION = "1.13.0";
 
 export const API_CHANGELOG = [
+  {
+    version: "1.13.0",
+    date: "2026-12-17",
+    summary: "요청 헤더(Authorization Bearer 토큰 및 X-User-Key) 자동 파싱을 통한 사용자 식별 지원",
+    changes: [
+      "POST /api/questions, POST /api/feedback, POST /api/submit 에서 요청 본문에 userKey/authorKey가 없을 경우 Authorization: Bearer <token> 또는 X-User-Key 헤더를 자동 파싱하여 작성자/사용자 식별 키로 기록",
+    ],
+  },
   {
     version: "1.12.0",
     date: "2026-12-15",

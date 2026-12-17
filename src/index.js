@@ -63,6 +63,26 @@ function isAdminAuthorized(request, env) {
   return bearerToken === env.ADMIN_TOKEN || headerToken === env.ADMIN_TOKEN;
 }
 
+function extractUserKey(request, body = {}, defaultKey = "anonymous") {
+  const bodyKey = String(
+    body.userKey ?? body.user_key ?? body.authorKey ?? body.author_key ?? ""
+  ).trim();
+  if (bodyKey) return bodyKey;
+
+  if (request) {
+    const authHeader = request.headers.get("Authorization") || "";
+    if (authHeader.startsWith("Bearer ")) {
+      const token = authHeader.slice(7).trim();
+      if (token) return token;
+    }
+
+    const xUserKey = (request.headers.get("X-User-Key") || "").trim();
+    if (xUserKey) return xUserKey;
+  }
+
+  return defaultKey;
+}
+
 function parseQuestionsQuery(url) {
   const dayParam = url.searchParams.get("day");
   const limitParam = url.searchParams.get("limit");
@@ -217,10 +237,7 @@ function validateCreateQuestionBody(body, optionsConfig = {}) {
     category = normalized;
   }
 
-  const rawAuthorKey = String(
-    body.authorKey ?? body.author_key ?? body.userKey ?? body.user_key ?? ""
-  ).trim();
-  const authorKey = rawAuthorKey || defaultAuthorKey;
+  const authorKey = extractUserKey(request, body, defaultAuthorKey);
 
   let no = null;
   if (allowCustomIdNo && body.no !== undefined && body.no !== null && String(body.no).trim() !== "") {
@@ -569,7 +586,7 @@ export default {
           forceCategory: "anyone",
           defaultAuthorKey: "anonymous",
           allowCustomIdNo: false,
-        });
+        }, request);
         if (validated.error) {
           return jsonResponse({ ok: false, error: validated.error }, 400);
         }
@@ -624,7 +641,7 @@ export default {
 
         const body = await request.json().catch(() => ({}));
         const questionId = pathQuestionId || String(body.questionId ?? body.question_id ?? "").trim();
-        const userKey = String(body.userKey ?? body.user_key ?? "").trim();
+        const userKey = extractUserKey(request, body, "");
         const reaction = String(body.reaction ?? body.type ?? "").trim();
 
         if (!questionId || !userKey || !reaction) {
@@ -769,7 +786,7 @@ export default {
       try {
         const body = await request.json();
 
-        const userKey = String(body.userKey ?? body.user_key ?? "").trim();
+        const userKey = extractUserKey(request, body, "");
         const questionId = String(body.questionId ?? body.question_id ?? "").trim();
         const selectedOption = String(
           body.selectedOption ?? body.selected_option ?? ""
