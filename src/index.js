@@ -9,6 +9,7 @@ import {
   insertQuestionToDb,
   normalizeCategoryValue,
   resetQuestionsInDb,
+  saveQuestionFeedbackToDb,
   seedQuestionsToDb,
   updateQuestionInDb,
 } from "./db.js";
@@ -594,6 +595,60 @@ export default {
               status === 409
                 ? err.message
                 : "누구나 문제를 DB에 등록하는 중 오류가 발생했습니다.",
+            ...(status === 500
+              ? { detail: err instanceof Error ? err.message : String(err) }
+              : {}),
+          },
+          status
+        );
+      }
+    }
+
+    if (
+      (url.pathname === "/api/feedback" ||
+        url.pathname.match(/^\/api\/questions\/([^/]+)\/feedback$/)) &&
+      request.method === "POST"
+    ) {
+      if (!env.DB) {
+        return jsonResponse(
+          {
+            ok: false,
+            error: "D1 바인딩(DB)이 연결되어 있지 않습니다.",
+          },
+          500
+        );
+      }
+      try {
+        const match = url.pathname.match(/^\/api\/questions\/([^/]+)\/feedback$/);
+        const pathQuestionId = match ? decodeURIComponent(match[1]).trim() : null;
+
+        const body = await request.json().catch(() => ({}));
+        const questionId = pathQuestionId || String(body.questionId ?? body.question_id ?? "").trim();
+        const userKey = String(body.userKey ?? body.user_key ?? "").trim();
+        const reaction = String(body.reaction ?? body.type ?? "").trim();
+
+        if (!questionId || !userKey || !reaction) {
+          return jsonResponse(
+            {
+              ok: false,
+              error: "questionId(또는 URL 경로 ID), userKey, reaction 값이 필요합니다.",
+            },
+            400
+          );
+        }
+
+        const result = await saveQuestionFeedbackToDb(env.DB, questionId, userKey, reaction);
+        return jsonResponse({
+          ok: true,
+          ...result,
+        });
+      } catch (err) {
+        const status =
+          err && typeof err === "object" && typeof err.status === "number" ? err.status : 500;
+        return jsonResponse(
+          {
+            ok: false,
+            error: status !== 500 ? err.message : "문제 피드백 처리 중 오류가 발생했습니다.",
             ...(status === 500
               ? { detail: err instanceof Error ? err.message : String(err) }
               : {}),

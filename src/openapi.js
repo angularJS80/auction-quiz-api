@@ -4,9 +4,19 @@
  * so both `/openapi.json` and `/docs` stay in sync for frontend developers.
  */
 
-export const API_VERSION = "1.11.0";
+export const API_VERSION = "1.12.0";
 
 export const API_CHANGELOG = [
+  {
+    version: "1.12.0",
+    date: "2026-12-15",
+    summary: "문제 피드백(좋아요/나빠요) 기능 및 좋아요 100개 달성 시 '누구나 문제' 자동 승격(필수 문제 전환) 기능 추가",
+    changes: [
+      "POST /api/questions/{id}/feedback 및 POST /api/feedback 엔드포인트 추가 (좋아요 'like' / 나빠요 'dislike' 반응 누적 기록)",
+      "자동 승격 규칙 적용: '누구나 문제'(anyone)가 누적 좋아요 100개 이상을 달성하면 자동으로 '필수 문제'(essential)로 승격",
+      "모든 문제 조회 응답에 feedback({ likes, dislikes }) 및 question_reactions 테이블 자동 생성 지원",
+    ],
+  },
   {
     version: "1.11.0",
     date: "2026-12-15",
@@ -1217,10 +1227,66 @@ export function getOpenApiSpec(serverOrigin = "") {
               example:
                 "저당권·근저당권·압류·가압류·담보가등기·경매개시결정 중 가장 빠른 2022.04.12 근저당권이 말소기준권리입니다.",
             },
+            feedback: {
+              $ref: "#/components/schemas/FeedbackCounts",
+              description: "좋아요/나빠요 피드백 누적 집계",
+            },
             stats: {
               $ref: "#/components/schemas/QuestionStats",
               description: "통계 포함 조회(?includeStats=true 또는 /api/admin/questions/stats) 시 포함되는 문항별·보기별 응답 통계",
             },
+          },
+        },
+        FeedbackRequest: {
+          type: "object",
+          required: ["userKey", "reaction"],
+          properties: {
+            userKey: {
+              type: "string",
+              description: "사용자 고유 식별 키 (별칭: user_key)",
+              example: "web-user-1024",
+            },
+            reaction: {
+              type: "string",
+              enum: ["like", "dislike"],
+              description: "반응 ('like': 좋아요, 'dislike': 나빠요)",
+              example: "like",
+            },
+          },
+        },
+        FeedbackCounts: {
+          type: "object",
+          required: ["likes", "dislikes"],
+          properties: {
+            likes: { type: "integer", description: "총 좋아요 갯수", example: 42 },
+            dislikes: { type: "integer", description: "총 나빠요 갯수", example: 1 },
+          },
+        },
+        FeedbackResponse: {
+          type: "object",
+          required: [
+            "ok",
+            "questionId",
+            "likes",
+            "dislikes",
+            "userReaction",
+            "promoted",
+            "category",
+            "categoryLabel",
+          ],
+          properties: {
+            ok: { type: "boolean", example: true },
+            questionId: { type: "string", example: "q_61" },
+            likes: { type: "integer", example: 100 },
+            dislikes: { type: "integer", example: 2 },
+            userReaction: { type: "string", enum: ["like", "dislike"], example: "like" },
+            promoted: {
+              type: "boolean",
+              description: "누적 좋아요 100개 달성으로 필수 문제 승격 여부",
+              example: true,
+            },
+            category: { type: "string", enum: ["essential", "anyone"], example: "essential" },
+            categoryLabel: { type: "string", enum: ["필수 문제", "누구나 문제"], example: "필수 문제" },
           },
         },
         OptionStat: {

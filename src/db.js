@@ -64,6 +64,19 @@ CREATE TABLE IF NOT EXISTS submissions (
 export const SUBMISSIONS_INDEX_SQL = `
 CREATE INDEX IF NOT EXISTS idx_submissions_question_id ON submissions (question_id)`;
 
+export const QUESTION_REACTIONS_TABLE_SQL = `
+CREATE TABLE IF NOT EXISTS question_reactions (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  question_id TEXT NOT NULL,
+  user_key TEXT NOT NULL,
+  reaction TEXT NOT NULL,
+  created_at TEXT NOT NULL DEFAULT (datetime('now')),
+  UNIQUE(question_id, user_key)
+)`;
+
+export const QUESTION_REACTIONS_INDEX_SQL = `
+CREATE INDEX IF NOT EXISTS idx_question_reactions_qid ON question_reactions (question_id)`;
+
 let schemaInitPromise = null;
 
 async function migrateQuestionsColumnsIfNeeded(db) {
@@ -99,8 +112,11 @@ export async function ensureQuestionsSchema(db, options = {}) {
       await db.batch([
         db.prepare(QUESTIONS_TABLE_SQL),
         db.prepare(QUESTIONS_INDEX_SQL),
+        db.prepare(QUESTIONS_CATEGORY_INDEX_SQL),
         db.prepare(SUBMISSIONS_TABLE_SQL),
         db.prepare(SUBMISSIONS_INDEX_SQL),
+        db.prepare(QUESTION_REACTIONS_TABLE_SQL),
+        db.prepare(QUESTION_REACTIONS_INDEX_SQL),
       ]);
       await migrateQuestionsColumnsIfNeeded(db);
     })().catch((err) => {
@@ -207,10 +223,29 @@ export async function getQuestionsFromDb(db, options = {}) {
   }
   sql += " ORDER BY no ASC";
 
-  const stmt = db.prepare(sql);
-  const res = bindings.length > 0 ? await stmt.bind(...bindings).all() : await stmt.all();
+  const [qRes, rRes] = await Promise.all([
+    bindings.length > 0 ? db.prepare(sql).bind(...bindings).all() : db.prepare(sql).all(),
+    db
+      .prepare(
+        `SELECT
+           question_id,
+           SUM(CASE WHEN reaction = 'like' THEN 1 ELSE 0 END) AS likes,
+           SUM(CASE WHEN reaction = 'dislike' THEN 1 ELSE 0 END) AS dislikes
+         FROM question_reactions
+         GROUP BY question_id`
+      )
+      .all(),
+  ]);
 
-  return (res?.results || []).map((row) => {
+  const reactionMap = new Map();
+  for (const r of rRes?.results || []) {
+    reactionMap.set(r.question_id, {
+      likes: Number(r.likes ?? 0),
+      dislikes: Number(r.dislikes ?? 0),
+    });
+  }
+
+  return (qRes?.results || []).map((row) => {
     let parsedOptions = [];
     try {
       const val = JSON.parse(row.options);
@@ -219,6 +254,7 @@ export async function getQuestionsFromDb(db, options = {}) {
       parsedOptions = [];
     }
     const normalizedCategory = row.category === "anyone" ? "anyone" : "essential";
+    const feedback = reactionMap.get(row.id) || { likes: 0, dislikes: 0 };
     return {
       id: row.id,
       no: Number(row.no),
@@ -231,6 +267,7 @@ export async function getQuestionsFromDb(db, options = {}) {
       options: parsedOptions,
       answer: Number(row.answer),
       explain: row.explain,
+      feedback,
     };
   });
 }
@@ -639,4 +676,102 @@ export async function getQuestionsWithStatsFromDb(db, options = {}) {
     getSubmissionAggregatesFromDb(db, { source }),
   ]);
   return applyStatsToQuestions(questions, aggregateRows);
+}
+
+export async function saveQuestionFeedbackToDb(db, questionId, userKey, rawReaction) {
+  await ensureQuestionsSchema(db);
+
+  const trimmedQId = String(questionId ?? "").trim();
+  const trimmedUser = String(userKey ?? "").trim();
+  const reactionNorm = String(rawReaction ?? "").trim().toLowerCase();
+
+  if (!trimmedQId || !trimmedUser) {
+    const err = new Error("questionId와 userKey 값이 필요합니다.");
+    err.status = 400;
+    throw err;
+  }
+
+  let reaction = "like";
+  if (
+    reactionNorm === "like" ||
+    reactionNorm === "good" ||
+    reactionNorm === "1" ||
+    reactionNorm === "true" ||
+    reactionNorm === "좋아요"
+  ) {
+    reaction = "like";
+  } else if (
+    reactionNorm === "dislike" ||
+    reactionNorm === "bad" ||
+    reactionNorm === "0" ||
+    reactionNorm === "false" ||
+    reactionNorm === "나빠요" ||
+    reactionNorm === "싫어요"
+  ) {
+    reaction = "dislike";
+  } else {
+    const err = new Error("reaction은 'like'(좋아요) 또는 'dislike'(나빠요)여야 합니다.");
+    err.status = 400;
+    throw err;
+  }
+
+  const qRow = await db
+    .prepare("SELECT id, category FROM questions WHERE id = ?1")
+    .bind(trimmedQId)
+    .first();
+
+  if (!qRow) {
+    const err = new Error("해당 문항을 찾을 수 없습니다.");
+    err.status = 404;
+    throw err;
+  }
+
+  await db
+    .prepare(
+      `INSERT INTO question_reactions (question_id, user_key, reaction, created_at)
+       VALUES (?1, ?2, ?3, datetime('now'))
+       ON CONFLICT(question_id, user_key) DO UPDATE SET
+         reaction = excluded.reaction,
+         created_at = datetime('now')`
+    )
+    .bind(trimmedQId, trimmedUser, reaction)
+    .run();
+
+  const countsRow = await db
+    .prepare(
+      `SELECT
+         SUM(CASE WHEN reaction = 'like' THEN 1 ELSE 0 END) AS likes,
+         SUM(CASE WHEN reaction = 'dislike' THEN 1 ELSE 0 END) AS dislikes
+       FROM question_reactions
+       WHERE question_id = ?1`
+    )
+    .bind(trimmedQId)
+    .first();
+
+  const likes = Number(countsRow?.likes ?? 0);
+  const dislikes = Number(countsRow?.dislikes ?? 0);
+
+  let currentCategory = qRow.category === "anyone" ? "anyone" : "essential";
+  let promoted = false;
+
+  if (currentCategory === "anyone" && likes >= 100) {
+    await db
+      .prepare(
+        "UPDATE questions SET category = 'essential', updated_at = datetime('now') WHERE id = ?1 AND category = 'anyone'"
+      )
+      .bind(trimmedQId)
+      .run();
+    currentCategory = "essential";
+    promoted = true;
+  }
+
+  return {
+    questionId: trimmedQId,
+    likes,
+    dislikes,
+    userReaction: reaction,
+    promoted,
+    category: currentCategory,
+    categoryLabel: getCategoryLabel(currentCategory),
+  };
 }
