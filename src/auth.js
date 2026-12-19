@@ -1,0 +1,309 @@
+/**
+ * Supabase JWT verification, `sub` extraction, and admin authorization helpers
+ * for Cloudflare Workers (WebCrypto JWKS verification + Supabase Auth fallback).
+ */
+
+const JWKS_CACHE_TTL_MS = 10 * 60 * 1000;
+const jwksCache = {
+  url: "",
+  fetchedAt: 0,
+  keysByKid: new Map(),
+};
+
+function base64UrlToUint8Array(base64Url) {
+  const normalized = base64Url.replace(/-/g, "+").replace(/_/g, "/");
+  const padding = normalized.length % 4 === 0 ? "" : "=".repeat(4 - (normalized.length % 4));
+  const binary = atob(normalized + padding);
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i++) {
+    bytes[i] = binary.charCodeAt(i);
+  }
+  return bytes;
+}
+
+export function parseJwtToken(token) {
+  if (!token || typeof token !== "string") return null;
+  const parts = token.trim().split(".");
+  if (parts.length !== 3 || parts.some((p) => !p)) return null;
+
+  try {
+    const decoder = new TextDecoder();
+    const header = JSON.parse(decoder.decode(base64UrlToUint8Array(parts[0])));
+    const payload = JSON.parse(decoder.decode(base64UrlToUint8Array(parts[1])));
+    const signatureBytes = base64UrlToUint8Array(parts[2]);
+    const signingInputBytes = new TextEncoder().encode(`${parts[0]}.${parts[1]}`);
+
+    if (!header || typeof header !== "object" || !payload || typeof payload !== "object") {
+      return null;
+    }
+
+    return { header, payload, signingInputBytes, signatureBytes };
+  } catch {
+    return null;
+  }
+}
+
+async function importJwkForVerify(jwk) {
+  if (!jwk || !jwk.kty) return null;
+  if (jwk.kty === "EC" && jwk.crv === "P-256") {
+    return crypto.subtle.importKey(
+      "jwk",
+      jwk,
+      { name: "ECDSA", namedCurve: "P-256" },
+      false,
+      ["verify"]
+    );
+  }
+  if (jwk.kty === "RSA") {
+    return crypto.subtle.importKey(
+      "jwk",
+      jwk,
+      { name: "RSASSA-PKCS1-v1_5", hash: "SHA-256" },
+      false,
+      ["verify"]
+    );
+  }
+  return null;
+}
+
+async function getJwksMap(supabaseUrl, publishableKey, forceRefresh = false) {
+  const jwksUrl = `${supabaseUrl.replace(/\/+$/, "")}/auth/v1/.well-known/jwks.json`;
+  const now = Date.now();
+  if (
+    !forceRefresh &&
+    jwksCache.url === jwksUrl &&
+    now - jwksCache.fetchedAt < JWKS_CACHE_TTL_MS &&
+    jwksCache.keysByKid.size > 0
+  ) {
+    return jwksCache.keysByKid;
+  }
+
+  const headers = {};
+  if (publishableKey) {
+    headers.apikey = publishableKey;
+  }
+
+  const res = await fetch(jwksUrl, { headers });
+  if (!res.ok) {
+    throw new Error(`JWKS 조회 실패 (status: ${res.status})`);
+  }
+
+  const body = await res.json();
+  const nextMap = new Map();
+  for (const jwk of Array.isArray(body?.keys) ? body.keys : []) {
+    const cryptoKey = await importJwkForVerify(jwk).catch(() => null);
+    if (cryptoKey) {
+      nextMap.set(jwk.kid || "__default__", { jwk, cryptoKey });
+    }
+  }
+
+  jwksCache.url = jwksUrl;
+  jwksCache.fetchedAt = now;
+  jwksCache.keysByKid = nextMap;
+  return nextMap;
+}
+
+async function verifySignatureWithJwks(parsed, supabaseUrl, publishableKey) {
+  const alg = parsed.header?.alg;
+  if (alg !== "ES256" && alg !== "RS256") {
+    return { matched: false, verified: false };
+  }
+
+  const kid = parsed.header?.kid || "__default__";
+  let keysMap = await getJwksMap(supabaseUrl, publishableKey, false);
+  let entry = keysMap.get(kid) || (!parsed.header?.kid ? keysMap.values().next().value : null);
+
+  if (!entry) {
+    keysMap = await getJwksMap(supabaseUrl, publishableKey, true);
+    entry = keysMap.get(kid) || (!parsed.header?.kid ? keysMap.values().next().value : null);
+  }
+
+  if (!entry) {
+    return { matched: false, verified: false };
+  }
+
+  const algorithm =
+    alg === "ES256"
+      ? { name: "ECDSA", hash: "SHA-256" }
+      : { name: "RSASSA-PKCS1-v1_5" };
+
+  const verified = await crypto.subtle.verify(
+    algorithm,
+    entry.cryptoKey,
+    parsed.signatureBytes,
+    parsed.signingInputBytes
+  );
+
+  return { matched: true, verified };
+}
+
+async function verifyWithSupabaseAuthServer(token, supabaseUrl, publishableKey) {
+  const userUrl = `${supabaseUrl.replace(/\/+$/, "")}/auth/v1/user`;
+  const headers = {
+    Authorization: `Bearer ${token}`,
+  };
+  if (publishableKey) {
+    headers.apikey = publishableKey;
+  }
+
+  const res = await fetch(userUrl, { headers });
+  if (res.status === 401 || res.status === 403) {
+    return { valid: false, reason: "유효하지 않거나 만료된 인증 토큰입니다." };
+  }
+  if (!res.ok) {
+    return { valid: false, reason: `인증 서버 확인에 실패했습니다 (status: ${res.status}).` };
+  }
+
+  const user = await res.json();
+  if (!user || !user.id) {
+    return { valid: false, reason: "토큰에서 사용자 식별 정보(sub)를 확인할 수 없습니다." };
+  }
+
+  return {
+    valid: true,
+    sub: String(user.id),
+    email: user.email ? String(user.email) : null,
+  };
+}
+
+export async function verifySupabaseJwt(token, env) {
+  const parsed = parseJwtToken(token);
+  if (!parsed) {
+    return { valid: false, reason: "올바른 JWT 토큰 형식이 아닙니다." };
+  }
+
+  const { payload } = parsed;
+  const sub = typeof payload.sub === "string" ? payload.sub.trim() : "";
+  if (!sub) {
+    return { valid: false, reason: "토큰에 사용자 ID(sub)가 포함되어 있지 않습니다." };
+  }
+
+  const nowSec = Math.floor(Date.now() / 1000);
+  if (typeof payload.exp === "number" && payload.exp <= nowSec) {
+    return { valid: false, reason: "만료된 인증 토큰입니다." };
+  }
+  if (typeof payload.nbf === "number" && payload.nbf > nowSec + 60) {
+    return { valid: false, reason: "아직 유효하지 않은 인증 토큰입니다." };
+  }
+
+  const supabaseUrl = String(env?.SUPABASE_URL ?? "").trim().replace(/\/+$/, "");
+  const publishableKey = String(env?.SUPABASE_PUBLISHABLE_KEY ?? "").trim();
+
+  if (!supabaseUrl) {
+    return { valid: false, reason: "SUPABASE_URL 환경 변수가 설정되어 있지 않습니다." };
+  }
+
+  if (typeof payload.iss === "string" && payload.iss) {
+    const expectedPrefix = `${supabaseUrl}/auth/v1`;
+    if (payload.iss !== expectedPrefix && !payload.iss.startsWith(expectedPrefix)) {
+      return { valid: false, reason: "신뢰할 수 없는 토큰 발급자(iss)입니다." };
+    }
+  }
+
+  try {
+    const jwksResult = await verifySignatureWithJwks(parsed, supabaseUrl, publishableKey);
+    if (jwksResult.matched) {
+      if (!jwksResult.verified) {
+        return { valid: false, reason: "토큰 서명 검증에 실패했습니다." };
+      }
+      return {
+        valid: true,
+        sub,
+        email: typeof payload.email === "string" ? payload.email : null,
+        payload,
+      };
+    }
+  } catch (err) {
+    console.warn("JWKS verify fallback to /auth/v1/user:", err);
+  }
+
+  try {
+    const remoteRes = await verifyWithSupabaseAuthServer(token, supabaseUrl, publishableKey);
+    if (!remoteRes.valid) {
+      return remoteRes;
+    }
+    return {
+      valid: true,
+      sub: remoteRes.sub,
+      email: remoteRes.email || (typeof payload.email === "string" ? payload.email : null),
+      payload,
+    };
+  } catch {
+    return { valid: false, reason: "인증 토큰 검증 중 오류가 발생했습니다." };
+  }
+}
+
+export function getAdminUserIds(env) {
+  const raw = String(env?.ADMIN_USER_IDS ?? "").trim();
+  const ids = new Set();
+  if (!raw) return ids;
+  for (const part of raw.split(",")) {
+    const trimmed = part.trim();
+    if (trimmed) ids.add(trimmed);
+  }
+  return ids;
+}
+
+export function isAdminSub(sub, env) {
+  if (!sub) return false;
+  return getAdminUserIds(env).has(String(sub).trim());
+}
+
+export async function resolveRequestAuth(request, env) {
+  const authHeader = (request?.headers?.get("Authorization") || "").trim();
+  const bearerToken = authHeader.toLowerCase().startsWith("bearer ")
+    ? authHeader.slice(7).trim()
+    : "";
+  const adminHeaderToken = (request?.headers?.get("X-Admin-Token") || "").trim();
+  const configuredAdminSecret = String(env?.ADMIN_TOKEN ?? "").trim();
+
+  if (
+    configuredAdminSecret &&
+    (adminHeaderToken === configuredAdminSecret || bearerToken === configuredAdminSecret)
+  ) {
+    return {
+      authenticated: true,
+      isAdmin: true,
+      authType: "admin_token",
+      sub: null,
+      userKey: "admin",
+      email: null,
+    };
+  }
+
+  if (bearerToken) {
+    const looksLikeJwt = bearerToken.split(".").length === 3;
+    if (looksLikeJwt) {
+      const verified = await verifySupabaseJwt(bearerToken, env);
+      if (!verified.valid) {
+        return {
+          authenticated: false,
+          isAdmin: false,
+          authType: "supabase_jwt",
+          error: verified.reason,
+        };
+      }
+      return {
+        authenticated: true,
+        isAdmin: isAdminSub(verified.sub, env),
+        authType: "supabase_jwt",
+        sub: verified.sub,
+        userKey: verified.sub,
+        email: verified.email,
+      };
+    }
+
+    return {
+      authenticated: false,
+      isAdmin: false,
+      authType: "raw_bearer",
+      bearerRaw: bearerToken,
+    };
+  }
+
+  return {
+    authenticated: false,
+    isAdmin: false,
+    authType: "none",
+  };
+}

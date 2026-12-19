@@ -4,9 +4,20 @@
  * so both `/openapi.json` and `/docs` stay in sync for frontend developers.
  */
 
-export const API_VERSION = "1.13.0";
+export const API_VERSION = "1.14.0";
 
 export const API_CHANGELOG = [
+  {
+    version: "1.14.0",
+    date: "2026-12-18",
+    summary: "Supabase JWT 서명 검증·sub 클레임 파싱 기반 사용자 기록 및 관리자(sub) 권한 인가 적용",
+    changes: [
+      "Authorization: Bearer <Supabase JWT> 토큰을 JWKS(ES256)/Supabase Auth로 검증하고 payload의 sub(사용자 UUID)를 파싱하여 답안 제출(/api/submit), 문제 등록(/api/questions), 피드백(/api/feedback)에 자동 기록",
+      "관리자 API(/api/admin/*) 접근 시 파싱된 토큰의 sub가 지정된 관리자 UUID(ADMIN_USER_IDS)와 일치하는지 검증 (미인증 401, 일반 사용자 403 반환)",
+      "GET /api/me 엔드포인트 추가 (현재 토큰의 로그인 여부, sub, email, isAdmin 권한 확인)",
+      "CORS Access-Control-Allow-Headers에 X-User-Key 추가",
+    ],
+  },
   {
     version: "1.13.0",
     date: "2026-12-17",
@@ -191,6 +202,42 @@ export function getOpenApiSpec(serverOrigin = "") {
                     ok: true,
                     service: "auction-quiz-api",
                   },
+                },
+              },
+            },
+          },
+        },
+      },
+      "/api/me": {
+        get: {
+          tags: ["User"],
+          operationId: "getCurrentUser",
+          summary: "현재 로그인 사용자(JWT sub) 및 관리자 여부 확인",
+          description:
+            "`Authorization: Bearer <Supabase JWT>` 헤더를 검증·파싱하여 사용자의 `sub`(고유 ID), `email`, 그리고 관리자 여부(`isAdmin`)를 반환합니다. 프론트엔드에서 관리자 메뉴 노출 여부를 판단할 때 사용할 수 있습니다.",
+          responses: {
+            200: {
+              description: "사용자 상태 조회 성공 (비로그인 시 authenticated: false 반환)",
+              content: {
+                "application/json": {
+                  schema: { $ref: "#/components/schemas/AuthMeResponse" },
+                  example: {
+                    ok: true,
+                    authenticated: true,
+                    sub: "ee449ea3-1621-440e-b9df-05f8a213ef02",
+                    userKey: "ee449ea3-1621-440e-b9df-05f8a213ef02",
+                    email: "admin@example.com",
+                    isAdmin: true,
+                    role: "admin",
+                  },
+                },
+              },
+            },
+            401: {
+              description: "전달된 JWT 토큰이 유효하지 않거나 만료됨",
+              content: {
+                "application/json": {
+                  schema: { $ref: "#/components/schemas/ErrorResponse" },
                 },
               },
             },
@@ -1154,6 +1201,19 @@ export function getOpenApiSpec(serverOrigin = "") {
               description: "서비스 식별 이름",
               example: "auction-quiz-api",
             },
+          },
+        },
+        AuthMeResponse: {
+          type: "object",
+          required: ["ok", "authenticated", "isAdmin", "role"],
+          properties: {
+            ok: { type: "boolean", example: true },
+            authenticated: { type: "boolean", description: "유효한 Supabase JWT 인증 여부", example: true },
+            sub: { type: ["string", "null"], description: "JWT sub 클레임 (Supabase 사용자 UUID)", example: "ee449ea3-1621-440e-b9df-05f8a213ef02" },
+            userKey: { type: ["string", "null"], description: "DB 기록용 사용자 키", example: "ee449ea3-1621-440e-b9df-05f8a213ef02" },
+            email: { type: ["string", "null"], description: "사용자 이메일", example: "admin@example.com" },
+            isAdmin: { type: "boolean", description: "관리자 계정(sub) 여부", example: true },
+            role: { type: "string", enum: ["admin", "user", "guest"], example: "admin" },
           },
         },
         QuestionItem: {

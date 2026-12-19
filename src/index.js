@@ -1,5 +1,6 @@
 import { getOpenApiSpec } from "./openapi.js";
 import { renderDocsHtml } from "./docsPage.js";
+import { resolveRequestAuth } from "./auth.js";
 import {
   ensureQuestionsSchema,
   getCategoryLabel,
@@ -18,7 +19,7 @@ import questionBank from "./question.json" with { type: "json" };
 const CORS_HEADERS = {
   "Access-Control-Allow-Origin": "*",
   "Access-Control-Allow-Methods": "GET, POST, PUT, PATCH, OPTIONS",
-  "Access-Control-Allow-Headers": "Content-Type, Authorization, X-Admin-Token",
+  "Access-Control-Allow-Headers": "Content-Type, Authorization, X-Admin-Token, X-User-Key",
 };
 
 const BANK_TITLE = questionBank.title || "365 퀴즈 · 주택 경매 권리분석 문제은행";
@@ -53,29 +54,21 @@ function htmlResponse(html, status = 200) {
   });
 }
 
-function isAdminAuthorized(request, env) {
-  if (!env.ADMIN_TOKEN) {
-    return true;
+function extractUserKey(request, body = {}, defaultKey = "anonymous", auth = null) {
+  if (auth?.authenticated && auth?.sub) {
+    return auth.sub;
   }
-  const authHeader = request.headers.get("Authorization") || "";
-  const bearerToken = authHeader.startsWith("Bearer ") ? authHeader.slice(7).trim() : "";
-  const headerToken = (request.headers.get("X-Admin-Token") || "").trim();
-  return bearerToken === env.ADMIN_TOKEN || headerToken === env.ADMIN_TOKEN;
-}
 
-function extractUserKey(request, body = {}, defaultKey = "anonymous") {
   const bodyKey = String(
     body.userKey ?? body.user_key ?? body.authorKey ?? body.author_key ?? ""
   ).trim();
   if (bodyKey) return bodyKey;
 
-  if (request) {
-    const authHeader = request.headers.get("Authorization") || "";
-    if (authHeader.startsWith("Bearer ")) {
-      const token = authHeader.slice(7).trim();
-      if (token) return token;
-    }
+  if (auth?.bearerRaw) {
+    return auth.bearerRaw;
+  }
 
+  if (request) {
     const xUserKey = (request.headers.get("X-User-Key") || "").trim();
     if (xUserKey) return xUserKey;
   }
@@ -185,7 +178,7 @@ function buildQuestionsResponse(allItems, dataSource, dayNum, limitNum) {
   return payload;
 }
 
-function validateCreateQuestionBody(body, optionsConfig = {}) {
+function validateCreateQuestionBody(body, optionsConfig = {}, request = null, auth = null) {
   const {
     forceCategory = null,
     defaultCategory = "essential",
@@ -237,7 +230,7 @@ function validateCreateQuestionBody(body, optionsConfig = {}) {
     category = normalized;
   }
 
-  const authorKey = extractUserKey(request, body, defaultAuthorKey);
+  const authorKey = extractUserKey(request, body, defaultAuthorKey, auth);
 
   let no = null;
   if (allowCustomIdNo && body.no !== undefined && body.no !== null && String(body.no).trim() !== "") {
@@ -379,14 +372,52 @@ export default {
       return jsonResponse({ ok: true, service: "auction-quiz-api" });
     }
 
-    if (url.pathname.startsWith("/api/admin/")) {
-      if (!isAdminAuthorized(request, env)) {
+    if ((url.pathname === "/api/me" || url.pathname === "/api/auth/me") && request.method === "GET") {
+      const auth = await resolveRequestAuth(request, env);
+      if (auth.error) {
         return jsonResponse(
           {
             ok: false,
-            error: "관리자 인증 토큰이 올바르지 않습니다.",
+            authenticated: false,
+            isAdmin: false,
+            error: auth.error,
           },
           401
+        );
+      }
+      return jsonResponse({
+        ok: true,
+        authenticated: auth.authenticated,
+        sub: auth.sub ?? null,
+        userKey: auth.userKey ?? null,
+        email: auth.email ?? null,
+        isAdmin: auth.isAdmin,
+        role: auth.isAdmin ? "admin" : auth.authenticated ? "user" : "guest",
+      });
+    }
+
+    let adminAuth = null;
+    if (url.pathname.startsWith("/api/admin/")) {
+      adminAuth = await resolveRequestAuth(request, env);
+      if (!adminAuth.authenticated) {
+        return jsonResponse(
+          {
+            ok: false,
+            error:
+              adminAuth.error ||
+              "관리자 인증이 필요합니다. Authorization: Bearer <Supabase JWT> 헤더를 전달해 주세요.",
+          },
+          401
+        );
+      }
+      if (!adminAuth.isAdmin) {
+        return jsonResponse(
+          {
+            ok: false,
+            error: "관리자 권한이 없는 계정입니다.",
+            ...(adminAuth.sub ? { sub: adminAuth.sub } : {}),
+          },
+          403
         );
       }
       if (!env.DB) {
@@ -581,12 +612,22 @@ export default {
         );
       }
       try {
+        const auth = await resolveRequestAuth(request, env);
+        if (auth.error) {
+          return jsonResponse({ ok: false, error: auth.error }, 401);
+        }
+
         const body = await request.json();
-        const validated = validateCreateQuestionBody(body, {
-          forceCategory: "anyone",
-          defaultAuthorKey: "anonymous",
-          allowCustomIdNo: false,
-        }, request);
+        const validated = validateCreateQuestionBody(
+          body,
+          {
+            forceCategory: "anyone",
+            defaultAuthorKey: "anonymous",
+            allowCustomIdNo: false,
+          },
+          request,
+          auth
+        );
         if (validated.error) {
           return jsonResponse({ ok: false, error: validated.error }, 400);
         }
@@ -636,19 +677,24 @@ export default {
         );
       }
       try {
+        const auth = await resolveRequestAuth(request, env);
+        if (auth.error) {
+          return jsonResponse({ ok: false, error: auth.error }, 401);
+        }
+
         const match = url.pathname.match(/^\/api\/questions\/([^/]+)\/feedback$/);
         const pathQuestionId = match ? decodeURIComponent(match[1]).trim() : null;
 
         const body = await request.json().catch(() => ({}));
         const questionId = pathQuestionId || String(body.questionId ?? body.question_id ?? "").trim();
-        const userKey = extractUserKey(request, body, "");
+        const userKey = extractUserKey(request, body, "", auth);
         const reaction = String(body.reaction ?? body.type ?? "").trim();
 
         if (!questionId || !userKey || !reaction) {
           return jsonResponse(
             {
               ok: false,
-              error: "questionId(또는 URL 경로 ID), userKey, reaction 값이 필요합니다.",
+              error: "questionId(또는 URL 경로 ID), userKey(또는 로그인 토큰), reaction 값이 필요합니다.",
             },
             400
           );
@@ -657,6 +703,7 @@ export default {
         const result = await saveQuestionFeedbackToDb(env.DB, questionId, userKey, reaction);
         return jsonResponse({
           ok: true,
+          userKey,
           ...result,
         });
       } catch (err) {
@@ -678,7 +725,12 @@ export default {
     if (url.pathname === "/api/admin/questions" && request.method === "POST") {
       try {
         const body = await request.json();
-        const validated = validateCreateQuestionBody(body);
+        const validated = validateCreateQuestionBody(
+          body,
+          { defaultAuthorKey: adminAuth?.sub || "admin" },
+          request,
+          adminAuth
+        );
         if (validated.error) {
           return jsonResponse({ ok: false, error: validated.error }, 400);
         }
@@ -784,9 +836,14 @@ export default {
 
     if (url.pathname === "/api/submit" && request.method === "POST") {
       try {
+        const auth = await resolveRequestAuth(request, env);
+        if (auth.error) {
+          return jsonResponse({ ok: false, error: auth.error }, 401);
+        }
+
         const body = await request.json();
 
-        const userKey = extractUserKey(request, body, "");
+        const userKey = extractUserKey(request, body, "", auth);
         const questionId = String(body.questionId ?? body.question_id ?? "").trim();
         const selectedOption = String(
           body.selectedOption ?? body.selected_option ?? ""
@@ -803,7 +860,7 @@ export default {
           return jsonResponse(
             {
               ok: false,
-              error: "userKey, questionId, selectedOption 값이 필요합니다.",
+              error: "userKey(또는 로그인 토큰), questionId, selectedOption 값이 필요합니다.",
             },
             400
           );
@@ -829,6 +886,8 @@ export default {
         return jsonResponse({
           ok: true,
           id: result.meta?.last_row_id ?? null,
+          userKey,
+          ...(auth.sub ? { sub: auth.sub, email: auth.email } : {}),
         });
       } catch (err) {
         return jsonResponse(
