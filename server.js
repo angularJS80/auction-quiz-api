@@ -152,3 +152,24 @@ app.use(async (req, res) => {
 app.listen(PORT, '0.0.0.0', () => {
   console.log(`Auction Quiz API dev server running on http://0.0.0.0:${PORT}`);
 });
+
+// Run scheduled check every 60s in local dev so auto-generation config works locally too
+setInterval(() => {
+  if (typeof worker.scheduled === 'function') {
+    worker
+      .scheduled(
+        { scheduledTime: Date.now(), cron: '0 * * * *' },
+        env,
+        {
+          waitUntil: (promise) => {
+            Promise.resolve(promise).catch((err) => {
+              console.error('Local scheduled task error:', err);
+            });
+          },
+        }
+      )
+      .catch((err) => {
+        console.error('Local scheduled check error:', err);
+      });
+  }
+}, 60 * 1000);

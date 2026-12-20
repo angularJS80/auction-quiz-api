@@ -77,6 +77,24 @@ CREATE TABLE IF NOT EXISTS question_reactions (
 export const QUESTION_REACTIONS_INDEX_SQL = `
 CREATE INDEX IF NOT EXISTS idx_question_reactions_qid ON question_reactions (question_id)`;
 
+export const AI_AUTO_CONFIG_TABLE_SQL = `
+CREATE TABLE IF NOT EXISTS ai_auto_config (
+  id INTEGER PRIMARY KEY CHECK (id = 1),
+  enabled INTEGER NOT NULL DEFAULT 0,
+  interval_hours INTEGER NOT NULL DEFAULT 6,
+  count INTEGER NOT NULL DEFAULT 5,
+  category TEXT NOT NULL DEFAULT 'essential',
+  topic TEXT NOT NULL DEFAULT '',
+  level TEXT NOT NULL DEFAULT '',
+  last_run_at TEXT,
+  next_run_at TEXT,
+  last_status TEXT NOT NULL DEFAULT 'idle',
+  last_generated_count INTEGER NOT NULL DEFAULT 0,
+  last_error TEXT,
+  updated_by TEXT,
+  updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+)`;
+
 let schemaInitPromise = null;
 
 async function migrateQuestionsColumnsIfNeeded(db) {
@@ -117,6 +135,7 @@ export async function ensureQuestionsSchema(db, options = {}) {
         db.prepare(SUBMISSIONS_INDEX_SQL),
         db.prepare(QUESTION_REACTIONS_TABLE_SQL),
         db.prepare(QUESTION_REACTIONS_INDEX_SQL),
+        db.prepare(AI_AUTO_CONFIG_TABLE_SQL),
       ]);
       await migrateQuestionsColumnsIfNeeded(db);
     })().catch((err) => {
@@ -917,4 +936,189 @@ export async function shuffleQuestionsAnswersInDb(db, config = {}) {
     distributionBefore,
     distributionAfter,
   };
+}
+
+function formatAiAutoConfigRow(row) {
+  const category = row?.category === "anyone" ? "anyone" : "essential";
+  return {
+    enabled: Boolean(row?.enabled),
+    intervalHours: Number(row?.interval_hours ?? 6),
+    count: Number(row?.count ?? 5),
+    category,
+    categoryLabel: getCategoryLabel(category),
+    topic: row?.topic || "",
+    level: row?.level || "",
+    lastRunAt: row?.last_run_at || null,
+    nextRunAt: row?.next_run_at || null,
+    lastStatus: row?.last_status || "idle",
+    lastGeneratedCount: Number(row?.last_generated_count ?? 0),
+    lastError: row?.last_error || null,
+    updatedBy: row?.updated_by || null,
+    updatedAt: row?.updated_at || null,
+  };
+}
+
+export async function getAiAutoConfigFromDb(db) {
+  await ensureQuestionsSchema(db);
+  await db.prepare("INSERT OR IGNORE INTO ai_auto_config (id) VALUES (1)").run();
+  const row = await db
+    .prepare(
+      `SELECT id, enabled, interval_hours, count, category, topic, level,
+              last_run_at, next_run_at, last_status, last_generated_count, last_error,
+              updated_by, updated_at
+       FROM ai_auto_config WHERE id = 1`
+    )
+    .first();
+  return formatAiAutoConfigRow(row);
+}
+
+export async function updateAiAutoConfigInDb(db, patch, updatedBy = "admin") {
+  const current = await getAiAutoConfigFromDb(db);
+
+  let nextEnabled = current.enabled;
+  if (patch.enabled !== undefined) {
+    if (typeof patch.enabled === "boolean") {
+      nextEnabled = patch.enabled;
+    } else if (patch.enabled === 1 || patch.enabled === "1" || patch.enabled === "true") {
+      nextEnabled = true;
+    } else if (patch.enabled === 0 || patch.enabled === "0" || patch.enabled === "false") {
+      nextEnabled = false;
+    } else {
+      const err = new Error("enabled 값은 boolean(true 또는 false)이어야 합니다.");
+      err.status = 400;
+      throw err;
+    }
+  }
+
+  let nextIntervalHours = current.intervalHours;
+  if (patch.intervalHours !== undefined) {
+    const parsed = Number(patch.intervalHours);
+    if (!Number.isInteger(parsed) || parsed < 1 || parsed > 168) {
+      const err = new Error("intervalHours는 1 이상 168 이하의 정수(시간 단위)여야 합니다.");
+      err.status = 400;
+      throw err;
+    }
+    nextIntervalHours = parsed;
+  }
+
+  let nextCount = current.count;
+  if (patch.count !== undefined) {
+    const parsedCount = Number(patch.count);
+    if (!Number.isInteger(parsedCount) || parsedCount < 1 || parsedCount > 10) {
+      const err = new Error("count는 1 이상 10 이하의 정수여야 합니다.");
+      err.status = 400;
+      throw err;
+    }
+    nextCount = parsedCount;
+  }
+
+  let nextCategory = current.category;
+  if (patch.category !== undefined) {
+    const normalized = normalizeCategoryValue(patch.category);
+    if (normalized !== "essential" && normalized !== "anyone") {
+      const err = new Error("category는 essential(필수 문제) 또는 anyone(누구나 문제) 이어야 합니다.");
+      err.status = 400;
+      throw err;
+    }
+    nextCategory = normalized;
+  }
+
+  const nextTopic =
+    patch.topic !== undefined ? String(patch.topic ?? "").trim() : current.topic;
+  const nextLevel =
+    patch.level !== undefined ? String(patch.level ?? "").trim() : current.level;
+
+  const nowMs = Date.now();
+  let nextRunAt = current.nextRunAt;
+  if (!nextEnabled) {
+    nextRunAt = null;
+  } else if (!current.enabled || !current.nextRunAt) {
+    nextRunAt = new Date(nowMs + nextIntervalHours * 3600 * 1000).toISOString();
+  } else if (patch.intervalHours !== undefined && nextIntervalHours !== current.intervalHours) {
+    const baseMs = current.lastRunAt ? Date.parse(current.lastRunAt) : nowMs;
+    const targetMs = (Number.isFinite(baseMs) ? baseMs : nowMs) + nextIntervalHours * 3600 * 1000;
+    nextRunAt = new Date(Math.max(targetMs, nowMs)).toISOString();
+  }
+
+  await db
+    .prepare(
+      `UPDATE ai_auto_config
+       SET enabled = ?1,
+           interval_hours = ?2,
+           count = ?3,
+           category = ?4,
+           topic = ?5,
+           level = ?6,
+           next_run_at = ?7,
+           updated_by = ?8,
+           updated_at = datetime('now')
+       WHERE id = 1`
+    )
+    .bind(
+      nextEnabled ? 1 : 0,
+      nextIntervalHours,
+      nextCount,
+      nextCategory,
+      nextTopic,
+      nextLevel,
+      nextRunAt,
+      String(updatedBy || "admin")
+    )
+    .run();
+
+  return getAiAutoConfigFromDb(db);
+}
+
+export async function tryAcquireAiAutoRunLock(db) {
+  const current = await getAiAutoConfigFromDb(db);
+  if (current.lastStatus === "running" && current.updatedAt) {
+    const updatedMs = Date.parse(
+      current.updatedAt.endsWith("Z") ? current.updatedAt : `${current.updatedAt.replace(" ", "T")}Z`
+    );
+    if (Number.isFinite(updatedMs) && Date.now() - updatedMs < 10 * 60 * 1000) {
+      return { acquired: false, config: current };
+    }
+  }
+
+  await db
+    .prepare(
+      `UPDATE ai_auto_config
+       SET last_status = 'running', updated_at = datetime('now')
+       WHERE id = 1`
+    )
+    .run();
+
+  return { acquired: true, config: current };
+}
+
+export async function recordAiAutoRunResultInDb(db, result) {
+  const {
+    lastRunAt,
+    nextRunAt,
+    lastStatus,
+    lastGeneratedCount = 0,
+    lastError = null,
+  } = result;
+
+  await db
+    .prepare(
+      `UPDATE ai_auto_config
+       SET last_run_at = ?1,
+           next_run_at = ?2,
+           last_status = ?3,
+           last_generated_count = ?4,
+           last_error = ?5,
+           updated_at = datetime('now')
+       WHERE id = 1`
+    )
+    .bind(
+      lastRunAt,
+      nextRunAt,
+      lastStatus,
+      Number(lastGeneratedCount) || 0,
+      lastError ? String(lastError) : null
+    )
+    .run();
+
+  return getAiAutoConfigFromDb(db);
 }

@@ -5,19 +5,22 @@ import { resolveRequestAuth } from "./auth.js";
 import {
   deleteQuestionFromDb,
   ensureQuestionsSchema,
+  getAiAutoConfigFromDb,
   getCategoryLabel,
   getQuestionsFromDb,
   getQuestionsSchemaStatus,
   getQuestionsWithStatsFromDb,
   insertQuestionToDb,
   normalizeCategoryValue,
+  recordAiAutoRunResultInDb,
   resetQuestionsInDb,
   saveQuestionFeedbackToDb,
   seedQuestionsToDb,
   shuffleQuestionsAnswersInDb,
+  tryAcquireAiAutoRunLock,
+  updateAiAutoConfigInDb,
   updateQuestionInDb,
 } from "./db.js";
-import questionBank from "./question.json" with { type: "json" };
 
 const CORS_HEADERS = {
   "Access-Control-Allow-Origin": "*",
@@ -25,17 +28,8 @@ const CORS_HEADERS = {
   "Access-Control-Allow-Headers": "Content-Type, Authorization, X-Admin-Token, X-User-Key",
 };
 
-const BANK_TITLE = questionBank.title || "365 퀴즈 · 주택 경매 권리분석 문제은행";
-const BANK_MODE = questionBank.mode || "365-day-cyclic-bank";
-const ALL_QUESTIONS = (Array.isArray(questionBank.questions) ? questionBank.questions : []).map(
-  (q, index) => ({
-    id: `q_${index + 1}`,
-    no: index + 1,
-    category: "essential",
-    authorKey: "admin",
-    ...q,
-  })
-);
+const BANK_TITLE = "365 퀴즈 · 주택 경매 권리분석 문제은행";
+const BANK_MODE = "365-day-cyclic-bank";
 
 function jsonResponse(data, status = 200) {
   return new Response(JSON.stringify(data), {
@@ -454,6 +448,89 @@ ${optionalLevel ? `요청된 난이도: ${optionalLevel}` : ""}
   return parsed;
 }
 
+async function generateAndInsertAiQuestions(db, env, options = {}) {
+  const {
+    count = 5,
+    optionalTopic = "",
+    optionalLevel = "",
+    category = "essential",
+    defaultAuthorKey = "ai-admin",
+    request = null,
+    auth = null,
+  } = options;
+
+  const normalizedCount = Math.min(Math.max(Number(count ?? 5) || 5, 1), 10);
+  const normalizedCategory = category === "anyone" ? "anyone" : "essential";
+
+  const generatedList = await generateAiQuestionsWithGemini(
+    db,
+    env,
+    optionalTopic,
+    optionalLevel,
+    normalizedCount
+  );
+
+  const createdQuestions = [];
+  let lastTotal = 0;
+
+  for (let idx = 0; idx < generatedList.length; idx++) {
+    const genItem = generatedList[idx];
+    const validated = validateCreateQuestionBody(
+      {
+        ...genItem,
+        category: normalizedCategory,
+      },
+      {
+        defaultAuthorKey,
+        allowCustomIdNo: false,
+      },
+      request,
+      auth
+    );
+
+    if (!validated.error) {
+      const qData = validated.data;
+      if (Array.isArray(qData.options) && qData.options.length >= 2) {
+        const correctText = qData.options[qData.answer];
+        const others = qData.options.filter((_, optIdx) => optIdx !== qData.answer);
+        for (let j = others.length - 1; j > 0; j--) {
+          const k = Math.floor(Math.random() * (j + 1));
+          [others[j], others[k]] = [others[k], others[j]];
+        }
+        const targetIdx = Math.floor(Math.random() * qData.options.length);
+        const shuffledOptions = [...others];
+        shuffledOptions.splice(targetIdx, 0, correctText);
+        qData.options = shuffledOptions;
+        qData.answer = targetIdx;
+        if (qData.explain) {
+          qData.explain = qData.explain.replace(
+            /정답은\s*[1-4]번(입니다|이다|\.)?/g,
+            (m, suffix = "") => `정답은 ${targetIdx + 1}번${suffix}`
+          );
+        }
+      }
+      const created = await insertQuestionToDb(db, qData);
+      createdQuestions.push(created.question);
+      lastTotal = created.total;
+    }
+  }
+
+  if (createdQuestions.length === 0) {
+    const err = new Error("AI가 생성한 문제를 검증하거나 등록하는 데 실패했습니다.");
+    err.status = 400;
+    err.raw = generatedList;
+    throw err;
+  }
+
+  return {
+    category: normalizedCategory,
+    categoryLabel: getCategoryLabel(normalizedCategory),
+    generatedCount: createdQuestions.length,
+    total: lastTotal,
+    questions: createdQuestions,
+  };
+}
+
 export default {
   async fetch(request, env) {
     const url = new URL(request.url);
@@ -571,11 +648,12 @@ export default {
         if (rawText.trim()) {
           body = JSON.parse(rawText);
         }
-        const shouldSeed = body.seed === true;
+        const seedQuestions = Array.isArray(body.questions) ? body.questions : [];
+        const shouldSeed = body.seed === true && seedQuestions.length > 0;
 
         let seededCount = 0;
         if (shouldSeed) {
-          seededCount = await seedQuestionsToDb(env.DB, ALL_QUESTIONS);
+          seededCount = await seedQuestionsToDb(env.DB, seedQuestions);
         } else {
           await ensureQuestionsSchema(env.DB, { force: true });
         }
@@ -836,6 +914,154 @@ export default {
       }
     }
 
+    if (url.pathname === "/api/admin/questions/ai-auto-config" && request.method === "GET") {
+      try {
+        const config = await getAiAutoConfigFromDb(env.DB);
+        return jsonResponse({
+          ok: true,
+          dataSource: "db",
+          cronSchedule: "0 * * * *",
+          config,
+        });
+      } catch (err) {
+        return jsonResponse(
+          {
+            ok: false,
+            error: "AI 자동 등록 설정을 조회하는 중 오류가 발생했습니다.",
+            detail: err instanceof Error ? err.message : String(err),
+          },
+          500
+        );
+      }
+    }
+
+    if (
+      url.pathname === "/api/admin/questions/ai-auto-config" &&
+      (request.method === "PUT" || request.method === "PATCH" || request.method === "POST")
+    ) {
+      try {
+        const body = await request.json().catch(() => null);
+        if (!body || typeof body !== "object" || Array.isArray(body)) {
+          return jsonResponse({ ok: false, error: "JSON 객체 형식의 요청 본문이 필요합니다." }, 400);
+        }
+
+        const updatedBy = adminAuth?.sub || adminAuth?.userKey || "admin";
+        let config = await updateAiAutoConfigInDb(env.DB, body, updatedBy);
+
+        let immediateResult = null;
+        if (body.runImmediately === true || body.runNow === true) {
+          const nowMs = Date.now();
+          const nowIso = new Date(nowMs).toISOString();
+          const nextRunAt = config.enabled
+            ? new Date(nowMs + config.intervalHours * 3600 * 1000).toISOString()
+            : null;
+
+          try {
+            immediateResult = await generateAndInsertAiQuestions(env.DB, env, {
+              count: config.count,
+              optionalTopic: config.topic,
+              optionalLevel: config.level,
+              category: config.category,
+              defaultAuthorKey: adminAuth?.sub ? `ai-auto-${adminAuth.sub}` : "ai-auto",
+              request,
+              auth: adminAuth,
+            });
+            config = await recordAiAutoRunResultInDb(env.DB, {
+              lastRunAt: nowIso,
+              nextRunAt,
+              lastStatus: "success",
+              lastGeneratedCount: immediateResult.generatedCount,
+              lastError: null,
+            });
+          } catch (runErr) {
+            config = await recordAiAutoRunResultInDb(env.DB, {
+              lastRunAt: nowIso,
+              nextRunAt,
+              lastStatus: "error",
+              lastGeneratedCount: 0,
+              lastError: runErr instanceof Error ? runErr.message : String(runErr),
+            });
+            throw runErr;
+          }
+        }
+
+        return jsonResponse({
+          ok: true,
+          dataSource: "db",
+          cronSchedule: "0 * * * *",
+          config,
+          ...(immediateResult ? { execution: immediateResult } : {}),
+        });
+      } catch (err) {
+        const status = err && typeof err === "object" && typeof err.status === "number" ? err.status : 500;
+        return jsonResponse(
+          {
+            ok: false,
+            error: status !== 500 ? err.message : "AI 자동 등록 설정을 저장하는 중 오류가 발생했습니다.",
+            ...(status === 500 ? { detail: err instanceof Error ? err.message : String(err) } : {}),
+          },
+          status
+        );
+      }
+    }
+
+    if (url.pathname === "/api/admin/questions/ai-auto-config/run-now" && request.method === "POST") {
+      const nowMs = Date.now();
+      const nowIso = new Date(nowMs).toISOString();
+      let config = await getAiAutoConfigFromDb(env.DB);
+      const nextRunAt = config.enabled
+        ? new Date(nowMs + config.intervalHours * 3600 * 1000).toISOString()
+        : null;
+
+      try {
+        const result = await generateAndInsertAiQuestions(env.DB, env, {
+          count: config.count,
+          optionalTopic: config.topic,
+          optionalLevel: config.level,
+          category: config.category,
+          defaultAuthorKey: adminAuth?.sub ? `ai-auto-${adminAuth.sub}` : "ai-auto",
+          request,
+          auth: adminAuth,
+        });
+
+        config = await recordAiAutoRunResultInDb(env.DB, {
+          lastRunAt: nowIso,
+          nextRunAt,
+          lastStatus: "success",
+          lastGeneratedCount: result.generatedCount,
+          lastError: null,
+        });
+
+        return jsonResponse(
+          {
+            ok: true,
+            dataSource: "db",
+            config,
+            ...result,
+          },
+          201
+        );
+      } catch (err) {
+        await recordAiAutoRunResultInDb(env.DB, {
+          lastRunAt: nowIso,
+          nextRunAt,
+          lastStatus: "error",
+          lastGeneratedCount: 0,
+          lastError: err instanceof Error ? err.message : String(err),
+        }).catch(() => {});
+
+        const status = err && typeof err === "object" && typeof err.status === "number" ? err.status : 500;
+        return jsonResponse(
+          {
+            ok: false,
+            error: status !== 500 ? err.message : "AI 자동 등록 즉시 실행 중 오류가 발생했습니다.",
+            detail: err instanceof Error ? err.message : String(err),
+          },
+          status
+        );
+      }
+    }
+
     if (url.pathname === "/api/admin/questions/ai-generate" && request.method === "POST") {
       try {
         let body = {};
@@ -850,66 +1076,21 @@ export default {
         const requestedCategory = String(body.category ?? "essential").trim();
         const category = requestedCategory === "anyone" ? "anyone" : "essential";
 
-        const generatedList = await generateAiQuestionsWithGemini(env.DB, env, optionalTopic, optionalLevel, count);
-
-        const createdQuestions = [];
-        let lastTotal = 0;
-
-        for (let idx = 0; idx < generatedList.length; idx++) {
-          const genItem = generatedList[idx];
-          const validated = validateCreateQuestionBody(
-            {
-              ...genItem,
-              category,
-            },
-            {
-              defaultAuthorKey: adminAuth?.sub ? `ai-admin-${adminAuth.sub}` : "ai-admin",
-              allowCustomIdNo: false,
-            },
-            request,
-            adminAuth
-          );
-
-          if (!validated.error) {
-            const qData = validated.data;
-            if (Array.isArray(qData.options) && qData.options.length >= 2) {
-              const correctText = qData.options[qData.answer];
-              const others = qData.options.filter((_, optIdx) => optIdx !== qData.answer);
-              for (let j = others.length - 1; j > 0; j--) {
-                const k = Math.floor(Math.random() * (j + 1));
-                [others[j], others[k]] = [others[k], others[j]];
-              }
-              const targetIdx = Math.floor(Math.random() * qData.options.length);
-              const shuffledOptions = [...others];
-              shuffledOptions.splice(targetIdx, 0, correctText);
-              qData.options = shuffledOptions;
-              qData.answer = targetIdx;
-              if (qData.explain) {
-                qData.explain = qData.explain.replace(
-                  /정답은\s*[1-4]번(입니다|이다|\.)?/g,
-                  (m, suffix = "") => `정답은 ${targetIdx + 1}번${suffix}`
-                );
-              }
-            }
-            const created = await insertQuestionToDb(env.DB, qData);
-            createdQuestions.push(created.question);
-            lastTotal = created.total;
-          }
-        }
-
-        if (createdQuestions.length === 0) {
-          return jsonResponse({ ok: false, error: "AI가 생성한 문제를 검증하거나 등록하는 데 실패했습니다.", raw: generatedList }, 400);
-        }
+        const result = await generateAndInsertAiQuestions(env.DB, env, {
+          count,
+          optionalTopic,
+          optionalLevel,
+          category,
+          defaultAuthorKey: adminAuth?.sub ? `ai-admin-${adminAuth.sub}` : "ai-admin",
+          request,
+          auth: adminAuth,
+        });
 
         return jsonResponse(
           {
             ok: true,
             dataSource: "db",
-            generatedCount: createdQuestions.length,
-            category,
-            categoryLabel: getCategoryLabel(category),
-            total: lastTotal,
-            questions: createdQuestions,
+            ...result,
           },
           201
         );
@@ -920,6 +1101,7 @@ export default {
             ok: false,
             error: status !== 500 ? err.message : "AI 문제 자동 생성 및 등록 중 오류가 발생했습니다.",
             detail: err instanceof Error ? err.message : String(err),
+            ...(err && typeof err === "object" && err.raw ? { raw: err.raw } : {}),
           },
           status
         );
@@ -980,8 +1162,9 @@ export default {
             );
           }
         }
-        const reseed = body.reseed !== false;
-        const result = await resetQuestionsInDb(env.DB, ALL_QUESTIONS, { reseed });
+        const seedQuestions = Array.isArray(body.questions) ? body.questions : [];
+        const reseed = body.reseed === true && seedQuestions.length > 0;
+        const result = await resetQuestionsInDb(env.DB, seedQuestions, { reseed });
 
         return jsonResponse({
           ok: true,
@@ -1166,5 +1349,59 @@ export default {
     }
 
     return jsonResponse({ ok: false, error: "Not found" }, 404);
+  },
+
+  async scheduled(controller, env, ctx) {
+    const runTask = async () => {
+      if (!env.DB) return;
+      await ensureQuestionsSchema(env.DB);
+      const config = await getAiAutoConfigFromDb(env.DB);
+      if (!config.enabled) return;
+
+      const nowMs = Date.now();
+      const graceMs = 2 * 60 * 1000;
+      const nextRunMs = config.nextRunAt ? Date.parse(config.nextRunAt) : 0;
+      if (config.nextRunAt && Number.isFinite(nextRunMs) && nowMs + graceMs < nextRunMs) {
+        return;
+      }
+
+      const lock = await tryAcquireAiAutoRunLock(env.DB);
+      if (!lock.acquired) return;
+
+      const nowIso = new Date(nowMs).toISOString();
+      const nextRunAt = new Date(nowMs + config.intervalHours * 3600 * 1000).toISOString();
+
+      try {
+        const result = await generateAndInsertAiQuestions(env.DB, env, {
+          count: config.count,
+          optionalTopic: config.topic,
+          optionalLevel: config.level,
+          category: config.category,
+          defaultAuthorKey: "ai-auto-scheduler",
+        });
+
+        await recordAiAutoRunResultInDb(env.DB, {
+          lastRunAt: nowIso,
+          nextRunAt,
+          lastStatus: "success",
+          lastGeneratedCount: result.generatedCount,
+          lastError: null,
+        });
+      } catch (err) {
+        await recordAiAutoRunResultInDb(env.DB, {
+          lastRunAt: nowIso,
+          nextRunAt,
+          lastStatus: "error",
+          lastGeneratedCount: 0,
+          lastError: err instanceof Error ? err.message : String(err),
+        });
+      }
+    };
+
+    if (ctx && typeof ctx.waitUntil === "function") {
+      ctx.waitUntil(runTask());
+    } else {
+      await runTask();
+    }
   },
 };

@@ -4,15 +4,25 @@
  * so both `/openapi.json` and `/docs` stay in sync for frontend developers.
  */
 
-export const API_VERSION = "1.17.0";
+export const API_VERSION = "1.18.0";
 
 export const API_CHANGELOG = [
   {
+    version: "1.18.0",
+    date: "2026-12-19",
+    summary: "서버 자동 AI 문제 생성 스케줄러(Cron Trigger) 및 관리자 설정 API(/api/admin/questions/ai-auto-config) 추가",
+    changes: [
+      "Cloudflare Workers Cron Trigger(`0 * * * *`) 및 `scheduled` 핸들러 추가 (관리자가 프론트엔드에 접속하지 않아도 설정된 주기마다 서버가 자동으로 5문제씩 AI 생성·등록)",
+      "GET / PUT / PATCH /api/admin/questions/ai-auto-config 엔드포인트 추가 (자동 등록 모드 ON/OFF, 실행 주기 시간 `intervalHours`, 회당 생성 수 `count`, 분류, 주제/난이도 힌트 설정 및 상태 조회)",
+      "POST /api/admin/questions/ai-auto-config/run-now 엔드포인트 추가 (현재 저장된 자동 등록 설정으로 즉시 1회 실행)",
+    ],
+  },
+  {
     version: "1.17.0",
     date: "2026-12-19",
-    summary: "기본 문제은행(1~60번) 정답 분산 및 관리자 일괄 보기·정답 재배치 API(POST /api/admin/questions/shuffle-answers) 추가",
+    summary: "정적 시드 파일(src/question.json) 제거 및 관리자 일괄 보기·정답 재배치 API(POST /api/admin/questions/shuffle-answers) 추가",
     changes: [
-      "src/question.json 60문항의 보기를 섞어 정답 인덱스가 1번(0)에 편중되지 않고 2~4번(1~3)에 균등 분포되도록 수정",
+      "정적 파일 src/question.json 제거 (모든 문제는 D1 DB 단일 소스로만 관리)",
       "POST /api/admin/questions/shuffle-answers 엔드포인트 추가 (기존 D1 DB 내 정답이 1번(0)인 문항들의 보기를 섞어 2~4번(1~3)으로 균등 재배치)",
       "AI 문제 생성 시에도 보기 순서를 무작위로 섞어 정답 번호가 1~4번에 고르게 분포되도록 개선",
     ],
@@ -686,6 +696,190 @@ export function getOpenApiSpec(serverOrigin = "") {
           },
         },
       },
+      "/api/admin/questions/ai-auto-config": {
+        get: {
+          tags: ["Admin"],
+          operationId: "getAiAutoGenerateConfig",
+          summary: "[관리자] 서버 AI 자동 문제 생성 스케줄러 설정 및 실행 상태 조회",
+          description:
+            "프론트엔드 관리자 화면에서 자동 등록 모드 ON/OFF, 실행 주기(몇 시간마다 실행), 회당 생성 문제 수(기본 5문제), 마지막 실행 시각, 다음 예정 실행 시각 등을 조회합니다. (관리자 인증 및 권한 필요)",
+          responses: {
+            200: {
+              description: "자동 등록 설정 조회 성공",
+              content: {
+                "application/json": {
+                  example: {
+                    ok: true,
+                    dataSource: "db",
+                    cronSchedule: "0 * * * *",
+                    config: {
+                      enabled: true,
+                      intervalHours: 6,
+                      count: 5,
+                      category: "essential",
+                      categoryLabel: "필수 문제",
+                      topic: "",
+                      level: "",
+                      lastRunAt: "2026-12-19T06:00:00.000Z",
+                      nextRunAt: "2026-12-19T12:00:00.000Z",
+                      lastStatus: "success",
+                      lastGeneratedCount: 5,
+                      lastError: null,
+                      updatedBy: "ee449ea3-1621-440e-b9df-05f8a213ef02",
+                      updatedAt: "2026-12-19 06:00:00",
+                    },
+                  },
+                },
+              },
+            },
+            401: {
+              description: "관리자 인증 실패",
+              content: {
+                "application/json": {
+                  schema: { $ref: "#/components/schemas/ErrorResponse" },
+                },
+              },
+            },
+          },
+        },
+        put: {
+          tags: ["Admin"],
+          operationId: "updateAiAutoGenerateConfig",
+          summary: "[관리자] 서버 AI 자동 문제 생성 스케줄러 설정 변경 (ON/OFF, 주기 시간 등)",
+          description:
+            "관리자가 프론트엔드에서 자동 등록 모드 ON/OFF(`enabled`), 실행 주기(`intervalHours`, 1~168시간), 1회 생성 수(`count`, 기본 5문제), 분류(`category`), 선택 주제(`topic`)·난이도(`level`)를 설정합니다. `PATCH` 또는 `POST`도 동일하게 지원하며, `runImmediately: true`를 함께 전달하면 저장과 동시에 1회 즉시 생성도 실행합니다.",
+          requestBody: {
+            required: true,
+            content: {
+              "application/json": {
+                schema: {
+                  type: "object",
+                  properties: {
+                    enabled: {
+                      type: "boolean",
+                      description: "자동 등록 모드 ON(true) / OFF(false)",
+                      example: true,
+                    },
+                    intervalHours: {
+                      type: "integer",
+                      minimum: 1,
+                      maximum: 168,
+                      description: "실행 주기 (시간 단위, 1~168시간, 예: 6이면 6시간마다 실행)",
+                      example: 6,
+                    },
+                    count: {
+                      type: "integer",
+                      minimum: 1,
+                      maximum: 10,
+                      default: 5,
+                      description: "회당 자동 생성할 문제 수 (기본 5문제)",
+                      example: 5,
+                    },
+                    category: {
+                      type: "string",
+                      enum: ["essential", "anyone"],
+                      default: "essential",
+                      description: "저장할 문제 분류",
+                    },
+                    topic: {
+                      type: "string",
+                      description: "선택 주제 힌트 (빈 문자열이면 전체 주제에서 자동 출제)",
+                      example: "",
+                    },
+                    level: {
+                      type: "string",
+                      description: "선택 난이도 (빈 문자열이면 자동 배분)",
+                      example: "",
+                    },
+                    runImmediately: {
+                      type: "boolean",
+                      default: false,
+                      description: "true 전달 시 설정 저장과 함께 즉시 1회 실행",
+                    },
+                  },
+                },
+              },
+            },
+          },
+          responses: {
+            200: {
+              description: "자동 등록 설정 저장 성공",
+              content: {
+                "application/json": {
+                  example: {
+                    ok: true,
+                    dataSource: "db",
+                    cronSchedule: "0 * * * *",
+                    config: {
+                      enabled: true,
+                      intervalHours: 6,
+                      count: 5,
+                      category: "essential",
+                      categoryLabel: "필수 문제",
+                      topic: "",
+                      level: "",
+                      lastRunAt: null,
+                      nextRunAt: "2026-12-19T12:00:00.000Z",
+                      lastStatus: "idle",
+                      lastGeneratedCount: 0,
+                      lastError: null,
+                    },
+                  },
+                },
+              },
+            },
+            400: {
+              description: "유효하지 않은 설정 값",
+              content: {
+                "application/json": {
+                  schema: { $ref: "#/components/schemas/ErrorResponse" },
+                },
+              },
+            },
+            401: {
+              description: "관리자 인증 실패",
+              content: {
+                "application/json": {
+                  schema: { $ref: "#/components/schemas/ErrorResponse" },
+                },
+              },
+            },
+          },
+        },
+        patch: {
+          tags: ["Admin"],
+          operationId: "patchAiAutoGenerateConfig",
+          summary: "[관리자] 서버 AI 자동 문제 생성 설정 부분 수정 (PUT과 동일)",
+          description: "`PUT /api/admin/questions/ai-auto-config` 와 동일하게 동작합니다.",
+          responses: {
+            200: {
+              description: "자동 등록 설정 저장 성공",
+            },
+          },
+        },
+      },
+      "/api/admin/questions/ai-auto-config/run-now": {
+        post: {
+          tags: ["Admin"],
+          operationId: "runAiAutoGenerateNow",
+          summary: "[관리자] 저장된 자동 등록 설정으로 즉시 1회 실행",
+          description:
+            "현재 DB에 저장된 `ai_auto_config` 설정(count, category, topic, level)을 그대로 사용해 즉시 AI 문제 생성 및 등록을 1회 실행하고 실행 이력(`lastRunAt`, `nextRunAt`, `lastStatus`)을 갱신합니다.",
+          responses: {
+            201: {
+              description: "즉시 실행 및 문항 등록 성공",
+            },
+            401: {
+              description: "관리자 인증 실패",
+              content: {
+                "application/json": {
+                  schema: { $ref: "#/components/schemas/ErrorResponse" },
+                },
+              },
+            },
+          },
+        },
+      },
       "/api/admin/questions": {
         post: {
           tags: ["Admin"],
@@ -1050,19 +1244,13 @@ export function getOpenApiSpec(serverOrigin = "") {
           operationId: "resetQuizQuestionsInDb",
           summary: "[관리자] DB 전체 문항 초기화",
           description:
-            "DB에 추가/수정된 문항 데이터에 오류가 발생했을 때 `questions` 테이블의 모든 문항을 한 번의 트랜잭션으로 초기화합니다(`submissions` 제출 이력은 건드리지 않음). 기본값(`reseed: true`)은 전체 삭제 후 `src/question.json` 원본 60문항을 복구하며, `reseed: false`를 전달하면 테이블을 0건으로 비웁니다.",
+            "DB에 추가/수정된 문항 데이터에 오류가 발생했을 때 `questions` 테이블의 모든 문항을 한 번의 트랜잭션으로 초기화합니다(`submissions` 제출 이력은 건드리지 않음). 기본값은 테이블을 0건으로 비우며, `reseed: true`와 `questions` 배열을 함께 전달하면 해당 문항들로 복구 적재합니다.",
           requestBody: {
             required: false,
             content: {
               "application/json": {
                 schema: { $ref: "#/components/schemas/ResetQuestionsRequest" },
                 examples: {
-                  restoreDefault: {
-                    summary: "원본 60문항으로 복구 초기화",
-                    value: {
-                      reseed: true,
-                    },
-                  },
                   truncateOnly: {
                     summary: "DB 문항 전체 비우기 (0건)",
                     value: {
@@ -1382,7 +1570,7 @@ export function getOpenApiSpec(serverOrigin = "") {
           operationId: "initQuestionsTable",
           summary: "D1 questions 테이블 생성 및 선택적 초기 데이터 적재",
           description:
-            "`CREATE TABLE IF NOT EXISTS questions` 를 실행해 SQLite 테이블을 즉시 생성합니다. 본문에 `{ \"seed\": true }` 를 함께 전달하면 `src/question.json`의 60문항을 D1 테이블에 upsert 적재합니다. (`ADMIN_TOKEN` 시크릿이 설정된 경우 `Authorization: Bearer <token>` 또는 `X-Admin-Token` 헤더 필요)",
+            "`CREATE TABLE IF NOT EXISTS questions` 를 실행해 SQLite 테이블을 즉시 생성합니다. 본문에 `{ \"seed\": true, \"questions\": [...] }` 를 함께 전달하면 전달된 문항 배열을 D1 테이블에 upsert 적재합니다. (`ADMIN_TOKEN` 시크릿이 설정된 경우 `Authorization: Bearer <token>` 또는 `X-Admin-Token` 헤더 필요)",
           requestBody: {
             required: false,
             content: {
@@ -1393,12 +1581,6 @@ export function getOpenApiSpec(serverOrigin = "") {
                     summary: "테이블 스키마만 생성",
                     value: {
                       seed: false,
-                    },
-                  },
-                  schemaAndSeed: {
-                    summary: "테이블 생성 + 60문항 적재",
-                    value: {
-                      seed: true,
                     },
                   },
                 },
@@ -2055,7 +2237,7 @@ export function getOpenApiSpec(serverOrigin = "") {
             seed: {
               type: "boolean",
               default: false,
-              description: "true 전달 시 src/question.json의 60문항을 questions 테이블에 함께 적재(upsert)",
+              description: "true와 함께 questions 배열 전달 시 questions 테이블에 함께 적재(upsert)",
               example: false,
             },
           },
