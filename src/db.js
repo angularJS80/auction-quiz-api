@@ -2637,30 +2637,35 @@ export async function getRankLeaderboardFromDb(db, { limit = 20, currentUserKey 
 
 export const SUPPORTED_AI_MODELS = [
   {
-    id: "gemini-2.5-flash",
-    name: "Gemini 2.5 Flash",
+    id: "gemini-3.5-flash-lite",
+    name: "Gemini 3.5 Flash-Lite",
     description: "빠른 응답 속도와 경제적인 비용, 4지선다 경매 퀴즈 출제 최적화 (기본 권장)",
     isDefault: true,
   },
   {
-    id: "gemini-2.5-pro",
-    name: "Gemini 2.5 Pro",
-    description: "복합 권리분석 및 심화 법리 문제에 뛰어난 최고 성능 모델",
+    id: "gemini-3.8-flash",
+    name: "Gemini 3.8 Flash",
+    description: "복합 권리분석 및 심화 법리 문제에 뛰어난 무료 티어 모델",
   },
   {
-    id: "gemini-flash-latest",
-    name: "Gemini Flash Latest",
-    description: "Google AI Studio 최신 Flash 모델 별칭",
+    id: "gemini-4-hydrogen",
+    name: "Gemini 4 Hydrogen",
+    description: "무료 티어로 제공되는 경량 고속 출제 모델",
   },
   {
-    id: "gemini-pro-latest",
-    name: "Gemini Pro Latest",
-    description: "Google AI Studio 최신 Pro 모델 별칭",
+    id: "gemini-3.1-flash-lite",
+    name: "Gemini 3.1 Flash-Lite",
+    description: "초경량 백업용 모델 (한도 초과 시 폴백)",
   },
   {
-    id: "gemini-helium",
-    name: "Gemini Helium",
-    description: "경량 고속 출제 모델",
+    id: "gemini-3.6-flash",
+    name: "Gemini 3.6 Flash",
+    description: "안정적인 이전 Flash 세대 모델",
+  },
+  {
+    id: "gemma-4-31b-it",
+    name: "Gemma 4 31B",
+    description: "무료 전용 오픈 웨이트 모델",
   },
 ];
 
