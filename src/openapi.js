@@ -4,9 +4,21 @@
  * so both `/openapi.json` and `/docs` stay in sync for frontend developers.
  */
 
-export const API_VERSION = "1.26.0";
+export const API_VERSION = "1.27.0";
 
 export const API_CHANGELOG = [
+  {
+    version: "1.27.0",
+    date: "2026-12-20",
+    summary: "AI 문제 자동 생성 및 즉시 생성 시 AI 모델 선택 기능 추가 (GET /api/admin/questions/ai-models, ai_auto_config.model)",
+    changes: [
+      "AI 문제 자동 출제 설정(ai_auto_config)에 model 필드 추가 (기본값: 'gemini-2.5-flash')",
+      "GET /api/admin/questions/ai-models 엔드포인트 추가 (사용 가능한 Gemini AI 모델 목록 및 기본 모델 반환)",
+      "GET /api/admin/questions/ai-auto-config 응답에 availableModels 배열 및 config.model 포함",
+      "PUT/PATCH/POST /api/admin/questions/ai-auto-config 및 run-now, POST /api/admin/questions/ai-generate에서 model 지정 지원",
+      "스케줄러(cron) 및 즉시 실행 시 저장된 model(예: gemini-2.5-flash, gemini-2.5-pro, gemini-flash-latest 등)로 Google GenAI 호출",
+    ],
+  },
   {
     version: "1.26.0",
     date: "2026-12-20",
@@ -1351,6 +1363,12 @@ export function getOpenApiSpec(serverOrigin = "") {
                 schema: {
                   type: "object",
                   properties: {
+                    model: {
+                      type: "string",
+                      default: "gemini-2.5-flash",
+                      description: "생성에 사용할 Gemini AI 모델 (예: gemini-2.5-flash, gemini-2.5-pro, gemini-flash-latest 등)",
+                      example: "gemini-2.5-flash",
+                    },
                     count: {
                       type: "integer",
                       minimum: 1,
@@ -1467,8 +1485,16 @@ export function getOpenApiSpec(serverOrigin = "") {
                     ok: true,
                     dataSource: "db",
                     cronSchedule: "* * * * *",
+                    availableModels: [
+                      { id: "gemini-2.5-flash", name: "Gemini 2.5 Flash (권장)", description: "가장 빠르고 경제적이며 대다수의 퀴즈 생성에 최적화된 최신 경량 모델", recommended: true },
+                      { id: "gemini-2.5-pro", name: "Gemini 2.5 Pro", description: "심층 법리 및 정밀한 권리분석 추론 능력이 뛰어난 고성능 모델", recommended: false },
+                      { id: "gemini-flash-latest", name: "Gemini Flash Latest", description: "최신 Flash 모델 자동 배포 트랙", recommended: false },
+                      { id: "gemini-pro-latest", name: "Gemini Pro Latest", description: "최신 Pro 모델 자동 배포 트랙", recommended: false },
+                      { id: "gemini-helium", name: "Gemini Helium", description: "초저지연 경량 AI 모델", recommended: false },
+                    ],
                     config: {
                       enabled: true,
+                      model: "gemini-2.5-flash",
                       intervalMinutes: 360,
                       intervalHours: 6,
                       count: 5,
@@ -1515,6 +1541,12 @@ export function getOpenApiSpec(serverOrigin = "") {
                       type: "boolean",
                       description: "자동 등록 모드 ON(true) / OFF(false)",
                       example: true,
+                    },
+                    model: {
+                      type: "string",
+                      default: "gemini-2.5-flash",
+                      description: "자동 출제에 사용할 Gemini AI 모델 (예: gemini-2.5-flash, gemini-2.5-pro, gemini-flash-latest, gemini-pro-latest, gemini-helium 등)",
+                      example: "gemini-2.5-flash",
                     },
                     intervalMinutes: {
                       type: "integer",
@@ -1573,8 +1605,16 @@ export function getOpenApiSpec(serverOrigin = "") {
                     ok: true,
                     dataSource: "db",
                     cronSchedule: "* * * * *",
+                    availableModels: [
+                      { id: "gemini-2.5-flash", name: "Gemini 2.5 Flash (권장)", description: "가장 빠르고 경제적이며 대다수의 퀴즈 생성에 최적화된 최신 경량 모델", recommended: true },
+                      { id: "gemini-2.5-pro", name: "Gemini 2.5 Pro", description: "심층 법리 및 정밀한 권리분석 추론 능력이 뛰어난 고성능 모델", recommended: false },
+                      { id: "gemini-flash-latest", name: "Gemini Flash Latest", description: "최신 Flash 모델 자동 배포 트랙", recommended: false },
+                      { id: "gemini-pro-latest", name: "Gemini Pro Latest", description: "최신 Pro 모델 자동 배포 트랙", recommended: false },
+                      { id: "gemini-helium", name: "Gemini Helium", description: "초저지연 경량 AI 모델", recommended: false },
+                    ],
                     config: {
                       enabled: true,
+                      model: "gemini-2.5-flash",
                       intervalMinutes: 360,
                       intervalHours: 6,
                       count: 5,
@@ -1628,10 +1668,89 @@ export function getOpenApiSpec(serverOrigin = "") {
           operationId: "runAiAutoGenerateNow",
           summary: "[관리자] 저장된 자동 등록 설정으로 즉시 1회 실행",
           description:
-            "현재 DB에 저장된 `ai_auto_config` 설정(count, category, topic, level)을 그대로 사용해 즉시 AI 문제 생성 및 등록을 1회 실행하고 실행 이력(`lastRunAt`, `nextRunAt`, `lastStatus`)을 갱신합니다.",
+            "현재 DB에 저장된 `ai_auto_config` 설정(model, count, category, topic, level)을 그대로 사용해 즉시 AI 문제 생성 및 등록을 1회 실행하고 실행 이력(`lastRunAt`, `nextRunAt`, `lastStatus`)을 갱신합니다. 요청 본문에 `model`을 전달해 이번 실행에만 특정 모델을 1회 지정할 수도 있습니다.",
+          requestBody: {
+            required: false,
+            content: {
+              "application/json": {
+                schema: {
+                  type: "object",
+                  properties: {
+                    model: {
+                      type: "string",
+                      description: "이번 실행에만 1회 임시 적용할 Gemini AI 모델 (미지정 시 저장된 config.model 사용)",
+                      example: "gemini-2.5-flash",
+                    },
+                  },
+                },
+              },
+            },
+          },
           responses: {
             201: {
               description: "즉시 실행 및 문항 등록 성공",
+            },
+            401: {
+              description: "관리자 인증 실패",
+              content: {
+                "application/json": {
+                  schema: { $ref: "#/components/schemas/ErrorResponse" },
+                },
+              },
+            },
+          },
+        },
+      },
+      "/api/admin/questions/ai-models": {
+        get: {
+          tags: ["Admin"],
+          operationId: "getAiModels",
+          summary: "[관리자] 자동 출제에 사용 가능한 Gemini AI 모델 목록 조회",
+          description:
+            "관리자 화면에서 자동 문제 생성 및 즉시 생성 시 선택할 수 있는 지원 Gemini AI 모델 목록(gemini-2.5-flash, gemini-2.5-pro, gemini-flash-latest, gemini-pro-latest, gemini-helium 등)과 기본 권장 모델을 조회합니다. (관리자 인증 및 권한 필요)",
+          responses: {
+            200: {
+              description: "AI 모델 목록 조회 성공",
+              content: {
+                "application/json": {
+                  example: {
+                    ok: true,
+                    defaultModel: "gemini-2.5-flash",
+                    models: [
+                      {
+                        id: "gemini-2.5-flash",
+                        name: "Gemini 2.5 Flash (권장)",
+                        description: "가장 빠르고 경제적이며 대다수의 퀴즈 생성에 최적화된 최신 경량 모델",
+                        recommended: true,
+                      },
+                      {
+                        id: "gemini-2.5-pro",
+                        name: "Gemini 2.5 Pro",
+                        description: "심층 법리 및 정밀한 권리분석 추론 능력이 뛰어난 고성능 모델",
+                        recommended: false,
+                      },
+                      {
+                        id: "gemini-flash-latest",
+                        name: "Gemini Flash Latest",
+                        description: "최신 Flash 모델 자동 배포 트랙",
+                        recommended: false,
+                      },
+                      {
+                        id: "gemini-pro-latest",
+                        name: "Gemini Pro Latest",
+                        description: "최신 Pro 모델 자동 배포 트랙",
+                        recommended: false,
+                      },
+                      {
+                        id: "gemini-helium",
+                        name: "Gemini Helium",
+                        description: "초저지연 경량 AI 모델",
+                        recommended: false,
+                      },
+                    ],
+                  },
+                },
+              },
             },
             401: {
               description: "관리자 인증 실패",

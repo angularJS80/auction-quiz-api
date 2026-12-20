@@ -26,6 +26,7 @@ import {
   updateAiAutoConfigInDb,
   RANK_RULES,
   RANK_TIERS,
+  SUPPORTED_AI_MODELS,
   addCommentToDb,
   deleteCommentFromDb,
   getRankLeaderboardFromDb,
@@ -455,7 +456,14 @@ function validateUpdateQuestionBody(body) {
   return { data: patch };
 }
 
-async function generateAiQuestionsWithGemini(db, env, optionalTopic, optionalLevel, count = 5) {
+async function generateAiQuestionsWithGemini(
+  db,
+  env,
+  optionalTopic,
+  optionalLevel,
+  count = 5,
+  model = "gemini-2.5-flash"
+) {
   const apiKey = env.GEMINI_API_KEY || env.GOOGLE_API_KEY;
   if (!apiKey) {
     const err = new Error("GEMINI_API_KEY 또는 GOOGLE_API_KEY 환경 변수가 설정되어 있지 않습니다.");
@@ -492,10 +500,12 @@ ${optionalLevel ? `요청된 난이도: ${optionalLevel}` : ""}
     httpOptions: { headers: { "User-Agent": "aistudio-build" } },
   });
 
+  const targetModel = String(model || "").trim() || "gemini-2.5-flash";
+
   let interaction;
   try {
     interaction = await ai.interactions.create({
-      model: "gemini-helium",
+      model: targetModel,
       input: prompt,
       system_instruction:
         "당신은 대한민국 부동산 경매 권리분석 및 주택임대차보호법 전문 출제위원입니다. 기존 문제와 중복되지 않는 정확한 4지선다형 경매 퀴즈를 지정된 JSON 배열 스키마로만 응답하세요.",
@@ -572,6 +582,7 @@ async function generateAndInsertAiQuestions(db, env, options = {}) {
     optionalTopic = "",
     optionalLevel = "",
     category = "essential",
+    model = "gemini-2.5-flash",
     defaultAuthorKey = "ai-admin",
     request = null,
     auth = null,
@@ -579,13 +590,15 @@ async function generateAndInsertAiQuestions(db, env, options = {}) {
 
   const normalizedCount = Math.min(Math.max(Number(count ?? 5) || 5, 1), 10);
   const normalizedCategory = category === "anyone" ? "anyone" : "essential";
+  const targetModel = String(model || "").trim() || "gemini-2.5-flash";
 
   const generatedList = await generateAiQuestionsWithGemini(
     db,
     env,
     optionalTopic,
     optionalLevel,
-    normalizedCount
+    normalizedCount,
+    targetModel
   );
 
   const createdQuestions = [];
@@ -644,6 +657,7 @@ async function generateAndInsertAiQuestions(db, env, options = {}) {
     category: normalizedCategory,
     categoryLabel: getCategoryLabel(normalizedCategory),
     generatedCount: createdQuestions.length,
+    model: targetModel,
     total: lastTotal,
     questions: createdQuestions,
   };
@@ -1455,6 +1469,14 @@ export default {
         );
       }
     }
+    if (url.pathname === "/api/admin/questions/ai-models" && request.method === "GET") {
+      return jsonResponse({
+        ok: true,
+        defaultModel: "gemini-2.5-flash",
+        models: SUPPORTED_AI_MODELS,
+      });
+    }
+
     if (url.pathname === "/api/admin/questions/ai-auto-config" && request.method === "GET") {
       try {
         const config = await getAiAutoConfigFromDb(env.DB);
@@ -1463,6 +1485,7 @@ export default {
           dataSource: "db",
           cronSchedule: "* * * * *",
           config,
+          availableModels: SUPPORTED_AI_MODELS,
         });
       } catch (err) {
         return jsonResponse(
@@ -1503,6 +1526,7 @@ export default {
               optionalTopic: config.topic,
               optionalLevel: config.level,
               category: config.category,
+              model: config.model,
               defaultAuthorKey: adminAuth?.sub ? `ai-auto-${adminAuth.sub}` : "ai-auto",
               request,
               auth: adminAuth,
@@ -1531,6 +1555,7 @@ export default {
           dataSource: "db",
           cronSchedule: "* * * * *",
           config,
+          availableModels: SUPPORTED_AI_MODELS,
           ...(immediateResult ? { execution: immediateResult } : {}),
         });
       } catch (err) {
@@ -1554,12 +1579,16 @@ export default {
         ? new Date(nowMs + config.intervalMinutes * 60 * 1000).toISOString()
         : null;
 
+      const body = await request.json().catch(() => ({}));
+      const runModel = body && typeof body === "object" && body.model ? String(body.model).trim() : config.model;
+
       try {
         const result = await generateAndInsertAiQuestions(env.DB, env, {
           count: config.count,
           optionalTopic: config.topic,
           optionalLevel: config.level,
           category: config.category,
+          model: runModel || config.model,
           defaultAuthorKey: adminAuth?.sub ? `ai-auto-${adminAuth.sub}` : "ai-auto",
           request,
           auth: adminAuth,
@@ -1617,11 +1646,14 @@ export default {
         const requestedCategory = String(body.category ?? "essential").trim();
         const category = requestedCategory === "anyone" ? "anyone" : "essential";
 
+        const requestedModel = String(body.model ?? "gemini-2.5-flash").trim() || "gemini-2.5-flash";
+
         const result = await generateAndInsertAiQuestions(env.DB, env, {
           count,
           optionalTopic,
           optionalLevel,
           category,
+          model: requestedModel,
           defaultAuthorKey: adminAuth?.sub ? `ai-admin-${adminAuth.sub}` : "ai-admin",
           request,
           auth: adminAuth,
@@ -2081,6 +2113,7 @@ export default {
           optionalTopic: config.topic,
           optionalLevel: config.level,
           category: config.category,
+          model: config.model,
           defaultAuthorKey: "ai-auto-scheduler",
         });
 

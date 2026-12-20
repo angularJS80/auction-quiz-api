@@ -98,6 +98,7 @@ const env = {
   SUPABASE_URL: process.env.SUPABASE_URL || localEnv.SUPABASE_URL || "https://glbthfxfitadxwimmdat.supabase.co",
   SUPABASE_PUBLISHABLE_KEY: process.env.SUPABASE_PUBLISHABLE_KEY || localEnv.SUPABASE_PUBLISHABLE_KEY || "sb_publishable_ZCnepEI6erhNsr9_flD1HA_F1zP1ULD",
   ADMIN_USER_IDS: process.env.ADMIN_USER_IDS || localEnv.ADMIN_USER_IDS || "ee449ea3-1621-440e-b9df-05f8a213ef02",
+  ADMIN_TOKEN: process.env.ADMIN_TOKEN || localEnv.ADMIN_TOKEN || "admin-dev-secret",
   GEMINI_API_KEY: process.env.GEMINI_API_KEY || localEnv.GEMINI_API_KEY || "",
   GOOGLE_API_KEY: process.env.GOOGLE_API_KEY || localEnv.GOOGLE_API_KEY || "",
 };

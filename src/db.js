@@ -90,6 +90,7 @@ CREATE TABLE IF NOT EXISTS ai_auto_config (
   category TEXT NOT NULL DEFAULT 'essential',
   topic TEXT NOT NULL DEFAULT '',
   level TEXT NOT NULL DEFAULT '',
+  model TEXT NOT NULL DEFAULT 'gemini-2.5-flash',
   last_run_at TEXT,
   next_run_at TEXT,
   last_status TEXT NOT NULL DEFAULT 'idle',
@@ -1130,6 +1131,7 @@ export async function shuffleQuestionsAnswersInDb(db, config = {}) {
 function formatAiAutoConfigRow(row) {
   const category = row?.category === "anyone" ? "anyone" : "essential";
   const intervalMinutes = Number(row?.interval_minutes ?? (Number(row?.interval_hours ?? 6) * 60));
+  const model = String(row?.model || "gemini-2.5-flash").trim() || "gemini-2.5-flash";
   return {
     enabled: Boolean(row?.enabled),
     intervalMinutes,
@@ -1139,6 +1141,7 @@ function formatAiAutoConfigRow(row) {
     categoryLabel: getCategoryLabel(category),
     topic: row?.topic || "",
     level: row?.level || "",
+    model,
     lastRunAt: row?.last_run_at || null,
     nextRunAt: row?.next_run_at || null,
     lastStatus: row?.last_status || "idle",
@@ -1161,13 +1164,16 @@ export async function getAiAutoConfigFromDb(db) {
       await db.prepare("ALTER TABLE ai_auto_config ADD COLUMN interval_minutes INTEGER NOT NULL DEFAULT 360").run();
       await db.prepare("UPDATE ai_auto_config SET interval_minutes = interval_hours * 60 WHERE interval_minutes IS NULL OR interval_minutes = 360").run();
     }
+    if (!cols.has("model")) {
+      await db.prepare("ALTER TABLE ai_auto_config ADD COLUMN model TEXT NOT NULL DEFAULT 'gemini-2.5-flash'").run();
+    }
   } catch {
     // ignore
   }
 
   const row = await db
     .prepare(
-      `SELECT id, enabled, interval_hours, interval_minutes, count, category, topic, level,
+      `SELECT id, enabled, interval_hours, interval_minutes, count, category, topic, level, model,
               last_run_at, next_run_at, last_status, last_generated_count, last_error,
               updated_by, updated_at
        FROM ai_auto_config WHERE id = 1`
@@ -1241,6 +1247,17 @@ export async function updateAiAutoConfigInDb(db, patch, updatedBy = "admin") {
   const nextLevel =
     patch.level !== undefined ? String(patch.level ?? "").trim() : current.level;
 
+  let nextModel = current.model;
+  if (patch.model !== undefined) {
+    const rawModel = String(patch.model ?? "").trim();
+    if (!rawModel) {
+      const err = new Error("model(AI 모델) 값은 비어 있을 수 없습니다.");
+      err.status = 400;
+      throw err;
+    }
+    nextModel = rawModel;
+  }
+
   const nowMs = Date.now();
   const intervalMs = nextIntervalMinutes * 60 * 1000;
   const intervalChanged =
@@ -1271,8 +1288,9 @@ export async function updateAiAutoConfigInDb(db, patch, updatedBy = "admin") {
            category = ?5,
            topic = ?6,
            level = ?7,
-           next_run_at = ?8,
-           updated_by = ?9,
+           model = ?8,
+           next_run_at = ?9,
+           updated_by = ?10,
            updated_at = datetime('now')
        WHERE id = 1`
     )
@@ -1284,6 +1302,7 @@ export async function updateAiAutoConfigInDb(db, patch, updatedBy = "admin") {
       nextCategory,
       nextTopic,
       nextLevel,
+      nextModel,
       nextRunAt,
       String(updatedBy || "admin")
     )
@@ -2615,4 +2634,33 @@ export async function getRankLeaderboardFromDb(db, { limit = 20, currentUserKey 
     tiers: RANK_TIERS,
   };
 }
+
+export const SUPPORTED_AI_MODELS = [
+  {
+    id: "gemini-2.5-flash",
+    name: "Gemini 2.5 Flash",
+    description: "빠른 응답 속도와 경제적인 비용, 4지선다 경매 퀴즈 출제 최적화 (기본 권장)",
+    isDefault: true,
+  },
+  {
+    id: "gemini-2.5-pro",
+    name: "Gemini 2.5 Pro",
+    description: "복합 권리분석 및 심화 법리 문제에 뛰어난 최고 성능 모델",
+  },
+  {
+    id: "gemini-flash-latest",
+    name: "Gemini Flash Latest",
+    description: "Google AI Studio 최신 Flash 모델 별칭",
+  },
+  {
+    id: "gemini-pro-latest",
+    name: "Gemini Pro Latest",
+    description: "Google AI Studio 최신 Pro 모델 별칭",
+  },
+  {
+    id: "gemini-helium",
+    name: "Gemini Helium",
+    description: "경량 고속 출제 모델",
+  },
+];
 
