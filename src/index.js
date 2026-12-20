@@ -157,7 +157,7 @@ function buildQuestionsResponse(allItems, dataSource, dayNum, limitNum) {
   let questions = allItems;
   if (dayNum !== null && total > 0) {
     const count = Math.min(effectiveLimit ?? 5, total);
-    const startIdx = (dayNum - 1) % total;
+    const startIdx = ((dayNum - 1) * count) % total;
     const picked = [];
     for (let slot = 0; slot < count; slot++) {
       const idx = (startIdx + slot) % total;

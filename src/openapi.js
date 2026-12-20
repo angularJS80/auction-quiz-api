@@ -347,7 +347,7 @@ export function getOpenApiSpec(serverOrigin = "") {
               name: "day",
               in: "query",
               required: false,
-              description: "조회할 연중 일차 (1~365). 지정 시 해당 일차부터 순환 슬라이싱하며 limit 기본값은 5입니다.",
+              description: "조회할 연중 일차 (1~365). limit(기본값 5) 단위로 겹치지 않게 순환 슬라이싱합니다 (예: day=1은 1~5번, day=2는 6~10번).",
               schema: {
                 type: "integer",
                 minimum: 1,
