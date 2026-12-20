@@ -4,9 +4,19 @@
  * so both `/openapi.json` and `/docs` stay in sync for frontend developers.
  */
 
-export const API_VERSION = "1.25.0";
+export const API_VERSION = "1.26.0";
 
 export const API_CHANGELOG = [
+  {
+    version: "1.26.0",
+    date: "2026-12-20",
+    summary: "365일 수건 돌리기 순환 오프셋 및 일차별 점진 난이도 상승 적용 (오늘=가장 쉬움, 어제=365일차 가장 어려움)",
+    changes: [
+      "GET /api/db/questions?day=N 호출 시 미풀이 문제를 풀기 전에도 dayOffset = (day - startDay + 365) % 365 만큼 이동해 오늘·내일·모레 문제가 항상 서로 다르게 반환되도록 수정",
+      "사용자별 시작 일차(user_ranks.start_day, 기본값 첫 접속 KST 연중 일차)를 기준으로 1일차(브론즈)부터 365일차(어제, 그랜드 마스터)까지 난이도가 점진적으로 상승하도록 적용",
+      "startDay(1~365) 테스트/미리보기 파라미터 및 rankDifficulty 내 startDay·dayOffset·cycleDay·userTier·cycleTier 메타 추가",
+    ],
+  },
   {
     version: "1.25.0",
     date: "2026-12-20",
@@ -435,6 +445,13 @@ export function getOpenApiSpec(serverOrigin = "") {
               required: false,
               description: "이미 푼 문제(submissions 이력) 자동 제외 여부. 인증 토큰 또는 userKey가 있으면 기본 true이며, 모두 푼 경우 가장 오래전에 푼 문제부터 순환 재출제합니다.",
               schema: { type: "boolean", default: true },
+            },
+            {
+              name: "startDay",
+              in: "query",
+              required: false,
+              description: "365일 순환 사이클의 기준 시작 일차 (1~365, 선택). 생략 시 사용자별 최초 접속 KST 일차를 사용하며, startDay가 1일차(쉬움)이고 직전 날(startDay-1)이 365일차(가장 어려움)가 됩니다.",
+              schema: { type: "integer", minimum: 1, maximum: 365, example: 354 },
             },
             {
               name: "day",

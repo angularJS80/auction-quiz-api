@@ -139,6 +139,7 @@ CREATE TABLE IF NOT EXISTS user_ranks (
   total_correct INTEGER NOT NULL DEFAULT 0,
   last_goal_date TEXT,
   last_active_date TEXT,
+  start_day INTEGER,
   updated_at TEXT NOT NULL DEFAULT (datetime('now'))
 )`;
 
@@ -178,6 +179,14 @@ async function migrateUserDailyProgressColumnsIfNeeded(db) {
   }
   if (migrations.length > 0) {
     await db.batch(migrations);
+  }
+}
+
+async function migrateUserRanksColumnsIfNeeded(db) {
+  const pragmaRes = await db.prepare("PRAGMA table_info(user_ranks)").all();
+  const existingCols = new Set((pragmaRes?.results || []).map((col) => col.name));
+  if (!existingCols.has("start_day")) {
+    await db.prepare("ALTER TABLE user_ranks ADD COLUMN start_day INTEGER").run();
   }
 }
 
@@ -232,6 +241,7 @@ export async function ensureQuestionsSchema(db, options = {}) {
       ]);
       await migrateQuestionsColumnsIfNeeded(db);
       await migrateUserDailyProgressColumnsIfNeeded(db);
+      await migrateUserRanksColumnsIfNeeded(db);
     })().catch((err) => {
       schemaInitPromise = null;
       throw err;
@@ -1852,9 +1862,34 @@ export function selectQuestionsForRankTier(
     limitNum = null,
     solvedMap = null,
     excludeSolved = true,
+    startDay = null,
+    useCycleProgression = true,
   } = {}
 ) {
-  const { tier, profile } = getDifficultyProfileForTier(tierKey);
+  const userTierIndex = Math.max(
+    0,
+    RANK_TIERS.findIndex((t) => t.key === String(tierKey ?? "").trim().toLowerCase())
+  );
+  const userTier = RANK_TIERS[userTierIndex];
+  const effectiveStartDay =
+    Number.isInteger(startDay) && startDay >= 1 && startDay <= 365
+      ? startDay
+      : getKstDayOfYear();
+  const dayOffset =
+    dayNum !== null ? ((dayNum - effectiveStartDay) % 365 + 365) % 365 : 0;
+  const cycleDay = dayNum !== null ? dayOffset + 1 : null;
+  const cycleTier = dayNum !== null ? getCycleTierForOffset(dayOffset) : userTier;
+  const cycleTierIndex = Math.max(
+    0,
+    RANK_TIERS.findIndex((t) => t.key === cycleTier.key)
+  );
+  const effectiveTierIndex =
+    useCycleProgression && dayNum !== null
+      ? Math.max(userTierIndex, cycleTierIndex)
+      : userTierIndex;
+  const tier = RANK_TIERS[effectiveTierIndex];
+  const profile = tier.difficultyProfile;
+
   const total = allItems.length;
   const useSolvedExclusion = Boolean(excludeSolved && solvedMap instanceof Map);
   const buckets = { easy: [], medium: [], hard: [] };
@@ -1876,7 +1911,6 @@ export function selectQuestionsForRankTier(
   }
 
   if (useSolvedExclusion) {
-    // Sort solved items oldest-first so recycling maximizes spacing between repeats
     for (const key of ["easy", "medium", "hard"]) {
       solvedBuckets[key].sort((a, b) => {
         const aId = solvedMap.get(a.id)?.lastSubmissionId ?? 0;
@@ -1907,6 +1941,11 @@ export function selectQuestionsForRankTier(
         applied: true,
         tier: tier.key,
         tierLabel: tier.label,
+        userTier: userTier.key,
+        cycleTier: cycleTier.key,
+        startDay: effectiveStartDay,
+        dayOffset,
+        cycleDay,
         totalPoints,
         excludeSolved: useSolvedExclusion,
         targetMix: { easy: profile.easy, medium: profile.medium, hard: profile.hard },
@@ -1923,79 +1962,53 @@ export function selectQuestionsForRankTier(
   const picked = [];
   const pickedIds = new Set();
 
-  if (useSolvedExclusion) {
-    // 1. Fill each difficulty bucket's quota from unsolved questions first
-    for (const key of profile.primaryOrder) {
-      const quota = targetMix[key];
-      const bucket = unsolvedBuckets[key];
-      for (let i = 0; i < bucket.length && i < quota; i += 1) {
-        const candidate = bucket[i];
-        if (!pickedIds.has(candidate.id)) {
-          picked.push(candidate);
-          pickedIds.add(candidate.id);
-        }
-      }
+  // Always advance by dayOffset across each FULL difficulty bucket (수건 돌리기),
+  // skipping solved questions when excludeSolved is enabled so today != tomorrow even before solving
+  // AND already-solved questions never repeat across days or tier transitions.
+  for (const key of profile.primaryOrder) {
+    const quota = targetMix[key];
+    const bucket = buckets[key];
+    if (quota <= 0 || bucket.length === 0) continue;
+    const startIdx = (dayOffset * quota) % bucket.length;
+    let added = 0;
+    for (let step = 0; step < bucket.length && added < quota; step += 1) {
+      const candidate = bucket[(startIdx + step) % bucket.length];
+      if (pickedIds.has(candidate.id)) continue;
+      if (useSolvedExclusion && solvedMap.has(candidate.id)) continue;
+      picked.push(candidate);
+      pickedIds.add(candidate.id);
+      added += 1;
     }
+  }
 
-    // 2. If any quota couldn't be filled, fill remaining slots with closest-difficulty unsolved questions
-    if (picked.length < count) {
-      for (const key of profile.primaryOrder) {
-        for (const candidate of unsolvedBuckets[key]) {
-          if (picked.length >= count) break;
-          if (!pickedIds.has(candidate.id)) {
-            picked.push(candidate);
-            pickedIds.add(candidate.id);
-          }
-        }
-        if (picked.length >= count) break;
-      }
-    }
-
-    // 3. Only if all unsolved questions are exhausted, recycle oldest-solved questions (preferring tier order)
-    if (picked.length < count) {
-      for (const key of profile.primaryOrder) {
-        for (const candidate of solvedBuckets[key]) {
-          if (picked.length >= count) break;
-          if (!pickedIds.has(candidate.id)) {
-            picked.push(candidate);
-            pickedIds.add(candidate.id);
-          }
-        }
-        if (picked.length >= count) break;
-      }
-    }
-  } else {
-    // Anonymous preview without user history: non-overlapping cyclic day offsets per difficulty bucket
+  // Fallback 1: closest difficulty unsolved questions (still advancing by dayOffset)
+  if (picked.length < count) {
     for (const key of profile.primaryOrder) {
-      const quota = targetMix[key];
       const bucket = buckets[key];
-      if (quota <= 0 || bucket.length === 0) continue;
-      const startIdx = ((dayNum - 1) * quota) % bucket.length;
-      let added = 0;
-      for (let step = 0; step < bucket.length && added < quota; step += 1) {
+      if (bucket.length === 0) continue;
+      const startIdx = (dayOffset * count) % bucket.length;
+      for (let step = 0; step < bucket.length && picked.length < count; step += 1) {
         const candidate = bucket[(startIdx + step) % bucket.length];
+        if (pickedIds.has(candidate.id)) continue;
+        if (useSolvedExclusion && solvedMap.has(candidate.id)) continue;
+        picked.push(candidate);
+        pickedIds.add(candidate.id);
+      }
+      if (picked.length >= count) break;
+    }
+  }
+
+  // Fallback 2: only after ALL unsolved questions are exhausted, recycle oldest-solved questions
+  if (picked.length < count && useSolvedExclusion) {
+    for (const key of profile.primaryOrder) {
+      for (const candidate of solvedBuckets[key]) {
+        if (picked.length >= count) break;
         if (!pickedIds.has(candidate.id)) {
           picked.push(candidate);
           pickedIds.add(candidate.id);
-          added += 1;
         }
       }
-    }
-
-    if (picked.length < count) {
-      for (const key of profile.primaryOrder) {
-        const bucket = buckets[key];
-        if (bucket.length === 0) continue;
-        const startIdx = ((dayNum - 1) * count) % bucket.length;
-        for (let step = 0; step < bucket.length && picked.length < count; step += 1) {
-          const candidate = bucket[(startIdx + step) % bucket.length];
-          if (!pickedIds.has(candidate.id)) {
-            picked.push(candidate);
-            pickedIds.add(candidate.id);
-          }
-        }
-        if (picked.length >= count) break;
-      }
+      if (picked.length >= count) break;
     }
   }
 
@@ -2012,6 +2025,11 @@ export function selectQuestionsForRankTier(
       applied: true,
       tier: tier.key,
       tierLabel: tier.label,
+      userTier: userTier.key,
+      cycleTier: cycleTier.key,
+      startDay: effectiveStartDay,
+      dayOffset,
+      cycleDay,
       totalPoints,
       excludeSolved: useSolvedExclusion,
       targetMix,
@@ -2038,6 +2056,55 @@ export const RANK_RULES = {
 function getKstDateString(nowMs = Date.now()) {
   const kstMs = nowMs + 9 * 60 * 60 * 1000;
   return new Date(kstMs).toISOString().slice(0, 10);
+}
+
+export function getKstDayOfYear(nowMs = Date.now()) {
+  const dateStr = getKstDateString(nowMs);
+  const [y, m, d] = dateStr.split("-").map(Number);
+  const startOfYearUtc = Date.UTC(y, 0, 1);
+  const currentUtc = Date.UTC(y, m - 1, d);
+  const day = Math.floor((currentUtc - startOfYearUtc) / (24 * 60 * 60 * 1000)) + 1;
+  return Math.min(365, Math.max(1, day));
+}
+
+export function getCycleTierForOffset(dayOffset) {
+  const safeOffset = ((Math.trunc(Number(dayOffset) || 0)) % 365 + 365) % 365;
+  if (safeOffset < 10) return RANK_TIERS[0];   // Days 1-10: bronze
+  if (safeOffset < 26) return RANK_TIERS[1];   // Days 11-26: silver
+  if (safeOffset < 58) return RANK_TIERS[2];   // Days 27-58: gold
+  if (safeOffset < 114) return RANK_TIERS[3];  // Days 59-114: platinum
+  if (safeOffset < 212) return RANK_TIERS[4];  // Days 115-212: diamond
+  if (safeOffset < 351) return RANK_TIERS[5];  // Days 213-351: master
+  return RANK_TIERS[6];                        // Days 352-365: grandmaster
+}
+
+export async function ensureUserStartDayInDb(db, userKey, nowMs = Date.now()) {
+  await ensureQuestionsSchema(db);
+  const trimmedUser = String(userKey ?? "").trim();
+  const fallbackDay = getKstDayOfYear(nowMs);
+  if (!trimmedUser) return fallbackDay;
+
+  const existing = await db
+    .prepare("SELECT start_day FROM user_ranks WHERE user_key = ?1")
+    .bind(trimmedUser)
+    .first();
+
+  const existingStartDay = Number(existing?.start_day);
+  if (Number.isInteger(existingStartDay) && existingStartDay >= 1 && existingStartDay <= 365) {
+    return existingStartDay;
+  }
+
+  await db
+    .prepare(
+      `INSERT INTO user_ranks (user_key, start_day, updated_at)
+       VALUES (?1, ?2, datetime('now'))
+       ON CONFLICT(user_key) DO UPDATE SET
+         start_day = COALESCE(user_ranks.start_day, excluded.start_day)`
+    )
+    .bind(trimmedUser, fallbackDay)
+    .run();
+
+  return fallbackDay;
 }
 
 function getPreviousDateString(dateStr) {

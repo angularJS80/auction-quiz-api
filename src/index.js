@@ -5,9 +5,11 @@ import { resolveRequestAuth } from "./auth.js";
 import {
   deleteQuestionFromDb,
   ensureQuestionsSchema,
+  ensureUserStartDayInDb,
   getAiAutoConfigFromDb,
   getCategoryLabel,
   getCommentsForQuestionFromDb,
+  getKstDayOfYear,
   getQuestionsFromDb,
   getQuestionsSchemaStatus,
   getQuestionsWithStatsFromDb,
@@ -191,6 +193,16 @@ function parseQuestionsQuery(url) {
     }
   }
 
+  const startDayParam = url.searchParams.get("startDay") ?? url.searchParams.get("start_day");
+  let startDay = null;
+  if (startDayParam !== null && startDayParam.trim() !== "") {
+    const parsedStart = Number(startDayParam);
+    if (!Number.isInteger(parsedStart) || parsedStart < 1 || parsedStart > 365) {
+      return { error: "startDay 파라미터는 1 이상 365 이하의 정수여야 합니다." };
+    }
+    startDay = parsedStart;
+  }
+
   const filters = {};
   if (categoryFilter) filters.category = categoryFilter;
   if (search) filters.search = search;
@@ -211,6 +223,7 @@ function parseQuestionsQuery(url) {
     matchRank,
     tierOverride,
     excludeSolved,
+    startDay,
     filters,
   };
 }
@@ -861,9 +874,11 @@ export default {
           : {};
         const filterMeta = Object.keys(parsed.filters).length > 0 ? { filters: parsed.filters } : {};
 
-        // Resolve optional auth / userKey for rank-based adaptive difficulty matching + solved-question exclusion
+        // Resolve optional auth / userKey for rank-based adaptive difficulty + 365-day circular cycle + solved exclusion
         let rankDifficultyTarget = null;
         let solvedMap = null;
+        let effectiveStartDay = parsed.startDay;
+        let useCycleProgression = !parsed.tierOverride;
         if (!parsed.level && parsed.matchRank !== false) {
           const auth = await resolveRequestAuth(request, env);
           const queryUserKey = (
@@ -878,13 +893,22 @@ export default {
           if (parsed.tierOverride) {
             const matchedTier = RANK_TIERS.find((t) => t.key === parsed.tierOverride) || RANK_TIERS[0];
             rankDifficultyTarget = { tierKey: matchedTier.key, totalPoints: matchedTier.minPoints };
+            useCycleProgression = false;
           } else if (resolvedUserKey && (parsed.dayNum !== null || parsed.matchRank === true)) {
             const userRank = await getUserRankFromDb(env.DB, resolvedUserKey).catch(() => null);
             rankDifficultyTarget = userRank
               ? { tierKey: userRank.tier.key, totalPoints: userRank.totalPoints }
               : { tierKey: "bronze", totalPoints: 0 };
+            if (effectiveStartDay === null) {
+              effectiveStartDay = await ensureUserStartDayInDb(env.DB, resolvedUserKey).catch(
+                () => getKstDayOfYear()
+              );
+            }
           } else if (parsed.matchRank === true) {
             rankDifficultyTarget = { tierKey: "bronze", totalPoints: 0 };
+            if (effectiveStartDay === null) {
+              effectiveStartDay = getKstDayOfYear();
+            }
           }
 
           if (rankDifficultyTarget && resolvedUserKey && parsed.excludeSolved) {
@@ -901,6 +925,8 @@ export default {
               limitNum: parsed.limitNum,
               solvedMap,
               excludeSolved: parsed.excludeSolved,
+              startDay: effectiveStartDay,
+              useCycleProgression,
             });
             const payload = {
               ok: true,
