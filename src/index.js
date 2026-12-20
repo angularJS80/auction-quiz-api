@@ -2,6 +2,7 @@ import { getOpenApiSpec } from "./openapi.js";
 import { renderDocsHtml } from "./docsPage.js";
 import { resolveRequestAuth } from "./auth.js";
 import {
+  deleteQuestionFromDb,
   ensureQuestionsSchema,
   getCategoryLabel,
   getQuestionsFromDb,
@@ -18,7 +19,7 @@ import questionBank from "./question.json" with { type: "json" };
 
 const CORS_HEADERS = {
   "Access-Control-Allow-Origin": "*",
-  "Access-Control-Allow-Methods": "GET, POST, PUT, PATCH, OPTIONS",
+  "Access-Control-Allow-Methods": "GET, POST, PUT, PATCH, DELETE, OPTIONS",
   "Access-Control-Allow-Headers": "Content-Type, Authorization, X-Admin-Token, X-User-Key",
 };
 
@@ -797,12 +798,21 @@ export default {
     }
 
     const adminQuestionMatch = url.pathname.match(/^\/api\/admin\/questions\/([^/]+)$/);
-    if (adminQuestionMatch && (request.method === "PATCH" || request.method === "PUT")) {
+    if (adminQuestionMatch && (request.method === "PATCH" || request.method === "PUT" || request.method === "DELETE")) {
       const targetId = decodeURIComponent(adminQuestionMatch[1]).trim();
       if (!targetId) {
-        return jsonResponse({ ok: false, error: "수정할 문항 ID가 필요합니다." }, 400);
+        return jsonResponse({ ok: false, error: "문항 ID가 필요합니다." }, 400);
       }
       try {
+        if (request.method === "DELETE") {
+          const deleted = await deleteQuestionFromDb(env.DB, targetId);
+          return jsonResponse({
+            ok: true,
+            dataSource: "db",
+            ...deleted,
+          });
+        }
+
         const body = await request.json();
         const validated = validateUpdateQuestionBody(body);
         if (validated.error) {
@@ -824,7 +834,7 @@ export default {
             error:
               status !== 500
                 ? err.message
-                : "문항을 수정하는 중 오류가 발생했습니다.",
+                : "문항을 처리하는 중 오류가 발생했습니다.",
             ...(status === 500
               ? { detail: err instanceof Error ? err.message : String(err) }
               : {}),

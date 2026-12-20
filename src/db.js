@@ -775,3 +775,35 @@ export async function saveQuestionFeedbackToDb(db, questionId, userKey, rawReact
     categoryLabel: getCategoryLabel(currentCategory),
   };
 }
+
+export async function deleteQuestionFromDb(db, id) {
+  await ensureQuestionsSchema(db);
+
+  const trimmedId = String(id ?? "").trim();
+  if (!trimmedId) {
+    const err = new Error("삭제할 문항 ID가 필요합니다.");
+    err.status = 400;
+    throw err;
+  }
+
+  const existing = await db
+    .prepare("SELECT id, no FROM questions WHERE id = ?1")
+    .bind(trimmedId)
+    .first();
+
+  if (!existing) {
+    const err = new Error("삭제할 문항을 찾을 수 없습니다.");
+    err.status = 404;
+    throw err;
+  }
+
+  await db.prepare("DELETE FROM questions WHERE id = ?1").bind(trimmedId).run();
+
+  const countRow = await db.prepare("SELECT COUNT(*) AS count FROM questions").first();
+
+  return {
+    deleted: true,
+    id: trimmedId,
+    total: Number(countRow?.count ?? 0),
+  };
+}

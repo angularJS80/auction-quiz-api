@@ -4,9 +4,17 @@
  * so both `/openapi.json` and `/docs` stay in sync for frontend developers.
  */
 
-export const API_VERSION = "1.14.0";
+export const API_VERSION = "1.15.0";
 
 export const API_CHANGELOG = [
+  {
+    version: "1.15.0",
+    date: "2026-12-19",
+    summary: "관리자 전용 문제 삭제 API(DELETE /api/admin/questions/{id}) 추가",
+    changes: [
+      "DELETE /api/admin/questions/{id} 엔드포인트 추가 (지정된 문항 ID를 D1 questions 테이블에서 관리자 권한으로 영구 삭제)",
+    ],
+  },
   {
     version: "1.14.0",
     date: "2026-12-18",
@@ -827,6 +835,74 @@ export function getOpenApiSpec(serverOrigin = "") {
             },
             404: {
               description: "해당 ID의 문항이 DB에 존재하지 않음",
+              content: {
+                "application/json": {
+                  schema: { $ref: "#/components/schemas/ErrorResponse" },
+                },
+              },
+            },
+          },
+        },
+        delete: {
+          tags: ["Admin"],
+          operationId: "deleteQuizQuestionInDb",
+          summary: "[관리자] 퀴즈 문항 삭제 (D1 SQLite DB)",
+          description:
+            "관리자가 특정 퀴즈 문항(`id`)을 D1 `questions` 테이블에서 영구 삭제합니다. (관리자 인증 및 권한 필요)",
+          parameters: [
+            {
+              name: "id",
+              in: "path",
+              required: true,
+              description: "삭제할 문항 ID (예: q_61)",
+              schema: {
+                type: "string",
+                example: "q_61",
+              },
+            },
+          ],
+          responses: {
+            200: {
+              description: "문항 삭제 성공",
+              content: {
+                "application/json": {
+                  schema: { $ref: "#/components/schemas/DeleteQuestionResponse" },
+                  example: {
+                    ok: true,
+                    dataSource: "db",
+                    deleted: true,
+                    id: "q_61",
+                    total: 60,
+                  },
+                },
+              },
+            },
+            400: {
+              description: "유효하지 않은 문항 ID",
+              content: {
+                "application/json": {
+                  schema: { $ref: "#/components/schemas/ErrorResponse" },
+                },
+              },
+            },
+            401: {
+              description: "관리자 인증 실패",
+              content: {
+                "application/json": {
+                  schema: { $ref: "#/components/schemas/ErrorResponse" },
+                },
+              },
+            },
+            403: {
+              description: "관리자 권한 없음",
+              content: {
+                "application/json": {
+                  schema: { $ref: "#/components/schemas/ErrorResponse" },
+                },
+              },
+            },
+            404: {
+              description: "해당 ID의 문항이 존재하지 않음",
               content: {
                 "application/json": {
                   schema: { $ref: "#/components/schemas/ErrorResponse" },
@@ -1678,6 +1754,17 @@ export function getOpenApiSpec(serverOrigin = "") {
             ok: { type: "boolean", description: "수정 성공 여부", example: true },
             dataSource: { type: "string", enum: ["db"], description: "데이터 출처 ('db')", example: "db" },
             question: { $ref: "#/components/schemas/QuestionItem" },
+          },
+        },
+        DeleteQuestionResponse: {
+          type: "object",
+          required: ["ok", "dataSource", "deleted", "id", "total"],
+          properties: {
+            ok: { type: "boolean", description: "삭제 성공 여부", example: true },
+            dataSource: { type: "string", enum: ["db"], description: "데이터 출처 ('db')", example: "db" },
+            deleted: { type: "boolean", description: "삭제 완료 여부", example: true },
+            id: { type: "string", description: "삭제된 문항 ID", example: "q_61" },
+            total: { type: "integer", description: "삭제 후 DB 전체 문항 수", example: 60 },
           },
         },
         ResetQuestionsRequest: {
