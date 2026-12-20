@@ -10,6 +10,7 @@ import {
   getQuestionsFromDb,
   getQuestionsSchemaStatus,
   getQuestionsWithStatsFromDb,
+  gradeQuizSetInDb,
   insertQuestionToDb,
   normalizeCategoryValue,
   recordAiAutoRunResultInDb,
@@ -1445,6 +1446,66 @@ export default {
             detail: err instanceof Error ? err.message : String(err),
           },
           500
+        );
+      }
+    }
+
+    if (url.pathname === "/api/grade" && request.method === "POST") {
+      if (!env.DB) {
+        return jsonResponse(
+          {
+            ok: false,
+            error: "D1 바인딩(DB)이 연결되어 있지 않습니다.",
+          },
+          500
+        );
+      }
+      try {
+        const auth = await resolveRequestAuth(request, env);
+        if (auth.error) {
+          return jsonResponse({ ok: false, error: auth.error }, 401);
+        }
+
+        const body = await request.json().catch(() => null);
+        if (!body || typeof body !== "object" || Array.isArray(body)) {
+          return jsonResponse({ ok: false, error: "JSON 객체 형식의 요청 본문이 필요합니다." }, 400);
+        }
+
+        const userKey = extractUserKey(request, body, "", auth);
+        if (!userKey) {
+          return jsonResponse(
+            { ok: false, error: "userKey(또는 로그인 토큰) 값이 필요합니다." },
+            400
+          );
+        }
+
+        const rawSource = String(body.source ?? "android").trim().toLowerCase();
+        const source = rawSource === "web" ? "web" : "android";
+
+        const gradeResult = await gradeQuizSetInDb(env.DB, {
+          userKey,
+          answers: body.answers,
+          source,
+        });
+
+        return jsonResponse({
+          ok: true,
+          userKey,
+          ...(auth.sub ? { sub: auth.sub, email: auth.email } : {}),
+          ...gradeResult,
+        });
+      } catch (err) {
+        const status =
+          err && typeof err === "object" && typeof err.status === "number" ? err.status : 500;
+        return jsonResponse(
+          {
+            ok: false,
+            error: status !== 500 ? err.message : "일괄 채점 처리 중 오류가 발생했습니다.",
+            ...(status === 500
+              ? { detail: err instanceof Error ? err.message : String(err) }
+              : {}),
+          },
+          status
         );
       }
     }

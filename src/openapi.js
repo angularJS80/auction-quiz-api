@@ -4,9 +4,17 @@
  * so both `/openapi.json` and `/docs` stay in sync for frontend developers.
  */
 
-export const API_VERSION = "1.19.0";
+export const API_VERSION = "1.20.0";
 
 export const API_CHANGELOG = [
+  {
+    version: "1.20.0",
+    date: "2026-12-20",
+    summary: "세트 일괄 채점 및 답안 저장 API(POST /api/grade) 추가",
+    changes: [
+      "POST /api/grade 엔드포인트 추가 (선택 인증: Bearer JWT 또는 userKey 사용, D1 questions 테이블 실제 정답과 대조해 서버에서 일괄 채점하고 submissions 테이블에 일괄 저장)",
+    ],
+  },
   {
     version: "1.19.0",
     date: "2026-12-20",
@@ -492,6 +500,116 @@ export function getOpenApiSpec(serverOrigin = "") {
                     error: "요청 처리 중 오류가 발생했습니다.",
                     detail: "Unexpected end of JSON input",
                   },
+                },
+              },
+            },
+          },
+        },
+      },
+      "/api/grade": {
+        post: {
+          tags: ["User"],
+          operationId: "gradeQuizSet",
+          summary: "퀴즈 세트 일괄 채점 및 답안 저장",
+          description:
+            "프론트엔드에서 퀴즈 세트를 제출할 때 한 번에 호출하는 일괄 채점 API입니다. 선택 인증(`Authorization: Bearer <Supabase JWT>` 또는 비로그인 시 `userKey`)을 지원하며, D1 `questions` 테이블의 실제 정답(`answer`)과 대조해 서버에서 채점 결과를 반환하고 `submissions` 테이블에 각 문항 기록을 한 번에 저장합니다.",
+          requestBody: {
+            required: true,
+            content: {
+              "application/json": {
+                schema: {
+                  type: "object",
+                  required: ["answers"],
+                  properties: {
+                    userKey: {
+                      type: "string",
+                      description: "비로그인 사용자 식별 키 (JWT 전달 시 sub 자동 사용)",
+                      example: "web-user-1024",
+                    },
+                    day: {
+                      type: "integer",
+                      description: "일차 정보 (선택)",
+                      example: 1,
+                    },
+                    category: {
+                      type: "string",
+                      description: "카테고리 정보 (선택)",
+                      example: "essential",
+                    },
+                    source: {
+                      type: "string",
+                      enum: ["web", "android"],
+                      default: "android",
+                      example: "web",
+                    },
+                    answers: {
+                      type: "array",
+                      description: "채점할 답안 배열",
+                      items: {
+                        type: "object",
+                        required: ["questionId"],
+                        properties: {
+                          questionId: { type: "string", example: "q_1" },
+                          selectedIndex: { type: ["integer", "null"], example: 0 },
+                          selectedOption: { type: "string", example: "선택한 보기 텍스트" },
+                        },
+                      },
+                    },
+                  },
+                },
+                example: {
+                  userKey: "web-user-1024",
+                  day: 1,
+                  category: "essential",
+                  source: "web",
+                  answers: [
+                    { questionId: "q_1", selectedIndex: 0, selectedOption: "선택한 보기 텍스트" },
+                  ],
+                },
+              },
+            },
+          },
+          responses: {
+            200: {
+              description: "일괄 채점 및 저장 성공",
+              content: {
+                "application/json": {
+                  example: {
+                    ok: true,
+                    userKey: "web-user-1024",
+                    total: 5,
+                    answeredCount: 5,
+                    correctCount: 4,
+                    wrongCount: 1,
+                    scoreRate: 80,
+                    results: [
+                      { questionId: "q_1", selectedIndex: 0, correctIndex: 0, isCorrect: true },
+                    ],
+                  },
+                },
+              },
+            },
+            400: {
+              description: "필수 필드 누락 또는 유효하지 않은 답안 인덱스",
+              content: {
+                "application/json": {
+                  schema: { $ref: "#/components/schemas/ErrorResponse" },
+                },
+              },
+            },
+            401: {
+              description: "유효하지 않은 인증 토큰",
+              content: {
+                "application/json": {
+                  schema: { $ref: "#/components/schemas/ErrorResponse" },
+                },
+              },
+            },
+            404: {
+              description: "존재하지 않는 문항 ID 포함",
+              content: {
+                "application/json": {
+                  schema: { $ref: "#/components/schemas/ErrorResponse" },
                 },
               },
             },

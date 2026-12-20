@@ -1227,3 +1227,139 @@ export async function setQuestionFavoriteInDb(db, questionId, userKey, isFavorit
     favoriteCount: Number(countRow?.count ?? 0),
   };
 }
+
+export async function gradeQuizSetInDb(db, { userKey, answers, source = "android" }) {
+  await ensureQuestionsSchema(db);
+
+  const trimmedUser = String(userKey ?? "").trim();
+  if (!trimmedUser) {
+    const err = new Error("userKey(또는 로그인 토큰) 값이 필요합니다.");
+    err.status = 400;
+    throw err;
+  }
+
+  if (!Array.isArray(answers) || answers.length === 0) {
+    const err = new Error("answers 배열에 채점할 답안을 1개 이상 전달해야 합니다.");
+    err.status = 400;
+    throw err;
+  }
+
+  const qRes = await db
+    .prepare("SELECT id, no, options, answer FROM questions")
+    .all();
+
+  const byId = new Map();
+  const byNo = new Map();
+  for (const row of qRes?.results || []) {
+    let parsedOptions = [];
+    try {
+      const val = JSON.parse(row.options);
+      parsedOptions = Array.isArray(val) ? val : [];
+    } catch {
+      parsedOptions = [];
+    }
+    const qObj = {
+      id: row.id,
+      no: Number(row.no),
+      options: parsedOptions,
+      answer: Number(row.answer),
+    };
+    byId.set(qObj.id, qObj);
+    byNo.set(qObj.no, qObj);
+  }
+
+  const results = [];
+  const insertStatements = [];
+  let answeredCount = 0;
+  let correctCount = 0;
+
+  for (const item of answers) {
+    if (!item || typeof item !== "object" || Array.isArray(item)) {
+      const err = new Error("answers 배열의 각 항목은 객체여야 합니다.");
+      err.status = 400;
+      throw err;
+    }
+
+    const rawQuestionId = String(item.questionId ?? item.question_id ?? "").trim();
+    if (!rawQuestionId) {
+      const err = new Error("answers 항목에 questionId 값이 필요합니다.");
+      err.status = 400;
+      throw err;
+    }
+
+    const targetQuestion = resolveQuestionForSubmission(rawQuestionId, byId, byNo);
+    if (!targetQuestion) {
+      const err = new Error(`존재하지 않는 문항입니다: ${rawQuestionId}`);
+      err.status = 404;
+      throw err;
+    }
+
+    const options = targetQuestion.options;
+    const correctIndex = targetQuestion.answer;
+
+    const rawSelectedIndex = item.selectedIndex ?? item.selected_index;
+    const rawSelectedOption = String(item.selectedOption ?? item.selected_option ?? "").trim();
+
+    let selectedIndex = null;
+    if (rawSelectedIndex !== undefined && rawSelectedIndex !== null && String(rawSelectedIndex).trim() !== "") {
+      const parsedIdx = Number(rawSelectedIndex);
+      if (!Number.isInteger(parsedIdx) || parsedIdx < 0 || parsedIdx >= options.length) {
+        const err = new Error(`유효하지 않은 selectedIndex입니다 (${targetQuestion.id}).`);
+        err.status = 400;
+        throw err;
+      }
+      selectedIndex = parsedIdx;
+    } else if (rawSelectedOption) {
+      const resolvedIdx = resolveOptionIndex(options, rawSelectedOption);
+      if (resolvedIdx !== -1) {
+        selectedIndex = resolvedIdx;
+      }
+    }
+
+    const isAnswered = selectedIndex !== null || rawSelectedOption.length > 0;
+    const isCorrect = selectedIndex !== null && selectedIndex === correctIndex;
+
+    if (isAnswered) {
+      answeredCount += 1;
+      if (isCorrect) {
+        correctCount += 1;
+      }
+      const optionValueForDb =
+        rawSelectedOption || String(options[selectedIndex] ?? selectedIndex);
+
+      insertStatements.push(
+        db
+          .prepare(
+            `INSERT INTO submissions (user_key, question_id, selected_option, is_correct, source)
+             VALUES (?1, ?2, ?3, ?4, ?5)`
+          )
+          .bind(trimmedUser, targetQuestion.id, optionValueForDb, isCorrect ? 1 : 0, source)
+      );
+    }
+
+    results.push({
+      questionId: targetQuestion.id,
+      selectedIndex,
+      correctIndex,
+      isCorrect,
+    });
+  }
+
+  const BATCH_SIZE = 50;
+  for (let i = 0; i < insertStatements.length; i += BATCH_SIZE) {
+    await db.batch(insertStatements.slice(i, i + BATCH_SIZE));
+  }
+
+  const total = answers.length;
+  const wrongCount = total - correctCount;
+  const scoreRate = total > 0 ? roundOneDecimal((correctCount / total) * 100) : 0;
+
+  return {
+    total,
+    answeredCount,
+    correctCount,
+    wrongCount,
+    scoreRate,
+    results,
+  };
+}
