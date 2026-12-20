@@ -696,7 +696,7 @@ export function getOpenApiSpec(serverOrigin = "") {
           operationId: "createQuestionComment",
           summary: "문항별 질문·의견 또는 답변 등록",
           description:
-            "특정 문항에 새로운 질문·의견을 등록하거나, 기존 의견에 대한 답변(대댓글, `parentId` 지정)을 등록합니다. (`Authorization: Bearer <Supabase JWT>` 또는 `userKey` 필요)",
+            "특정 문항에 새로운 질문·의견을 등록하거나, 기존 의견에 대한 답변(대댓글, `parentId` 지정)을 등록합니다. (`Authorization: Bearer <Supabase JWT>` 인증 필수, 비로그인 요청 시 401 반환)",
           parameters: [
             {
               name: "id",
@@ -729,13 +729,8 @@ export function getOpenApiSpec(serverOrigin = "") {
                     },
                     authorName: {
                       type: "string",
-                      description: "작성자 표시 이름 (선택)",
+                      description: "작성자 표시 이름 (선택, 미지정 시 토큰의 email 또는 sub 사용)",
                       example: "홍길동",
-                    },
-                    userKey: {
-                      type: "string",
-                      description: "비로그인 사용자 키 (JWT 전달 시 sub 자동 사용)",
-                      example: "user-1024",
                     },
                   },
                 },
@@ -764,6 +759,14 @@ export function getOpenApiSpec(serverOrigin = "") {
             },
             400: {
               description: "content 또는 필수 값 누락",
+              content: {
+                "application/json": {
+                  schema: { $ref: "#/components/schemas/ErrorResponse" },
+                },
+              },
+            },
+            401: {
+              description: "로그인 인증 토큰 누락 또는 유효하지 않은 토큰",
               content: {
                 "application/json": {
                   schema: { $ref: "#/components/schemas/ErrorResponse" },

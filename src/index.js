@@ -1055,8 +1055,16 @@ export default {
       if (request.method === "POST") {
         try {
           const auth = await resolveRequestAuth(request, env);
-          if (auth.error) {
-            return jsonResponse({ ok: false, error: auth.error }, 401);
+          if (!auth.authenticated || (!auth.sub && !auth.userKey)) {
+            return jsonResponse(
+              {
+                ok: false,
+                error:
+                  auth.error ||
+                  "질문·의견 및 답변 등록을 위해서는 로그인이 필요합니다. Authorization: Bearer <Supabase JWT> 헤더를 전달해 주세요.",
+              },
+              401
+            );
           }
 
           const body = await request.json().catch(() => null);
@@ -1064,11 +1072,11 @@ export default {
             return jsonResponse({ ok: false, error: "JSON 객체 형식의 요청 본문이 필요합니다." }, 400);
           }
 
-          const userKey = extractUserKey(request, body, "", auth);
+          const userKey = auth.sub || auth.userKey;
           const content = String(body.content ?? "").trim();
-          if (!userKey || !content) {
+          if (!content) {
             return jsonResponse(
-              { ok: false, error: "userKey(또는 로그인 토큰) 및 content 값이 필요합니다." },
+              { ok: false, error: "content 값이 필요합니다." },
               400
             );
           }
