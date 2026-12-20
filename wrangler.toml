@@ -7,7 +7,10 @@ binding = "DB"
 database_name = "auction-quiz-app"
 database_id = "ac1e3cc0-cfdc-4ae5-91b3-a60fa327f7cd"
 
+keep_vars = true
+
 [vars]
 SUPABASE_URL = "https://glbthfxfitadxwimmdat.supabase.co"
 SUPABASE_PUBLISHABLE_KEY = "sb_publishable_ZCnepEI6erhNsr9_flD1HA_F1zP1ULD"
 ADMIN_USER_IDS = "ee449ea3-1621-440e-b9df-05f8a213ef02"
+# GEMINI_API_KEY는 보안을 위해 코드에 넣지 않고 Cloudflare 대시보드(Variables and Secrets) 또는 `wrangler secret put GEMINI_API_KEY`로 설정하세요.

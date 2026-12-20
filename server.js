@@ -1,7 +1,33 @@
 import express from 'express';
 import { DatabaseSync } from 'node:sqlite';
+import fs from 'node:fs';
 import path from 'node:path';
 import worker from './src/index.js';
+
+function loadLocalEnvFile(filename) {
+  const filePath = path.resolve(process.cwd(), filename);
+  const loaded = {};
+  if (!fs.existsSync(filePath)) return loaded;
+  const lines = fs.readFileSync(filePath, 'utf8').split(/\r?\n/);
+  for (const line of lines) {
+    const trimmed = line.trim();
+    if (!trimmed || trimmed.startsWith('#')) continue;
+    const eqIndex = trimmed.indexOf('=');
+    if (eqIndex <= 0) continue;
+    const key = trimmed.slice(0, eqIndex).trim();
+    let val = trimmed.slice(eqIndex + 1).trim();
+    if ((val.startsWith('"') && val.endsWith('"')) || (val.startsWith("'") && val.endsWith("'"))) {
+      val = val.slice(1, -1);
+    }
+    loaded[key] = val;
+  }
+  return loaded;
+}
+
+const localEnv = {
+  ...loadLocalEnvFile('.env'),
+  ...loadLocalEnvFile('.dev.vars'),
+};
 
 const app = express();
 const PORT = process.env.PORT || 3000;
@@ -69,10 +95,11 @@ const dbMock = {
 
 const env = {
   DB: dbMock,
-  SUPABASE_URL: process.env.SUPABASE_URL || "https://glbthfxfitadxwimmdat.supabase.co",
-  SUPABASE_PUBLISHABLE_KEY: process.env.SUPABASE_PUBLISHABLE_KEY || "sb_publishable_ZCnepEI6erhNsr9_flD1HA_F1zP1ULD",
-  ADMIN_USER_IDS: process.env.ADMIN_USER_IDS || "ee449ea3-1621-440e-b9df-05f8a213ef02",
-  GEMINI_API_KEY: process.env.GEMINI_API_KEY || "",
+  SUPABASE_URL: process.env.SUPABASE_URL || localEnv.SUPABASE_URL || "https://glbthfxfitadxwimmdat.supabase.co",
+  SUPABASE_PUBLISHABLE_KEY: process.env.SUPABASE_PUBLISHABLE_KEY || localEnv.SUPABASE_PUBLISHABLE_KEY || "sb_publishable_ZCnepEI6erhNsr9_flD1HA_F1zP1ULD",
+  ADMIN_USER_IDS: process.env.ADMIN_USER_IDS || localEnv.ADMIN_USER_IDS || "ee449ea3-1621-440e-b9df-05f8a213ef02",
+  GEMINI_API_KEY: process.env.GEMINI_API_KEY || localEnv.GEMINI_API_KEY || "",
+  GOOGLE_API_KEY: process.env.GOOGLE_API_KEY || localEnv.GOOGLE_API_KEY || "",
 };
 
 app.use(async (req, res) => {
