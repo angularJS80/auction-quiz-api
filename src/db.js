@@ -975,9 +975,11 @@ export async function shuffleQuestionsAnswersInDb(db, config = {}) {
 
 function formatAiAutoConfigRow(row) {
   const category = row?.category === "anyone" ? "anyone" : "essential";
+  const intervalMinutes = Number(row?.interval_minutes ?? (Number(row?.interval_hours ?? 6) * 60));
   return {
     enabled: Boolean(row?.enabled),
-    intervalHours: Number(row?.interval_hours ?? 6),
+    intervalMinutes,
+    intervalHours: Math.max(1, Math.round(intervalMinutes / 60)),
     count: Number(row?.count ?? 5),
     category,
     categoryLabel: getCategoryLabel(category),
@@ -996,9 +998,22 @@ function formatAiAutoConfigRow(row) {
 export async function getAiAutoConfigFromDb(db) {
   await ensureQuestionsSchema(db);
   await db.prepare("INSERT OR IGNORE INTO ai_auto_config (id) VALUES (1)").run();
+  
+  // Check if interval_minutes column exists, if not add it via migration
+  try {
+    const pragmaRes = await db.prepare("PRAGMA table_info(ai_auto_config)").all();
+    const cols = new Set((pragmaRes?.results || []).map((c) => c.name));
+    if (!cols.has("interval_minutes")) {
+      await db.prepare("ALTER TABLE ai_auto_config ADD COLUMN interval_minutes INTEGER NOT NULL DEFAULT 360").run();
+      await db.prepare("UPDATE ai_auto_config SET interval_minutes = interval_hours * 60 WHERE interval_minutes IS NULL OR interval_minutes = 360").run();
+    }
+  } catch {
+    // ignore
+  }
+
   const row = await db
     .prepare(
-      `SELECT id, enabled, interval_hours, count, category, topic, level,
+      `SELECT id, enabled, interval_hours, interval_minutes, count, category, topic, level,
               last_run_at, next_run_at, last_status, last_generated_count, last_error,
               updated_by, updated_at
        FROM ai_auto_config WHERE id = 1`
@@ -1025,16 +1040,25 @@ export async function updateAiAutoConfigInDb(db, patch, updatedBy = "admin") {
     }
   }
 
-  let nextIntervalHours = current.intervalHours;
-  if (patch.intervalHours !== undefined) {
-    const parsed = Number(patch.intervalHours);
-    if (!Number.isInteger(parsed) || parsed < 1 || parsed > 168) {
-      const err = new Error("intervalHours는 1 이상 168 이하의 정수(시간 단위)여야 합니다.");
+  let nextIntervalMinutes = current.intervalMinutes;
+  if (patch.intervalMinutes !== undefined) {
+    const parsed = Number(patch.intervalMinutes);
+    if (!Number.isInteger(parsed) || parsed < 1 || parsed > 10080) {
+      const err = new Error("intervalMinutes는 1 이상 10080 이하의 정수(분 단위)여야 합니다.");
       err.status = 400;
       throw err;
     }
-    nextIntervalHours = parsed;
+    nextIntervalMinutes = parsed;
+  } else if (patch.intervalHours !== undefined) {
+    const parsed = Number(patch.intervalHours);
+    if (!Number.isInteger(parsed) || parsed < 1 || parsed > 168) {
+      const err = new Error("intervalHours는 1 이상 168 이하의 정수여야 합니다.");
+      err.status = 400;
+      throw err;
+    }
+    nextIntervalMinutes = parsed * 60;
   }
+  const nextIntervalHours = Math.max(1, Math.round(nextIntervalMinutes / 60));
 
   let nextCount = current.count;
   if (patch.count !== undefined) {
@@ -1068,10 +1092,13 @@ export async function updateAiAutoConfigInDb(db, patch, updatedBy = "admin") {
   if (!nextEnabled) {
     nextRunAt = null;
   } else if (!current.enabled || !current.nextRunAt) {
-    nextRunAt = new Date(nowMs + nextIntervalHours * 3600 * 1000).toISOString();
-  } else if (patch.intervalHours !== undefined && nextIntervalHours !== current.intervalHours) {
+    nextRunAt = new Date(nowMs + nextIntervalMinutes * 60 * 1000).toISOString();
+  } else if (
+    (patch.intervalMinutes !== undefined && nextIntervalMinutes !== current.intervalMinutes) ||
+    (patch.intervalHours !== undefined && nextIntervalHours !== current.intervalHours)
+  ) {
     const baseMs = current.lastRunAt ? Date.parse(current.lastRunAt) : nowMs;
-    const targetMs = (Number.isFinite(baseMs) ? baseMs : nowMs) + nextIntervalHours * 3600 * 1000;
+    const targetMs = (Number.isFinite(baseMs) ? baseMs : nowMs) + nextIntervalMinutes * 60 * 1000;
     nextRunAt = new Date(Math.max(targetMs, nowMs)).toISOString();
   }
 
@@ -1080,18 +1107,20 @@ export async function updateAiAutoConfigInDb(db, patch, updatedBy = "admin") {
       `UPDATE ai_auto_config
        SET enabled = ?1,
            interval_hours = ?2,
-           count = ?3,
-           category = ?4,
-           topic = ?5,
-           level = ?6,
-           next_run_at = ?7,
-           updated_by = ?8,
+           interval_minutes = ?3,
+           count = ?4,
+           category = ?5,
+           topic = ?6,
+           level = ?7,
+           next_run_at = ?8,
+           updated_by = ?9,
            updated_at = datetime('now')
        WHERE id = 1`
     )
     .bind(
       nextEnabled ? 1 : 0,
       nextIntervalHours,
+      nextIntervalMinutes,
       nextCount,
       nextCategory,
       nextTopic,
