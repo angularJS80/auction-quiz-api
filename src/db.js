@@ -319,18 +319,70 @@ export async function getQuestionsSchemaStatus(db) {
   };
 }
 
+function escapeLikePattern(value) {
+  return String(value ?? "").replace(/[\\%_]/g, "\\$&");
+}
+
 export async function getQuestionsFromDb(db, options = {}) {
-  const { category = null } = options;
+  const {
+    category = null,
+    search = "",
+    topic = "",
+    level = "",
+    authorKey = "",
+    sort = "no_asc",
+  } = options;
   await ensureQuestionsSchema(db);
 
   let sql =
     "SELECT id, no, category, author_key, level, topic, q, options, answer, explain FROM questions";
+  const conditions = [];
   const bindings = [];
+
   if (category === "essential" || category === "anyone") {
-    sql += " WHERE category = ?1";
     bindings.push(category);
+    conditions.push(`category = ?${bindings.length}`);
   }
-  sql += " ORDER BY no ASC, id ASC";
+
+  const trimmedSearch = String(search ?? "").trim();
+  if (trimmedSearch) {
+    const pattern = `%${escapeLikePattern(trimmedSearch)}%`;
+    bindings.push(pattern);
+    const p = `?${bindings.length}`;
+    conditions.push(
+      `(LOWER(id) LIKE LOWER(${p}) ESCAPE '\\' OR CAST(no AS TEXT) LIKE ${p} ESCAPE '\\' OR LOWER(q) LIKE LOWER(${p}) ESCAPE '\\' OR LOWER(topic) LIKE LOWER(${p}) ESCAPE '\\' OR LOWER(options) LIKE LOWER(${p}) ESCAPE '\\' OR LOWER(explain) LIKE LOWER(${p}) ESCAPE '\\' OR LOWER(author_key) LIKE LOWER(${p}) ESCAPE '\\')`
+    );
+  }
+
+  const trimmedTopic = String(topic ?? "").trim();
+  if (trimmedTopic) {
+    bindings.push(`%${escapeLikePattern(trimmedTopic)}%`);
+    conditions.push(`LOWER(topic) LIKE LOWER(?${bindings.length}) ESCAPE '\\'`);
+  }
+
+  const trimmedLevel = String(level ?? "").trim();
+  if (trimmedLevel) {
+    bindings.push(trimmedLevel);
+    conditions.push(`LOWER(level) = LOWER(?${bindings.length})`);
+  }
+
+  const trimmedAuthorKey = String(authorKey ?? "").trim();
+  if (trimmedAuthorKey) {
+    bindings.push(trimmedAuthorKey);
+    conditions.push(`LOWER(author_key) = LOWER(?${bindings.length})`);
+  }
+
+  if (conditions.length > 0) {
+    sql += ` WHERE ${conditions.join(" AND ")}`;
+  }
+
+  if (sort === "no_desc") {
+    sql += " ORDER BY no DESC, id DESC";
+  } else if (sort === "newest") {
+    sql += " ORDER BY updated_at DESC, no DESC, id DESC";
+  } else {
+    sql += " ORDER BY no ASC, id ASC";
+  }
 
   const [qRes, rRes, fRes] = await Promise.all([
     bindings.length > 0 ? db.prepare(sql).bind(...bindings).all() : db.prepare(sql).all(),
@@ -793,9 +845,17 @@ export function applyStatsToQuestions(questions, aggregateRows) {
 }
 
 export async function getQuestionsWithStatsFromDb(db, options = {}) {
-  const { category = null, source = null } = options;
+  const {
+    category = null,
+    source = null,
+    search = "",
+    topic = "",
+    level = "",
+    authorKey = "",
+    sort = "no_asc",
+  } = options;
   const [questions, aggregateRows] = await Promise.all([
-    getQuestionsFromDb(db, { category }),
+    getQuestionsFromDb(db, { category, search, topic, level, authorKey, sort }),
     getSubmissionAggregatesFromDb(db, { source }),
   ]);
   return applyStatsToQuestions(questions, aggregateRows);

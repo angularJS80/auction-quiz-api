@@ -4,9 +4,19 @@
  * so both `/openapi.json` and `/docs` stay in sync for frontend developers.
  */
 
-export const API_VERSION = "1.22.0";
+export const API_VERSION = "1.23.0";
 
 export const API_CHANGELOG = [
+  {
+    version: "1.23.0",
+    date: "2026-12-20",
+    summary: "관리자 문제 관리 및 문항 조회 검색·필터링 기능 추가 (GET /api/admin/questions, search/topic/level/authorKey/sort)",
+    changes: [
+      "GET /api/admin/questions 엔드포인트 추가 (관리자 인증 필요, 검색·필터·정렬 및 includeStats 지원)",
+      "GET /api/admin/questions/stats 및 GET /api/db/questions에 search(또는 q/keyword), topic, level, authorKey, sort(no_asc/no_desc/newest) 쿼리 파라미터 추가",
+      "search 파라미터로 ID, 번호(no), 문제 본문, 주제, 보기, 해설, 작성자(authorKey) 통합 검색 지원",
+    ],
+  },
   {
     version: "1.22.0",
     date: "2026-12-20",
@@ -342,6 +352,41 @@ export function getOpenApiSpec(serverOrigin = "") {
                 default: "all",
                 example: "essential",
               },
+            },
+            {
+              name: "search",
+              in: "query",
+              required: false,
+              description: "통합 검색어 (id, 번호, 문제 본문, 주제, 보기, 해설, 작성자 부분 일치 검색). q 또는 keyword 별칭 지원",
+              schema: { type: "string", example: "말소기준" },
+            },
+            {
+              name: "topic",
+              in: "query",
+              required: false,
+              description: "주제 부분 일치 필터",
+              schema: { type: "string", example: "권리분석" },
+            },
+            {
+              name: "level",
+              in: "query",
+              required: false,
+              description: "난이도 필터 (예: 초급, 중, 상)",
+              schema: { type: "string", example: "중" },
+            },
+            {
+              name: "authorKey",
+              in: "query",
+              required: false,
+              description: "작성자 키 필터 (예: admin, ai-auto-scheduler)",
+              schema: { type: "string", example: "admin" },
+            },
+            {
+              name: "sort",
+              in: "query",
+              required: false,
+              description: "정렬 방식: no_asc(기본), no_desc, newest",
+              schema: { type: "string", enum: ["no_asc", "no_desc", "newest"], default: "no_asc" },
             },
             {
               name: "day",
@@ -1535,6 +1580,104 @@ export function getOpenApiSpec(serverOrigin = "") {
         },
       },
       "/api/admin/questions": {
+        get: {
+          tags: ["Admin"],
+          operationId: "listAdminQuestions",
+          summary: "[관리자] 문제 관리 목록 검색·필터링 조회",
+          description:
+            "관리자 문제 관리 화면에서 키워드(`search`/`q`/`keyword`), 분류(`category`), 주제(`topic`), 난이도(`level`), 작성자(`authorKey`), 정렬(`sort`) 조건으로 문항을 검색·필터링합니다. `includeStats=true`를 전달하면 보기별 통계와 summary도 함께 반환합니다.",
+          parameters: [
+            {
+              name: "search",
+              in: "query",
+              required: false,
+              description: "통합 검색어 (id, 번호, 문제 본문, 주제, 보기, 해설, 작성자). q 또는 keyword 별칭 지원",
+              schema: { type: "string", example: "대항력" },
+            },
+            {
+              name: "category",
+              in: "query",
+              required: false,
+              description: "문제 분류 필터: all, essential, anyone",
+              schema: { type: "string", enum: ["all", "essential", "anyone"], default: "all" },
+            },
+            {
+              name: "topic",
+              in: "query",
+              required: false,
+              description: "주제 부분 일치 필터",
+              schema: { type: "string", example: "주택임대차" },
+            },
+            {
+              name: "level",
+              in: "query",
+              required: false,
+              description: "난이도 필터 (예: 초급, 중, 상)",
+              schema: { type: "string", example: "중" },
+            },
+            {
+              name: "authorKey",
+              in: "query",
+              required: false,
+              description: "작성자 키 필터 (예: admin, ai-auto-scheduler)",
+              schema: { type: "string" },
+            },
+            {
+              name: "sort",
+              in: "query",
+              required: false,
+              description: "정렬 기준: no_asc(기본), no_desc, newest",
+              schema: { type: "string", enum: ["no_asc", "no_desc", "newest"], default: "no_asc" },
+            },
+            {
+              name: "includeStats",
+              in: "query",
+              required: false,
+              description: "true 전달 시 각 문항 통계(stats)와 summary 포함",
+              schema: { type: "boolean", default: false },
+            },
+            {
+              name: "source",
+              in: "query",
+              required: false,
+              description: "통계 필터 출처 (all, web, android)",
+              schema: { type: "string", enum: ["all", "web", "android"], default: "all" },
+            },
+            {
+              name: "limit",
+              in: "query",
+              required: false,
+              description: "반환할 문항 수 제한 (선택)",
+              schema: { type: "integer", minimum: 1 },
+            },
+          ],
+          responses: {
+            200: {
+              description: "검색·필터링된 문항 목록 반환",
+              content: {
+                "application/json": {
+                  schema: { $ref: "#/components/schemas/QuestionsResponse" },
+                },
+              },
+            },
+            400: {
+              description: "유효하지 않은 필터 파라미터",
+              content: {
+                "application/json": {
+                  schema: { $ref: "#/components/schemas/ErrorResponse" },
+                },
+              },
+            },
+            401: {
+              description: "관리자 인증 실패",
+              content: {
+                "application/json": {
+                  schema: { $ref: "#/components/schemas/ErrorResponse" },
+                },
+              },
+            },
+          },
+        },
         post: {
           tags: ["Admin"],
           operationId: "createQuizQuestionInDb",
@@ -2050,6 +2193,41 @@ export function getOpenApiSpec(serverOrigin = "") {
                 default: "all",
                 example: "all",
               },
+            },
+            {
+              name: "search",
+              in: "query",
+              required: false,
+              description: "통합 검색어 (id, 번호, 문제 본문, 주제, 보기, 해설, 작성자). q 또는 keyword 별칭 지원",
+              schema: { type: "string", example: "말소기준" },
+            },
+            {
+              name: "topic",
+              in: "query",
+              required: false,
+              description: "주제 부분 일치 필터",
+              schema: { type: "string", example: "권리분석" },
+            },
+            {
+              name: "level",
+              in: "query",
+              required: false,
+              description: "난이도 필터 (예: 초급, 중, 상)",
+              schema: { type: "string", example: "중" },
+            },
+            {
+              name: "authorKey",
+              in: "query",
+              required: false,
+              description: "작성자 키 필터 (예: admin, ai-auto-scheduler)",
+              schema: { type: "string" },
+            },
+            {
+              name: "sort",
+              in: "query",
+              required: false,
+              description: "정렬 기준: no_asc(기본), no_desc, newest",
+              schema: { type: "string", enum: ["no_asc", "no_desc", "newest"], default: "no_asc" },
             },
             {
               name: "source",

@@ -119,7 +119,39 @@ function parseQuestionsQuery(url) {
     categoryFilter = normalized === "essential" || normalized === "anyone" ? normalized : null;
   }
 
-  return { dayNum, limitNum, categoryFilter };
+  const search = (
+    url.searchParams.get("search") ??
+    url.searchParams.get("q") ??
+    url.searchParams.get("keyword") ??
+    ""
+  ).trim();
+  const topic = (url.searchParams.get("topic") ?? "").trim();
+  const level = (url.searchParams.get("level") ?? "").trim();
+  const authorKey = (
+    url.searchParams.get("authorKey") ??
+    url.searchParams.get("author_key") ??
+    ""
+  ).trim();
+
+  const sortParam = (url.searchParams.get("sort") ?? "").trim().toLowerCase();
+  let sort = "no_asc";
+  if (sortParam) {
+    if (sortParam === "no_asc" || sortParam === "no_desc" || sortParam === "newest") {
+      sort = sortParam;
+    } else {
+      return { error: "sort 파라미터는 no_asc, no_desc 또는 newest 이어야 합니다." };
+    }
+  }
+
+  const filters = {};
+  if (categoryFilter) filters.category = categoryFilter;
+  if (search) filters.search = search;
+  if (topic) filters.topic = topic;
+  if (level) filters.level = level;
+  if (authorKey) filters.authorKey = authorKey;
+  if (sort !== "no_asc") filters.sort = sort;
+
+  return { dayNum, limitNum, categoryFilter, search, topic, level, authorKey, sort, filters };
 }
 
 function parseStatsQuery(url) {
@@ -702,6 +734,11 @@ export default {
         const { questions, summary } = await getQuestionsWithStatsFromDb(env.DB, {
           category: parsed.categoryFilter,
           source: statsParsed.source,
+          search: parsed.search,
+          topic: parsed.topic,
+          level: parsed.level,
+          authorKey: parsed.authorKey,
+          sort: parsed.sort,
         });
         const responsePayload = buildQuestionsResponse(
           questions,
@@ -715,6 +752,7 @@ export default {
           category: parsed.categoryFilter ?? "all",
           ...(parsed.categoryFilter ? { categoryLabel: getCategoryLabel(parsed.categoryFilter) } : {}),
           source: statsParsed.source ?? "all",
+          ...(Object.keys(parsed.filters).length > 0 ? { filters: parsed.filters } : {}),
           title: responsePayload.title,
           mode: responsePayload.mode,
           total: responsePayload.total,
@@ -760,11 +798,17 @@ export default {
               categoryLabel: getCategoryLabel(parsed.categoryFilter),
             }
           : {};
+        const filterMeta = Object.keys(parsed.filters).length > 0 ? { filters: parsed.filters } : {};
 
         if (statsParsed.includeStats) {
           const { questions, summary } = await getQuestionsWithStatsFromDb(env.DB, {
             category: parsed.categoryFilter,
             source: statsParsed.source,
+            search: parsed.search,
+            topic: parsed.topic,
+            level: parsed.level,
+            authorKey: parsed.authorKey,
+            sort: parsed.sort,
           });
           const payload = buildQuestionsResponse(
             questions,
@@ -775,6 +819,7 @@ export default {
           return jsonResponse({
             ...payload,
             ...categoryMeta,
+            ...filterMeta,
             source: statsParsed.source ?? "all",
             summary,
           });
@@ -782,6 +827,11 @@ export default {
 
         const dbQuestions = await getQuestionsFromDb(env.DB, {
           category: parsed.categoryFilter,
+          search: parsed.search,
+          topic: parsed.topic,
+          level: parsed.level,
+          authorKey: parsed.authorKey,
+          sort: parsed.sort,
         });
         const payload = buildQuestionsResponse(
           dbQuestions,
@@ -792,6 +842,7 @@ export default {
         return jsonResponse({
           ...payload,
           ...categoryMeta,
+          ...filterMeta,
         });
       } catch (err) {
         return jsonResponse(
@@ -1458,6 +1509,80 @@ export default {
             ...(err && typeof err === "object" && err.raw ? { raw: err.raw } : {}),
           },
           status
+        );
+      }
+    }
+
+    if (url.pathname === "/api/admin/questions" && request.method === "GET") {
+      const parsed = parseQuestionsQuery(url);
+      if (parsed.error) {
+        return jsonResponse({ ok: false, error: parsed.error }, 400);
+      }
+      const statsParsed = parseStatsQuery(url);
+      if (statsParsed.error) {
+        return jsonResponse({ ok: false, error: statsParsed.error }, 400);
+      }
+      try {
+        const categoryMeta = parsed.categoryFilter
+          ? {
+              category: parsed.categoryFilter,
+              categoryLabel: getCategoryLabel(parsed.categoryFilter),
+            }
+          : {};
+        const filterMeta = Object.keys(parsed.filters).length > 0 ? { filters: parsed.filters } : {};
+
+        if (statsParsed.includeStats) {
+          const { questions, summary } = await getQuestionsWithStatsFromDb(env.DB, {
+            category: parsed.categoryFilter,
+            source: statsParsed.source,
+            search: parsed.search,
+            topic: parsed.topic,
+            level: parsed.level,
+            authorKey: parsed.authorKey,
+            sort: parsed.sort,
+          });
+          const payload = buildQuestionsResponse(
+            questions,
+            "db",
+            parsed.dayNum,
+            parsed.limitNum
+          );
+          return jsonResponse({
+            ...payload,
+            ...categoryMeta,
+            ...filterMeta,
+            source: statsParsed.source ?? "all",
+            summary,
+          });
+        }
+
+        const dbQuestions = await getQuestionsFromDb(env.DB, {
+          category: parsed.categoryFilter,
+          search: parsed.search,
+          topic: parsed.topic,
+          level: parsed.level,
+          authorKey: parsed.authorKey,
+          sort: parsed.sort,
+        });
+        const payload = buildQuestionsResponse(
+          dbQuestions,
+          "db",
+          parsed.dayNum,
+          parsed.limitNum
+        );
+        return jsonResponse({
+          ...payload,
+          ...categoryMeta,
+          ...filterMeta,
+        });
+      } catch (err) {
+        return jsonResponse(
+          {
+            ok: false,
+            error: "관리자 문항 목록을 검색하는 중 오류가 발생했습니다.",
+            detail: err instanceof Error ? err.message : String(err),
+          },
+          500
         );
       }
     }
