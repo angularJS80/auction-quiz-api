@@ -1158,7 +1158,7 @@ export default {
         return jsonResponse({
           ok: true,
           dataSource: "db",
-          cronSchedule: "0 * * * *",
+          cronSchedule: "* * * * *",
           config,
         });
       } catch (err) {
@@ -1191,7 +1191,7 @@ export default {
           const nowMs = Date.now();
           const nowIso = new Date(nowMs).toISOString();
           const nextRunAt = config.enabled
-            ? new Date(nowMs + config.intervalHours * 3600 * 1000).toISOString()
+            ? new Date(nowMs + config.intervalMinutes * 60 * 1000).toISOString()
             : null;
 
           try {
@@ -1226,7 +1226,7 @@ export default {
         return jsonResponse({
           ok: true,
           dataSource: "db",
-          cronSchedule: "0 * * * *",
+          cronSchedule: "* * * * *",
           config,
           ...(immediateResult ? { execution: immediateResult } : {}),
         });
@@ -1248,7 +1248,7 @@ export default {
       const nowIso = new Date(nowMs).toISOString();
       let config = await getAiAutoConfigFromDb(env.DB);
       const nextRunAt = config.enabled
-        ? new Date(nowMs + config.intervalHours * 3600 * 1000).toISOString()
+        ? new Date(nowMs + config.intervalMinutes * 60 * 1000).toISOString()
         : null;
 
       try {
@@ -1657,9 +1657,18 @@ export default {
       if (!config.enabled) return;
 
       const nowMs = Date.now();
-      const graceMs = 2 * 60 * 1000;
-      const nextRunMs = config.nextRunAt ? Date.parse(config.nextRunAt) : 0;
-      if (config.nextRunAt && Number.isFinite(nextRunMs) && nowMs + graceMs < nextRunMs) {
+      const intervalMs = config.intervalMinutes * 60 * 1000;
+      const graceMs = Math.min(15 * 1000, Math.floor(intervalMs / 4));
+      const lastRunMs = config.lastRunAt ? Date.parse(config.lastRunAt) : NaN;
+      const rawNextRunMs = config.nextRunAt ? Date.parse(config.nextRunAt) : NaN;
+      const expectedNextRunMs = Number.isFinite(lastRunMs) ? lastRunMs + intervalMs : NaN;
+      const nextRunMs =
+        Number.isFinite(rawNextRunMs) && Number.isFinite(expectedNextRunMs)
+          ? Math.min(rawNextRunMs, expectedNextRunMs)
+          : Number.isFinite(rawNextRunMs)
+            ? rawNextRunMs
+            : expectedNextRunMs;
+      if (Number.isFinite(nextRunMs) && nowMs + graceMs < nextRunMs) {
         return;
       }
 

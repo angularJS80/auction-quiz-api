@@ -82,6 +82,7 @@ CREATE TABLE IF NOT EXISTS ai_auto_config (
   id INTEGER PRIMARY KEY CHECK (id = 1),
   enabled INTEGER NOT NULL DEFAULT 0,
   interval_hours INTEGER NOT NULL DEFAULT 6,
+  interval_minutes INTEGER NOT NULL DEFAULT 360,
   count INTEGER NOT NULL DEFAULT 5,
   category TEXT NOT NULL DEFAULT 'essential',
   topic TEXT NOT NULL DEFAULT '',
@@ -1105,18 +1106,23 @@ export async function updateAiAutoConfigInDb(db, patch, updatedBy = "admin") {
     patch.level !== undefined ? String(patch.level ?? "").trim() : current.level;
 
   const nowMs = Date.now();
+  const intervalMs = nextIntervalMinutes * 60 * 1000;
+  const intervalChanged =
+    (patch.intervalMinutes !== undefined && nextIntervalMinutes !== current.intervalMinutes) ||
+    (patch.intervalHours !== undefined && nextIntervalMinutes !== current.intervalMinutes);
+  const baseMs = current.lastRunAt ? Date.parse(current.lastRunAt) : nowMs;
+  const expectedTargetMs = (Number.isFinite(baseMs) ? baseMs : nowMs) + intervalMs;
+  const currentNextMs = current.nextRunAt ? Date.parse(current.nextRunAt) : NaN;
+  const isStaleNextRun =
+    Number.isFinite(currentNextMs) && currentNextMs > expectedTargetMs + 60 * 1000;
+
   let nextRunAt = current.nextRunAt;
   if (!nextEnabled) {
     nextRunAt = null;
   } else if (!current.enabled || !current.nextRunAt) {
-    nextRunAt = new Date(nowMs + nextIntervalMinutes * 60 * 1000).toISOString();
-  } else if (
-    (patch.intervalMinutes !== undefined && nextIntervalMinutes !== current.intervalMinutes) ||
-    (patch.intervalHours !== undefined && nextIntervalHours !== current.intervalHours)
-  ) {
-    const baseMs = current.lastRunAt ? Date.parse(current.lastRunAt) : nowMs;
-    const targetMs = (Number.isFinite(baseMs) ? baseMs : nowMs) + nextIntervalMinutes * 60 * 1000;
-    nextRunAt = new Date(Math.max(targetMs, nowMs)).toISOString();
+    nextRunAt = new Date(nowMs + intervalMs).toISOString();
+  } else if (intervalChanged || isStaleNextRun) {
+    nextRunAt = new Date(Math.max(expectedTargetMs, nowMs)).toISOString();
   }
 
   await db

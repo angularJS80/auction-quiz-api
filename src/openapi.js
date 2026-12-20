@@ -1172,7 +1172,7 @@ export function getOpenApiSpec(serverOrigin = "") {
                   example: {
                     ok: true,
                     dataSource: "db",
-                    cronSchedule: "0 * * * *",
+                    cronSchedule: "* * * * *",
                     config: {
                       enabled: true,
                       intervalMinutes: 360,
@@ -1207,9 +1207,9 @@ export function getOpenApiSpec(serverOrigin = "") {
         put: {
           tags: ["Admin"],
           operationId: "updateAiAutoGenerateConfig",
-          summary: "[관리자] 서버 AI 자동 문제 생성 스케줄러 설정 변경 (ON/OFF, 주기 시간 등)",
+          summary: "[관리자] 서버 AI 자동 문제 생성 스케줄러 설정 변경 (ON/OFF, 주기 분/시간 등)",
           description:
-            "관리자가 프론트엔드에서 자동 등록 모드 ON/OFF(`enabled`), 실행 주기(`intervalHours`, 1~168시간), 1회 생성 수(`count`, 기본 5문제), 분류(`category`), 선택 주제(`topic`)·난이도(`level`)를 설정합니다. `PATCH` 또는 `POST`도 동일하게 지원하며, `runImmediately: true`를 함께 전달하면 저장과 동시에 1회 즉시 생성도 실행합니다.",
+            "관리자가 프론트엔드에서 자동 등록 모드 ON/OFF(`enabled`), 실행 주기(`intervalMinutes`, 1~10080분, 선택적 호환 `intervalHours` 1~168시간), 1회 생성 수(`count`, 기본 5문제), 분류(`category`), 선택 주제(`topic`)·난이도(`level`)를 설정합니다. `PATCH` 또는 `POST`도 동일하게 지원하며, `runImmediately: true`를 함께 전달하면 저장과 동시에 1회 즉시 생성도 실행합니다.",
           requestBody: {
             required: true,
             content: {
@@ -1278,7 +1278,7 @@ export function getOpenApiSpec(serverOrigin = "") {
                   example: {
                     ok: true,
                     dataSource: "db",
-                    cronSchedule: "0 * * * *",
+                    cronSchedule: "* * * * *",
                     config: {
                       enabled: true,
                       intervalMinutes: 360,

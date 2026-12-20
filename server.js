@@ -158,7 +158,7 @@ setInterval(() => {
   if (typeof worker.scheduled === 'function') {
     worker
       .scheduled(
-        { scheduledTime: Date.now(), cron: '0 * * * *' },
+        { scheduledTime: Date.now(), cron: '* * * * *' },
         env,
         {
           waitUntil: (promise) => {
