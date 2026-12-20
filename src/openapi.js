@@ -4,9 +4,17 @@
  * so both `/openapi.json` and `/docs` stay in sync for frontend developers.
  */
 
-export const API_VERSION = "1.15.0";
+export const API_VERSION = "1.16.0";
 
 export const API_CHANGELOG = [
+  {
+    version: "1.16.0",
+    date: "2026-12-19",
+    summary: "[관리자] 제미나이 AI 기반 퀴즈 문항 5개씩 일괄 자동 생성 및 등록 API(POST /api/admin/questions/ai-generate) 추가",
+    changes: [
+      "POST /api/admin/questions/ai-generate 엔드포인트 추가 (기존 문항 목록을 참조하여 중복 없는 새 경매 퀴즈 문항을 기본 5개씩 Google Gemini AI로 일괄 자동 생성하고 D1 DB에 등록)",
+    ],
+  },
   {
     version: "1.15.0",
     date: "2026-12-19",
@@ -545,6 +553,120 @@ export function getOpenApiSpec(serverOrigin = "") {
             },
             500: {
               description: "D1 바인딩 누락 또는 저장 오류",
+              content: {
+                "application/json": {
+                  schema: { $ref: "#/components/schemas/ErrorResponse" },
+                },
+              },
+            },
+          },
+        },
+      },
+      "/api/admin/questions/ai-generate": {
+        post: {
+          tags: ["Admin"],
+          operationId: "generateAiQuizQuestion",
+          summary: "[관리자] 제미나이 AI 기반 퀴즈 문항 자동 생성 및 등록",
+          description:
+            "기존 D1 문항 목록을 참조하여 Google Gemini AI에게 중복 없는 새로운 주택 경매 권리분석 퀴즈 5문제를 기본으로 출제하도록 요청하고(count 지정 가능, 최대 10개), 검증 후 D1 `questions` 테이블에 자동으로 저장합니다. (관리자 인증 및 권한 필요)",
+          requestBody: {
+            required: false,
+            content: {
+              "application/json": {
+                schema: {
+                  type: "object",
+                  properties: {
+                    count: {
+                      type: "integer",
+                      minimum: 1,
+                      maximum: 10,
+                      default: 5,
+                      description: "한번에 생성할 문제 수 (기본 5개, 최대 10개)",
+                      example: 5,
+                    },
+                    topic: {
+                      type: "string",
+                      description: "출제 요청할 주제 또는 힌트 (선택)",
+                      example: "선순위 임차인 · 배당요구",
+                    },
+                    level: {
+                      type: "string",
+                      description: "난이도 (하, 중, 상 중 하나, 선택)",
+                      example: "중",
+                    },
+                    category: {
+                      type: "string",
+                      enum: ["essential", "anyone"],
+                      default: "essential",
+                      description: "저장할 분류 (essential 또는 anyone)",
+                      example: "essential",
+                    },
+                  },
+                },
+              },
+            },
+          },
+          responses: {
+            201: {
+              description: "AI 문항 생성 및 등록 성공",
+              content: {
+                "application/json": {
+                  schema: {
+                    type: "object",
+                    properties: {
+                      ok: { type: "boolean", example: true },
+                      dataSource: { type: "string", example: "db" },
+                      generatedCount: { type: "integer", example: 5 },
+                      category: { type: "string", example: "essential" },
+                      categoryLabel: { type: "string", example: "필수 문제" },
+                      total: { type: "integer", example: 65 },
+                      questions: { type: "array", items: { $ref: "#/components/schemas/QuestionItem" } },
+                    },
+                  },
+                  example: {
+                    ok: true,
+                    dataSource: "db",
+                    generatedCount: 5,
+                    category: "essential",
+                    categoryLabel: "필수 문제",
+                    total: 65,
+                    questions: [
+                      {
+                        id: "q_61",
+                        no: 61,
+                        category: "essential",
+                        categoryLabel: "필수 문제",
+                        authorKey: "ai-admin",
+                        level: "중",
+                        topic: "선순위 임차인 · 배당요구",
+                        q: "...",
+                        options: ["...", "...", "...", "..."],
+                        answer: 0,
+                        explain: "...",
+                      },
+                    ],
+                  },
+                },
+              },
+            },
+            400: {
+              description: "AI 생성 결과 검증 실패",
+              content: {
+                "application/json": {
+                  schema: { $ref: "#/components/schemas/ErrorResponse" },
+                },
+              },
+            },
+            401: {
+              description: "관리자 인증 실패",
+              content: {
+                "application/json": {
+                  schema: { $ref: "#/components/schemas/ErrorResponse" },
+                },
+              },
+            },
+            500: {
+              description: "Gemini API 키 미설정 또는 호출 오류",
               content: {
                 "application/json": {
                   schema: { $ref: "#/components/schemas/ErrorResponse" },

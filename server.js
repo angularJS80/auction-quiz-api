@@ -1,0 +1,127 @@
+import express from 'express';
+import { DatabaseSync } from 'node:sqlite';
+import path from 'node:path';
+import worker from './src/index.js';
+
+const app = express();
+const PORT = process.env.PORT || 3000;
+
+// Setup SQLite D1 Mock using Node 22 built-in node:sqlite
+const dbPath = path.resolve(process.cwd(), 'local.db');
+const sqlite = new DatabaseSync(dbPath);
+
+class D1Statement {
+  constructor(db, sql) {
+    this.db = db;
+    this.sql = sql;
+    this.boundArgs = [];
+  }
+  bind(...args) {
+    this.boundArgs = args.length === 1 && Array.isArray(args[0]) ? args[0] : args;
+    return this;
+  }
+  all(...args) {
+    const params = args.length > 0 ? (args.length === 1 && Array.isArray(args[0]) ? args[0] : args) : this.boundArgs;
+    this.boundArgs = [];
+    const stmt = this.db.prepare(this.sql);
+    const results = stmt.all(...params);
+    return { results: results || [] };
+  }
+  first(...args) {
+    const params = args.length > 0 ? (args.length === 1 && Array.isArray(args[0]) ? args[0] : args) : this.boundArgs;
+    this.boundArgs = [];
+    const stmt = this.db.prepare(this.sql);
+    const results = stmt.all(...params);
+    return results && results.length > 0 ? results[0] : null;
+  }
+  run(...args) {
+    const params = args.length > 0 ? (args.length === 1 && Array.isArray(args[0]) ? args[0] : args) : this.boundArgs;
+    this.boundArgs = [];
+    const stmt = this.db.prepare(this.sql);
+    const res = stmt.run(...params);
+    return {
+      meta: {
+        last_row_id: res.lastInsertRowid,
+        changes: res.changes,
+      },
+      success: true,
+    };
+  }
+}
+
+const dbMock = {
+  prepare(sql) {
+    return new D1Statement(sqlite, sql);
+  },
+  async batch(statements) {
+    const results = [];
+    for (const stmt of statements) {
+      const upper = stmt.sql.trim().toUpperCase();
+      if (upper.startsWith("SELECT") || upper.startsWith("PRAGMA")) {
+        results.push(stmt.all());
+      } else {
+        results.push(stmt.run());
+      }
+    }
+    return results;
+  }
+};
+
+const env = {
+  DB: dbMock,
+  SUPABASE_URL: process.env.SUPABASE_URL || "https://glbthfxfitadxwimmdat.supabase.co",
+  SUPABASE_PUBLISHABLE_KEY: process.env.SUPABASE_PUBLISHABLE_KEY || "sb_publishable_ZCnepEI6erhNsr9_flD1HA_F1zP1ULD",
+  ADMIN_USER_IDS: process.env.ADMIN_USER_IDS || "ee449ea3-1621-440e-b9df-05f8a213ef02",
+  GEMINI_API_KEY: process.env.GEMINI_API_KEY || "",
+};
+
+app.use(async (req, res) => {
+  try {
+    const fullUrl = `${req.protocol}://${req.get('host') || 'localhost:3000'}${req.originalUrl}`;
+    
+    let body = undefined;
+    if (req.method !== 'GET' && req.method !== 'HEAD') {
+      const chunks = [];
+      for await (const chunk of req) {
+        chunks.push(chunk);
+      }
+      body = Buffer.concat(chunks);
+      if (body.length === 0) body = undefined;
+    }
+
+    const headers = new Headers();
+    for (const [key, value] of Object.entries(req.headers)) {
+      if (Array.isArray(value)) {
+        for (const v of value) headers.append(key, v);
+      } else if (value) {
+        headers.set(key, value);
+      }
+    }
+
+    const requestInit = {
+      method: req.method,
+      headers,
+    };
+    if (body) {
+      requestInit.body = body;
+    }
+
+    const workerReq = new Request(fullUrl, requestInit);
+    const workerRes = await worker.fetch(workerReq, env);
+
+    res.status(workerRes.status);
+    for (const [key, value] of workerRes.headers.entries()) {
+      res.setHeader(key, value);
+    }
+
+    const resBuffer = await workerRes.arrayBuffer();
+    res.send(Buffer.from(resBuffer));
+  } catch (err) {
+    console.error("Server proxy error:", err);
+    res.status(500).json({ ok: false, error: "Internal Server Error", detail: err.message });
+  }
+});
+
+app.listen(PORT, '0.0.0.0', () => {
+  console.log(`Auction Quiz API dev server running on http://0.0.0.0:${PORT}`);
+});

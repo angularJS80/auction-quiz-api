@@ -341,6 +341,102 @@ function validateUpdateQuestionBody(body) {
   return { data: patch };
 }
 
+async function generateAiQuestionsWithGemini(db, env, optionalTopic, optionalLevel, count = 5) {
+  const apiKey = env.GEMINI_API_KEY || env.GOOGLE_API_KEY;
+  if (!apiKey) {
+    const err = new Error("GEMINI_API_KEY 또는 GOOGLE_API_KEY 환경 변수가 설정되어 있지 않습니다.");
+    err.status = 500;
+    throw err;
+  }
+
+  let existingSummary = "";
+  try {
+    const existing = await getQuestionsFromDb(db);
+    const recent = existing.slice(-30);
+    existingSummary = recent.map((q) => `- [${q.topic}] ${q.q}`).join("\n");
+  } catch (e) {
+    // ignore
+  }
+
+  const prompt = `당신은 대한민국 부동산 경매 권리분석 및 주택임대차보호법 전문 출제위원입니다.
+아래는 기존에 출제된 문제들의 일부 주제와 내용입니다:
+${existingSummary || "(기존 문제 없음)"}
+
+위 기존 문제들과 주제나 사례가 중복되지 않도록, 새롭고 실무적으로 유익한 주택 경매 권리분석 4지선다형 퀴즈 ${count}문제를 출제해 주세요.
+${optionalTopic ? `요청된 주제/힌트: ${optionalTopic}` : ""}
+${optionalLevel ? `요청된 난이도: ${optionalLevel}` : ""}
+
+반드시 아래 JSON 배열 구조로만 응답해 주세요 (마크다운 백틱 없이 순수 JSON 배열 형식만 출력):
+[
+  {
+    "topic": "주제명 (예: 선순위 임차인 · 대항력)",
+    "level": "하, 중, 상 중 하나",
+    "q": "문제 본문 내용",
+    "options": ["보기 1", "보기 2", "보기 3", "보기 4"],
+    "answer": 정답 인덱스 (0 이상 3 이하의 정수),
+    "explain": "정답 상세 해설"
+  }
+]`;
+
+  const apiUrl = `https://generativelanguage.googleapis.com/v1beta/models/gemini-1.5-flash:generateContent?key=${apiKey}`;
+  const response = await fetch(apiUrl, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+    },
+    body: JSON.stringify({
+      contents: [
+        {
+          parts: [{ text: prompt }],
+        },
+      ],
+      generationConfig: {
+        temperature: 0.7,
+        maxOutputTokens: 2048,
+      },
+    }),
+  });
+
+  if (!response.ok) {
+    const errText = await response.text();
+    throw new Error(`Gemini API 호출 실패 (status: ${response.status}): ${errText}`);
+  }
+
+  const data = await response.json();
+  const textContent = data?.candidates?.[0]?.content?.parts?.[0]?.text;
+  if (!textContent) {
+    throw new Error("Gemini API에서 응답 텍스트를 받지 못했습니다.");
+  }
+
+  let cleaned = textContent.trim();
+  if (cleaned.startsWith("```json")) {
+    cleaned = cleaned.slice(7);
+  } else if (cleaned.startsWith("```")) {
+    cleaned = cleaned.slice(3);
+  }
+  if (cleaned.endsWith("```")) {
+    cleaned = cleaned.slice(0, -3);
+  }
+  cleaned = cleaned.trim();
+
+  let parsed;
+  try {
+    parsed = JSON.parse(cleaned);
+  } catch (parseErr) {
+    throw new Error(`Gemini 응답 JSON 파싱 실패: ${parseErr.message} (원문: ${textContent})`);
+  }
+
+  if (!Array.isArray(parsed)) {
+    if (parsed && typeof parsed === "object" && parsed.q) {
+      parsed = [parsed];
+    } else {
+      throw new Error("Gemini 응답이 JSON 배열 형식이 아닙니다.");
+    }
+  }
+
+  return parsed;
+}
+
 export default {
   async fetch(request, env) {
     const url = new URL(request.url);
@@ -717,6 +813,75 @@ export default {
             ...(status === 500
               ? { detail: err instanceof Error ? err.message : String(err) }
               : {}),
+          },
+          status
+        );
+      }
+    }
+
+    if (url.pathname === "/api/admin/questions/ai-generate" && request.method === "POST") {
+      try {
+        let body = {};
+        const rawText = await request.text();
+        if (rawText.trim()) {
+          body = JSON.parse(rawText);
+        }
+
+        const count = Math.min(Math.max(Number(body.count ?? 5) || 5, 1), 10);
+        const optionalTopic = String(body.topic ?? "").trim();
+        const optionalLevel = String(body.level ?? "").trim();
+        const requestedCategory = String(body.category ?? "essential").trim();
+        const category = requestedCategory === "anyone" ? "anyone" : "essential";
+
+        const generatedList = await generateAiQuestionsWithGemini(env.DB, env, optionalTopic, optionalLevel, count);
+
+        const createdQuestions = [];
+        let lastTotal = 0;
+
+        for (const genItem of generatedList) {
+          const validated = validateCreateQuestionBody(
+            {
+              ...genItem,
+              category,
+            },
+            {
+              defaultAuthorKey: adminAuth?.sub ? `ai-admin-${adminAuth.sub}` : "ai-admin",
+              allowCustomIdNo: false,
+            },
+            request,
+            adminAuth
+          );
+
+          if (!validated.error) {
+            const created = await insertQuestionToDb(env.DB, validated.data);
+            createdQuestions.push(created.question);
+            lastTotal = created.total;
+          }
+        }
+
+        if (createdQuestions.length === 0) {
+          return jsonResponse({ ok: false, error: "AI가 생성한 문제를 검증하거나 등록하는 데 실패했습니다.", raw: generatedList }, 400);
+        }
+
+        return jsonResponse(
+          {
+            ok: true,
+            dataSource: "db",
+            generatedCount: createdQuestions.length,
+            category,
+            categoryLabel: getCategoryLabel(category),
+            total: lastTotal,
+            questions: createdQuestions,
+          },
+          201
+        );
+      } catch (err) {
+        const status = err && typeof err === "object" && typeof err.status === "number" ? err.status : 500;
+        return jsonResponse(
+          {
+            ok: false,
+            error: status !== 500 ? err.message : "AI 문제 자동 생성 및 등록 중 오류가 발생했습니다.",
+            detail: err instanceof Error ? err.message : String(err),
           },
           status
         );
