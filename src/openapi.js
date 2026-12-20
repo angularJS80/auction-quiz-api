@@ -4,9 +4,20 @@
  * so both `/openapi.json` and `/docs` stay in sync for frontend developers.
  */
 
-export const API_VERSION = "1.20.0";
+export const API_VERSION = "1.21.0";
 
 export const API_CHANGELOG = [
+  {
+    version: "1.21.0",
+    date: "2026-12-20",
+    summary: "문항별 질문·의견 및 답변(대댓글) 기능 추가 (question_comments 테이블, GET/POST /api/questions/{id}/comments, DELETE /api/comments/{id})",
+    changes: [
+      "D1 question_comments 테이블 자동 생성 지원 (질문 및 답변 계층 구조 지원)",
+      "GET /api/questions/{id}/comments 엔드포인트 추가 (문항별 질문/의견 및 하위 답변 목록 조회)",
+      "POST /api/questions/{id}/comments 엔드포인트 추가 (새 질문/의견 또는 답변 등록)",
+      "DELETE /api/comments/{id} 엔드포인트 추가 (작성자 또는 관리자 권한으로 질문/답변 삭제)",
+    ],
+  },
   {
     version: "1.20.0",
     date: "2026-12-20",
@@ -607,6 +618,219 @@ export function getOpenApiSpec(serverOrigin = "") {
             },
             404: {
               description: "존재하지 않는 문항 ID 포함",
+              content: {
+                "application/json": {
+                  schema: { $ref: "#/components/schemas/ErrorResponse" },
+                },
+              },
+            },
+          },
+        },
+      },
+      "/api/questions/{id}/comments": {
+        get: {
+          tags: ["User"],
+          operationId: "getQuestionComments",
+          summary: "특정 문항의 질문·의견 및 답변(대댓글) 목록 조회",
+          description:
+            "특정 문항(`id`)에 등록된 사용자들의 질문 및 의견 목록을 계층 구조(`replies` 배열 포함)로 조회합니다.",
+          parameters: [
+            {
+              name: "id",
+              in: "path",
+              required: true,
+              description: "문항 ID (예: q_1)",
+              schema: {
+                type: "string",
+                example: "q_1",
+              },
+            },
+          ],
+          responses: {
+            200: {
+              description: "질문·의견 목록 조회 성공",
+              content: {
+                "application/json": {
+                  example: {
+                    ok: true,
+                    questionId: "q_1",
+                    comments: [
+                      {
+                        id: 1,
+                        questionId: "q_1",
+                        userKey: "ee449ea3-1621-440e-b9df-05f8a213ef02",
+                        authorName: "admin@example.com",
+                        content: "이 문제 해설 중 말소기준권리 설명이 이해가 잘 안 됩니다.",
+                        parentId: null,
+                        createdAt: "2026-12-20 04:00:00",
+                        replies: [
+                          {
+                            id: 2,
+                            questionId: "q_1",
+                            userKey: "admin-sub",
+                            authorName: "관리자",
+                            content: "근저당권 설정 일자를 기준으로 가장 빠른 권리가 말소기준이 됩니다.",
+                            parentId: 1,
+                            createdAt: "2026-12-20 04:10:00",
+                            replies: [],
+                          },
+                        ],
+                      },
+                    ],
+                  },
+                },
+              },
+            },
+            404: {
+              description: "해당 문항을 찾을 수 없음",
+              content: {
+                "application/json": {
+                  schema: { $ref: "#/components/schemas/ErrorResponse" },
+                },
+              },
+            },
+          },
+        },
+        post: {
+          tags: ["User"],
+          operationId: "createQuestionComment",
+          summary: "문항별 질문·의견 또는 답변 등록",
+          description:
+            "특정 문항에 새로운 질문·의견을 등록하거나, 기존 의견에 대한 답변(대댓글, `parentId` 지정)을 등록합니다. (`Authorization: Bearer <Supabase JWT>` 또는 `userKey` 필요)",
+          parameters: [
+            {
+              name: "id",
+              in: "path",
+              required: true,
+              description: "문항 ID (예: q_1)",
+              schema: {
+                type: "string",
+                example: "q_1",
+              },
+            },
+          ],
+          requestBody: {
+            required: true,
+            content: {
+              "application/json": {
+                schema: {
+                  type: "object",
+                  required: ["content"],
+                  properties: {
+                    content: {
+                      type: "string",
+                      description: "질문, 의견 또는 답변 내용",
+                      example: "이 부분 관련해서 추가 설명 부탁드립니다.",
+                    },
+                    parentId: {
+                      type: ["integer", "null"],
+                      description: "상위 댓글 ID (대댓글인 경우 지정, 최상위 질문이면 생략 또는 null)",
+                      example: null,
+                    },
+                    authorName: {
+                      type: "string",
+                      description: "작성자 표시 이름 (선택)",
+                      example: "홍길동",
+                    },
+                    userKey: {
+                      type: "string",
+                      description: "비로그인 사용자 키 (JWT 전달 시 sub 자동 사용)",
+                      example: "user-1024",
+                    },
+                  },
+                },
+              },
+            },
+          },
+          responses: {
+            201: {
+              description: "질문·의견 등록 성공",
+              content: {
+                "application/json": {
+                  example: {
+                    ok: true,
+                    comment: {
+                      id: 3,
+                      questionId: "q_1",
+                      userKey: "user-1024",
+                      authorName: "홍길동",
+                      content: "이 부분 관련해서 추가 설명 부탁드립니다.",
+                      parentId: null,
+                      createdAt: "2026-12-20 04:20:00",
+                    },
+                  },
+                },
+              },
+            },
+            400: {
+              description: "content 또는 필수 값 누락",
+              content: {
+                "application/json": {
+                  schema: { $ref: "#/components/schemas/ErrorResponse" },
+                },
+              },
+            },
+            404: {
+              description: "문항 또는 상위 부모 댓글이 존재하지 않음",
+              content: {
+                "application/json": {
+                  schema: { $ref: "#/components/schemas/ErrorResponse" },
+                },
+              },
+            },
+          },
+        },
+      },
+      "/api/comments/{id}": {
+        delete: {
+          tags: ["User"],
+          operationId: "deleteQuestionComment",
+          summary: "질문·의견 또는 답변 삭제",
+          description:
+            "작성자 본인 또는 관리자 권한으로 특정 질문/의견(또는 답변)을 삭제합니다. 하위 답변들도 함께 삭제됩니다. (`Authorization: Bearer <Supabase JWT>` 필요)",
+          parameters: [
+            {
+              name: "id",
+              in: "path",
+              required: true,
+              description: "삭제할 댓글 ID",
+              schema: {
+                type: "integer",
+                example: 3,
+              },
+            },
+          ],
+          responses: {
+            200: {
+              description: "댓글 삭제 성공",
+              content: {
+                "application/json": {
+                  example: {
+                    ok: true,
+                    deleted: true,
+                    id: 3,
+                  },
+                },
+              },
+            },
+            401: {
+              description: "로그인 인증 필요",
+              content: {
+                "application/json": {
+                  schema: { $ref: "#/components/schemas/ErrorResponse" },
+                },
+              },
+            },
+            403: {
+              description: "삭제 권한 없음 (본인 글이 아님)",
+              content: {
+                "application/json": {
+                  schema: { $ref: "#/components/schemas/ErrorResponse" },
+                },
+              },
+            },
+            404: {
+              description: "댓글을 찾을 수 없음",
               content: {
                 "application/json": {
                   schema: { $ref: "#/components/schemas/ErrorResponse" },

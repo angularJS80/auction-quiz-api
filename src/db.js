@@ -110,6 +110,20 @@ CREATE INDEX IF NOT EXISTS idx_favorites_user_key ON favorites (user_key)`;
 export const FAVORITES_QUESTION_INDEX_SQL = `
 CREATE INDEX IF NOT EXISTS idx_favorites_question_id ON favorites (question_id)`;
 
+export const QUESTION_COMMENTS_TABLE_SQL = `
+CREATE TABLE IF NOT EXISTS question_comments (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  question_id TEXT NOT NULL,
+  user_key TEXT NOT NULL,
+  author_name TEXT,
+  content TEXT NOT NULL,
+  parent_id INTEGER,
+  created_at TEXT NOT NULL DEFAULT (datetime('now'))
+)`;
+
+export const QUESTION_COMMENTS_QUESTION_INDEX_SQL = `
+CREATE INDEX IF NOT EXISTS idx_question_comments_qid ON question_comments (question_id)`;
+
 let schemaInitPromise = null;
 
 async function migrateQuestionsColumnsIfNeeded(db) {
@@ -154,6 +168,8 @@ export async function ensureQuestionsSchema(db, options = {}) {
         db.prepare(FAVORITES_TABLE_SQL),
         db.prepare(FAVORITES_USER_INDEX_SQL),
         db.prepare(FAVORITES_QUESTION_INDEX_SQL),
+        db.prepare(QUESTION_COMMENTS_TABLE_SQL),
+        db.prepare(QUESTION_COMMENTS_QUESTION_INDEX_SQL),
       ]);
       await migrateQuestionsColumnsIfNeeded(db);
     })().catch((err) => {
@@ -851,6 +867,7 @@ export async function deleteQuestionFromDb(db, id) {
   await db.batch([
     db.prepare("DELETE FROM questions WHERE id = ?1").bind(trimmedId),
     db.prepare("DELETE FROM favorites WHERE question_id = ?1").bind(trimmedId),
+    db.prepare("DELETE FROM question_comments WHERE question_id = ?1").bind(trimmedId),
   ]);
 
   const countRow = await db.prepare("SELECT COUNT(*) AS count FROM questions").first();
@@ -1255,6 +1272,140 @@ export async function setQuestionFavoriteInDb(db, questionId, userKey, isFavorit
     isFavorite: Boolean(isFavorite),
     favoriteCount: Number(countRow?.count ?? 0),
   };
+}
+
+export async function getCommentsForQuestionFromDb(db, questionId) {
+  await ensureQuestionsSchema(db);
+  const trimmedQId = String(questionId ?? "").trim();
+  if (!trimmedQId) {
+    return [];
+  }
+
+  const res = await db
+    .prepare(
+      `SELECT id, question_id, user_key, author_name, content, parent_id, created_at
+       FROM question_comments
+       WHERE question_id = ?1
+       ORDER BY created_at ASC, id ASC`
+    )
+    .bind(trimmedQId)
+    .all();
+
+  const rawRows = res?.results || [];
+  const map = new Map();
+  const rootComments = [];
+
+  for (const r of rawRows) {
+    const item = {
+      id: Number(r.id),
+      questionId: String(r.question_id),
+      userKey: String(r.user_key),
+      authorName: r.author_name ? String(r.author_name) : null,
+      content: String(r.content),
+      parentId: r.parent_id !== null && r.parent_id !== undefined ? Number(r.parent_id) : null,
+      createdAt: String(r.created_at),
+      replies: [],
+    };
+    map.set(item.id, item);
+  }
+
+  for (const item of map.values()) {
+    if (item.parentId && map.has(item.parentId)) {
+      map.get(item.parentId).replies.push(item);
+    } else {
+      rootComments.push(item);
+    }
+  }
+
+  return rootComments;
+}
+
+export async function addCommentToDb(db, questionId, userKey, content, options = {}) {
+  await ensureQuestionsSchema(db);
+  const trimmedQId = String(questionId ?? "").trim();
+  const trimmedUser = String(userKey ?? "").trim();
+  const text = String(content ?? "").trim();
+  const parentId = options.parentId !== undefined && options.parentId !== null && String(options.parentId).trim() !== ""
+    ? Number(options.parentId)
+    : null;
+  const authorName = options.authorName ? String(options.authorName).trim() : null;
+
+  if (!trimmedQId || !trimmedUser || !text) {
+    const err = new Error("questionId, userKey, content 값이 필요합니다.");
+    err.status = 400;
+    throw err;
+  }
+
+  const qRow = await db.prepare("SELECT id FROM questions WHERE id = ?1").bind(trimmedQId).first();
+  if (!qRow) {
+    const err = new Error("해당 문항을 찾을 수 없습니다.");
+    err.status = 404;
+    throw err;
+  }
+
+  if (parentId !== null) {
+    const parentRow = await db.prepare("SELECT id FROM question_comments WHERE id = ?1 AND question_id = ?2").bind(parentId, trimmedQId).first();
+    if (!parentRow) {
+      const err = new Error("상위 답변(부모 댓글)을 찾을 수 없습니다.");
+      err.status = 404;
+      throw err;
+    }
+  }
+
+  const res = await db
+    .prepare(
+      `INSERT INTO question_comments (question_id, user_key, author_name, content, parent_id, created_at)
+       VALUES (?1, ?2, ?3, ?4, ?5, datetime('now'))`
+    )
+    .bind(trimmedQId, trimmedUser, authorName, text, parentId)
+    .run();
+
+  const newId = res.meta?.last_row_id;
+  const created = await db
+    .prepare("SELECT id, question_id, user_key, author_name, content, parent_id, created_at FROM question_comments WHERE id = ?1")
+    .bind(newId)
+    .first();
+
+  return {
+    id: Number(created.id),
+    questionId: String(created.question_id),
+    userKey: String(created.user_key),
+    authorName: created.author_name ? String(created.author_name) : null,
+    content: String(created.content),
+    parentId: created.parent_id !== null ? Number(created.parent_id) : null,
+    createdAt: String(created.created_at),
+  };
+}
+
+export async function deleteCommentFromDb(db, commentId, userKey, isAdmin = false) {
+  await ensureQuestionsSchema(db);
+  const cId = Number(commentId);
+  const trimmedUser = String(userKey ?? "").trim();
+  if (!Number.isInteger(cId) || cId <= 0) {
+    const err = new Error("유효한 댓글 ID가 필요합니다.");
+    err.status = 400;
+    throw err;
+  }
+
+  const comment = await db.prepare("SELECT id, user_key FROM question_comments WHERE id = ?1").bind(cId).first();
+  if (!comment) {
+    const err = new Error("댓글을 찾을 수 없습니다.");
+    err.status = 404;
+    throw err;
+  }
+
+  if (!isAdmin && comment.user_key !== trimmedUser) {
+    const err = new Error("댓글을 삭제할 권한이 없습니다.");
+    err.status = 403;
+    throw err;
+  }
+
+  await db.batch([
+    db.prepare("DELETE FROM question_comments WHERE id = ?1").bind(cId),
+    db.prepare("DELETE FROM question_comments WHERE parent_id = ?1").bind(cId),
+  ]);
+
+  return { deleted: true, id: cId };
 }
 
 export async function gradeQuizSetInDb(db, { userKey, answers, source = "android" }) {

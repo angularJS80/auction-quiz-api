@@ -7,6 +7,7 @@ import {
   ensureQuestionsSchema,
   getAiAutoConfigFromDb,
   getCategoryLabel,
+  getCommentsForQuestionFromDb,
   getQuestionsFromDb,
   getQuestionsSchemaStatus,
   getQuestionsWithStatsFromDb,
@@ -23,6 +24,8 @@ import {
   updateAiAutoConfigInDb,
   updateQuestionInDb,
   getUserFavoritesFromDb,
+  addCommentToDb,
+  deleteCommentFromDb,
 } from "./db.js";
 
 const CORS_HEADERS = {
@@ -1016,6 +1019,139 @@ export default {
       }
     }
 
+    const commentMatch = url.pathname.match(/^\/api\/questions\/([^/]+)\/comments$/);
+    if (commentMatch) {
+      const questionId = decodeURIComponent(commentMatch[1]).trim();
+      if (!env.DB) {
+        return jsonResponse(
+          {
+            ok: false,
+            error: "D1 바인딩(DB)이 연결되어 있지 않습니다.",
+          },
+          500
+        );
+      }
+
+      if (request.method === "GET") {
+        try {
+          const comments = await getCommentsForQuestionFromDb(env.DB, questionId);
+          return jsonResponse({
+            ok: true,
+            questionId,
+            comments,
+          });
+        } catch (err) {
+          return jsonResponse(
+            {
+              ok: false,
+              error: "문항 질문·의견 목록을 조회하는 중 오류가 발생했습니다.",
+              detail: err instanceof Error ? err.message : String(err),
+            },
+            500
+          );
+        }
+      }
+
+      if (request.method === "POST") {
+        try {
+          const auth = await resolveRequestAuth(request, env);
+          if (auth.error) {
+            return jsonResponse({ ok: false, error: auth.error }, 401);
+          }
+
+          const body = await request.json().catch(() => null);
+          if (!body || typeof body !== "object" || Array.isArray(body)) {
+            return jsonResponse({ ok: false, error: "JSON 객체 형식의 요청 본문이 필요합니다." }, 400);
+          }
+
+          const userKey = extractUserKey(request, body, "", auth);
+          const content = String(body.content ?? "").trim();
+          if (!userKey || !content) {
+            return jsonResponse(
+              { ok: false, error: "userKey(또는 로그인 토큰) 및 content 값이 필요합니다." },
+              400
+            );
+          }
+
+          const authorName =
+            String(body.authorName ?? body.author_name ?? auth.email ?? auth.sub ?? "").trim() || null;
+          const parentId = body.parentId ?? body.parent_id ?? null;
+
+          const created = await addCommentToDb(env.DB, questionId, userKey, content, {
+            parentId,
+            authorName,
+          });
+
+          return jsonResponse(
+            {
+              ok: true,
+              comment: created,
+            },
+            201
+          );
+        } catch (err) {
+          const status =
+            err && typeof err === "object" && typeof err.status === "number" ? err.status : 500;
+          return jsonResponse(
+            {
+              ok: false,
+              error: status !== 500 ? err.message : "질문·의견 등록 중 오류가 발생했습니다.",
+              ...(status === 500
+                ? { detail: err instanceof Error ? err.message : String(err) }
+                : {}),
+            },
+            status
+          );
+        }
+      }
+    }
+
+    const deleteCommentMatch = url.pathname.match(/^\/api\/comments\/([^/]+)$/);
+    if (deleteCommentMatch && request.method === "DELETE") {
+      if (!env.DB) {
+        return jsonResponse(
+          {
+            ok: false,
+            error: "D1 바인딩(DB)이 연결되어 있지 않습니다.",
+          },
+          500
+        );
+      }
+      try {
+        const auth = await resolveRequestAuth(request, env);
+        if (auth.error) {
+          return jsonResponse({ ok: false, error: auth.error }, 401);
+        }
+
+        const commentId = decodeURIComponent(deleteCommentMatch[1]).trim();
+        const userKey = auth.sub || auth.userKey || (auth.authenticated ? "" : "guest");
+        if (!auth.authenticated) {
+          return jsonResponse(
+            { ok: false, error: "댓글 삭제를 위해서는 로그인 인증이 필요합니다." },
+            401
+          );
+        }
+
+        const result = await deleteCommentFromDb(env.DB, commentId, userKey, auth.isAdmin);
+        return jsonResponse({
+          ok: true,
+          ...result,
+        });
+      } catch (err) {
+        const status =
+          err && typeof err === "object" && typeof err.status === "number" ? err.status : 500;
+        return jsonResponse(
+          {
+            ok: false,
+            error: status !== 500 ? err.message : "댓글 삭제 중 오류가 발생했습니다.",
+            ...(status === 500
+              ? { detail: err instanceof Error ? err.message : String(err) }
+              : {}),
+          },
+          status
+        );
+      }
+    }
     if (url.pathname === "/api/admin/questions/ai-auto-config" && request.method === "GET") {
       try {
         const config = await getAiAutoConfigFromDb(env.DB);
