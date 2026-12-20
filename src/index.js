@@ -1531,7 +1531,7 @@ export default {
       if (!lock.acquired) return;
 
       const nowIso = new Date(nowMs).toISOString();
-      const nextRunAt = new Date(nowMs + config.intervalHours * 3600 * 1000).toISOString();
+      const nextRunAt = new Date(nowMs + config.intervalMinutes * 60 * 1000).toISOString();
 
       try {
         const result = await generateAndInsertAiQuestions(env.DB, env, {
