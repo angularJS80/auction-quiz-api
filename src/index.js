@@ -1,3 +1,4 @@
+import { GoogleGenAI } from "@google/genai";
 import { getOpenApiSpec } from "./openapi.js";
 import { renderDocsHtml } from "./docsPage.js";
 import { resolveRequestAuth } from "./auth.js";
@@ -358,52 +359,67 @@ async function generateAiQuestionsWithGemini(db, env, optionalTopic, optionalLev
     // ignore
   }
 
-  const prompt = `당신은 대한민국 부동산 경매 권리분석 및 주택임대차보호법 전문 출제위원입니다.
-아래는 기존에 출제된 문제들의 일부 주제와 내용입니다:
+  const prompt = `아래는 기존에 출제된 문제들의 일부 주제와 내용입니다:
 ${existingSummary || "(기존 문제 없음)"}
 
 위 기존 문제들과 주제나 사례가 중복되지 않도록, 새롭고 실무적으로 유익한 주택 경매 권리분석 4지선다형 퀴즈 ${count}문제를 출제해 주세요.
 ${optionalTopic ? `요청된 주제/힌트: ${optionalTopic}` : ""}
 ${optionalLevel ? `요청된 난이도: ${optionalLevel}` : ""}
 
-반드시 아래 JSON 배열 구조로만 응답해 주세요 (마크다운 백틱 없이 순수 JSON 배열 형식만 출력):
-[
-  {
-    "topic": "주제명 (예: 선순위 임차인 · 대항력)",
-    "level": "하, 중, 상 중 하나",
-    "q": "문제 본문 내용",
-    "options": ["보기 1", "보기 2", "보기 3", "보기 4"],
-    "answer": 정답 인덱스 (0 이상 3 이하의 정수),
-    "explain": "정답 상세 해설"
-  }
-]`;
+각 문제는 다음 필드를 포함해야 합니다:
+- topic: 주제명 (예: 선순위 임차인 · 대항력)
+- level: "하", "중", "상" 중 하나
+- q: 문제 본문 내용
+- options: 4개의 보기 문자열 배열
+- answer: 정답 인덱스 (0 이상 3 이하의 정수)
+- explain: 정답 상세 해설`;
 
-  const apiUrl = `https://generativelanguage.googleapis.com/v1beta/models/gemini-1.5-flash:generateContent?key=${apiKey}`;
-  const response = await fetch(apiUrl, {
-    method: "POST",
-    headers: {
-      "Content-Type": "application/json",
-    },
-    body: JSON.stringify({
-      contents: [
-        {
-          parts: [{ text: prompt }],
-        },
-      ],
-      generationConfig: {
-        temperature: 0.7,
-        maxOutputTokens: 2048,
-      },
-    }),
+  const ai = new GoogleGenAI({
+    apiKey,
+    httpOptions: { headers: { "User-Agent": "aistudio-build" } },
   });
 
-  if (!response.ok) {
-    const errText = await response.text();
-    throw new Error(`Gemini API 호출 실패 (status: ${response.status}): ${errText}`);
+  let interaction;
+  try {
+    interaction = await ai.interactions.create({
+      model: "gemini-helium",
+      input: prompt,
+      system_instruction:
+        "당신은 대한민국 부동산 경매 권리분석 및 주택임대차보호법 전문 출제위원입니다. 기존 문제와 중복되지 않는 정확한 4지선다형 경매 퀴즈를 지정된 JSON 배열 스키마로만 응답하세요.",
+      store: false,
+      response_format: {
+        type: "text",
+        mime_type: "application/json",
+        schema: {
+          type: "array",
+          items: {
+            type: "object",
+            properties: {
+              topic: { type: "string", description: "주제명 (예: 선순위 임차인 · 대항력)" },
+              level: { type: "string", description: "난이도 (하, 중, 상 중 하나)" },
+              q: { type: "string", description: "문제 본문 내용" },
+              options: {
+                type: "array",
+                items: { type: "string" },
+                description: "보기 4개 문자열 배열",
+              },
+              answer: { type: "integer", description: "정답 인덱스 (0 이상 3 이하의 정수)" },
+              explain: { type: "string", description: "정답 상세 해설" },
+            },
+            required: ["topic", "level", "q", "options", "answer", "explain"],
+          },
+        },
+      },
+    });
+  } catch (apiErr) {
+    const err = new Error(`Gemini API 호출 실패: ${apiErr instanceof Error ? apiErr.message : String(apiErr)}`);
+    if (apiErr && typeof apiErr === "object" && typeof apiErr.status === "number") {
+      err.status = apiErr.status;
+    }
+    throw err;
   }
 
-  const data = await response.json();
-  const textContent = data?.candidates?.[0]?.content?.parts?.[0]?.text;
+  const textContent = interaction?.output_text;
   if (!textContent) {
     throw new Error("Gemini API에서 응답 텍스트를 받지 못했습니다.");
   }
