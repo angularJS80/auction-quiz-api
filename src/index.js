@@ -29,8 +29,10 @@ import {
   getRankLeaderboardFromDb,
   getUserFavoritesFromDb,
   getUserRankFromDb,
+  getUserSolvedMapFromDb,
   recordCommentRankPointsInDb,
   recordRankActivityInDb,
+  selectQuestionsForRankTier,
   updateQuestionInDb,
 } from "./db.js";
 
@@ -136,10 +138,56 @@ function parseQuestionsQuery(url) {
   const sortParam = (url.searchParams.get("sort") ?? "").trim().toLowerCase();
   let sort = "no_asc";
   if (sortParam) {
-    if (sortParam === "no_asc" || sortParam === "no_desc" || sortParam === "newest") {
+    if (
+      sortParam === "no_asc" ||
+      sortParam === "no_desc" ||
+      sortParam === "newest" ||
+      sortParam === "difficulty_asc" ||
+      sortParam === "difficulty_desc"
+    ) {
       sort = sortParam;
     } else {
-      return { error: "sort 파라미터는 no_asc, no_desc 또는 newest 이어야 합니다." };
+      return {
+        error: "sort 파라미터는 no_asc, no_desc, newest, difficulty_asc 또는 difficulty_desc 이어야 합니다.",
+      };
+    }
+  }
+
+  const matchRankParam = url.searchParams.get("matchRank");
+  let matchRank = null;
+  if (matchRankParam !== null && matchRankParam.trim() !== "") {
+    const normalizedMatch = matchRankParam.trim().toLowerCase();
+    if (normalizedMatch === "true" || normalizedMatch === "1") {
+      matchRank = true;
+    } else if (normalizedMatch === "false" || normalizedMatch === "0") {
+      matchRank = false;
+    } else {
+      return { error: "matchRank 파라미터는 true 또는 false 여야 합니다." };
+    }
+  }
+
+  const tierParam = (url.searchParams.get("tier") ?? "").trim().toLowerCase();
+  let tierOverride = null;
+  if (tierParam) {
+    const validTiers = new Set(RANK_TIERS.map((t) => t.key));
+    if (!validTiers.has(tierParam)) {
+      return {
+        error: `tier 파라미터는 ${[...validTiers].join(", ")} 중 하나여야 합니다.`,
+      };
+    }
+    tierOverride = tierParam;
+  }
+
+  const excludeSolvedParam = url.searchParams.get("excludeSolved");
+  let excludeSolved = true;
+  if (excludeSolvedParam !== null && excludeSolvedParam.trim() !== "") {
+    const normalizedExclude = excludeSolvedParam.trim().toLowerCase();
+    if (normalizedExclude === "true" || normalizedExclude === "1") {
+      excludeSolved = true;
+    } else if (normalizedExclude === "false" || normalizedExclude === "0") {
+      excludeSolved = false;
+    } else {
+      return { error: "excludeSolved 파라미터는 true 또는 false 여야 합니다." };
     }
   }
 
@@ -151,7 +199,20 @@ function parseQuestionsQuery(url) {
   if (authorKey) filters.authorKey = authorKey;
   if (sort !== "no_asc") filters.sort = sort;
 
-  return { dayNum, limitNum, categoryFilter, search, topic, level, authorKey, sort, filters };
+  return {
+    dayNum,
+    limitNum,
+    categoryFilter,
+    search,
+    topic,
+    level,
+    authorKey,
+    sort,
+    matchRank,
+    tierOverride,
+    excludeSolved,
+    filters,
+  };
 }
 
 function parseStatsQuery(url) {
@@ -800,6 +861,65 @@ export default {
           : {};
         const filterMeta = Object.keys(parsed.filters).length > 0 ? { filters: parsed.filters } : {};
 
+        // Resolve optional auth / userKey for rank-based adaptive difficulty matching + solved-question exclusion
+        let rankDifficultyTarget = null;
+        let solvedMap = null;
+        if (!parsed.level && parsed.matchRank !== false) {
+          const auth = await resolveRequestAuth(request, env);
+          const queryUserKey = (
+            url.searchParams.get("userKey") ||
+            url.searchParams.get("user_key") ||
+            ""
+          ).trim();
+          const resolvedUserKey = auth.error
+            ? ""
+            : extractUserKey(request, { userKey: queryUserKey }, "", auth);
+
+          if (parsed.tierOverride) {
+            const matchedTier = RANK_TIERS.find((t) => t.key === parsed.tierOverride) || RANK_TIERS[0];
+            rankDifficultyTarget = { tierKey: matchedTier.key, totalPoints: matchedTier.minPoints };
+          } else if (resolvedUserKey && (parsed.dayNum !== null || parsed.matchRank === true)) {
+            const userRank = await getUserRankFromDb(env.DB, resolvedUserKey).catch(() => null);
+            rankDifficultyTarget = userRank
+              ? { tierKey: userRank.tier.key, totalPoints: userRank.totalPoints }
+              : { tierKey: "bronze", totalPoints: 0 };
+          } else if (parsed.matchRank === true) {
+            rankDifficultyTarget = { tierKey: "bronze", totalPoints: 0 };
+          }
+
+          if (rankDifficultyTarget && resolvedUserKey && parsed.excludeSolved) {
+            solvedMap = await getUserSolvedMapFromDb(env.DB, resolvedUserKey).catch(() => null);
+          }
+        }
+
+        const buildAdaptiveOrStandardPayload = (allItems) => {
+          if (rankDifficultyTarget && allItems.length > 0) {
+            const adaptive = selectQuestionsForRankTier(allItems, {
+              tierKey: rankDifficultyTarget.tierKey,
+              totalPoints: rankDifficultyTarget.totalPoints,
+              dayNum: parsed.dayNum,
+              limitNum: parsed.limitNum,
+              solvedMap,
+              excludeSolved: parsed.excludeSolved,
+            });
+            const payload = {
+              ok: true,
+              dataSource: "db",
+              title: BANK_TITLE,
+              mode: BANK_MODE,
+              total: allItems.length,
+              ...(parsed.dayNum !== null ? { day: parsed.dayNum } : {}),
+              ...(parsed.dayNum !== null || parsed.limitNum !== null
+                ? { limit: adaptive.questions.length }
+                : {}),
+              rankDifficulty: adaptive.rankDifficulty,
+              questions: adaptive.questions,
+            };
+            return payload;
+          }
+          return buildQuestionsResponse(allItems, "db", parsed.dayNum, parsed.limitNum);
+        };
+
         if (statsParsed.includeStats) {
           const { questions, summary } = await getQuestionsWithStatsFromDb(env.DB, {
             category: parsed.categoryFilter,
@@ -810,12 +930,7 @@ export default {
             authorKey: parsed.authorKey,
             sort: parsed.sort,
           });
-          const payload = buildQuestionsResponse(
-            questions,
-            "db",
-            parsed.dayNum,
-            parsed.limitNum
-          );
+          const payload = buildAdaptiveOrStandardPayload(questions);
           return jsonResponse({
             ...payload,
             ...categoryMeta,
@@ -833,12 +948,7 @@ export default {
           authorKey: parsed.authorKey,
           sort: parsed.sort,
         });
-        const payload = buildQuestionsResponse(
-          dbQuestions,
-          "db",
-          parsed.dayNum,
-          parsed.limitNum
-        );
+        const payload = buildAdaptiveOrStandardPayload(dbQuestions);
         return jsonResponse({
           ...payload,
           ...categoryMeta,

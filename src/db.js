@@ -64,6 +64,9 @@ CREATE TABLE IF NOT EXISTS submissions (
 export const SUBMISSIONS_INDEX_SQL = `
 CREATE INDEX IF NOT EXISTS idx_submissions_question_id ON submissions (question_id)`;
 
+export const SUBMISSIONS_USER_INDEX_SQL = `
+CREATE INDEX IF NOT EXISTS idx_submissions_user_key ON submissions (user_key, question_id, id DESC)`;
+
 export const QUESTION_REACTIONS_TABLE_SQL = `
 CREATE TABLE IF NOT EXISTS question_reactions (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -214,6 +217,7 @@ export async function ensureQuestionsSchema(db, options = {}) {
         db.prepare(QUESTIONS_CATEGORY_INDEX_SQL),
         db.prepare(SUBMISSIONS_TABLE_SQL),
         db.prepare(SUBMISSIONS_INDEX_SQL),
+        db.prepare(SUBMISSIONS_USER_INDEX_SQL),
         db.prepare(QUESTION_REACTIONS_TABLE_SQL),
         db.prepare(QUESTION_REACTIONS_INDEX_SQL),
         db.prepare(AI_AUTO_CONFIG_TABLE_SQL),
@@ -380,6 +384,13 @@ export async function getQuestionsFromDb(db, options = {}) {
     sql += " ORDER BY no DESC, id DESC";
   } else if (sort === "newest") {
     sql += " ORDER BY updated_at DESC, no DESC, id DESC";
+  } else if (sort === "difficulty_asc" || sort === "difficulty_desc") {
+    const dir = sort === "difficulty_desc" ? "DESC" : "ASC";
+    sql += ` ORDER BY CASE
+      WHEN LOWER(TRIM(level)) IN ('하', '초', '초급', '입문', '쉬움', 'easy', 'low') THEN 1
+      WHEN LOWER(TRIM(level)) IN ('상', '고', '고급', '심화', '어려움', 'hard', 'high') THEN 3
+      ELSE 2
+    END ${dir}, no ASC, id ASC`;
   } else {
     sql += " ORDER BY no ASC, id ASC";
   }
@@ -1666,14 +1677,351 @@ export async function gradeQuizSetInDb(db, { userKey, answers, source = "android
 }
 
 export const RANK_TIERS = [
-  { key: "bronze", label: "브론즈", minPoints: 0, maxPoints: 1499 },
-  { key: "silver", label: "실버", minPoints: 1500, maxPoints: 4999 },
-  { key: "gold", label: "골드", minPoints: 5000, maxPoints: 11999 },
-  { key: "platinum", label: "플래티넘", minPoints: 12000, maxPoints: 23999 },
-  { key: "diamond", label: "다이아몬드", minPoints: 24000, maxPoints: 44999 },
-  { key: "master", label: "마스터", minPoints: 45000, maxPoints: 74999 },
-  { key: "grandmaster", label: "그랜드 마스터", minPoints: 75000, maxPoints: null },
+  {
+    key: "bronze",
+    label: "브론즈",
+    minPoints: 0,
+    maxPoints: 1499,
+    difficultyProfile: {
+      easy: 4,
+      medium: 1,
+      hard: 0,
+      recommendedLevels: ["하", "중"],
+      primaryOrder: ["easy", "medium", "hard"],
+      description: "기초 문제(하) 위주로 부담 없이 시작합니다.",
+    },
+  },
+  {
+    key: "silver",
+    label: "실버",
+    minPoints: 1500,
+    maxPoints: 4999,
+    difficultyProfile: {
+      easy: 3,
+      medium: 2,
+      hard: 0,
+      recommendedLevels: ["하", "중"],
+      primaryOrder: ["easy", "medium", "hard"],
+      description: "기초(하)와 기본 응용(중) 문제가 고르게 출제됩니다.",
+    },
+  },
+  {
+    key: "gold",
+    label: "골드",
+    minPoints: 5000,
+    maxPoints: 11999,
+    difficultyProfile: {
+      easy: 1,
+      medium: 3,
+      hard: 1,
+      recommendedLevels: ["중", "하", "상"],
+      primaryOrder: ["medium", "easy", "hard"],
+      description: "중급(중) 중심으로 심화(상) 문제가 조금씩 섞입니다.",
+    },
+  },
+  {
+    key: "platinum",
+    label: "플래티넘",
+    minPoints: 12000,
+    maxPoints: 23999,
+    difficultyProfile: {
+      easy: 0,
+      medium: 3,
+      hard: 2,
+      recommendedLevels: ["중", "상"],
+      primaryOrder: ["medium", "hard", "easy"],
+      description: "중급(중)과 심화(상) 문제가 균형 있게 출제됩니다.",
+    },
+  },
+  {
+    key: "diamond",
+    label: "다이아몬드",
+    minPoints: 24000,
+    maxPoints: 44999,
+    difficultyProfile: {
+      easy: 0,
+      medium: 2,
+      hard: 3,
+      recommendedLevels: ["상", "중"],
+      primaryOrder: ["hard", "medium", "easy"],
+      description: "심화(상) 비중이 높아져 실전 난이도가 올라갑니다.",
+    },
+  },
+  {
+    key: "master",
+    label: "마스터",
+    minPoints: 45000,
+    maxPoints: 74999,
+    difficultyProfile: {
+      easy: 0,
+      medium: 1,
+      hard: 4,
+      recommendedLevels: ["상", "중"],
+      primaryOrder: ["hard", "medium", "easy"],
+      description: "고난도(상) 문제 위주로 구성됩니다.",
+    },
+  },
+  {
+    key: "grandmaster",
+    label: "그랜드 마스터",
+    minPoints: 75000,
+    maxPoints: null,
+    difficultyProfile: {
+      easy: 0,
+      medium: 0,
+      hard: 5,
+      recommendedLevels: ["상"],
+      primaryOrder: ["hard", "medium", "easy"],
+      description: "최고 난이도(상) 실전 문제 중심으로 도전합니다.",
+    },
+  },
 ];
+
+export function normalizeDifficultyLevel(rawLevel) {
+  const norm = String(rawLevel ?? "").trim().toLowerCase();
+  if (["하", "초", "초급", "입문", "쉬움", "easy", "low"].includes(norm)) {
+    return "easy";
+  }
+  if (["상", "고", "고급", "심화", "어려움", "hard", "high"].includes(norm)) {
+    return "hard";
+  }
+  return "medium";
+}
+
+export function getDifficultyProfileForTier(tierKey) {
+  const tier = RANK_TIERS.find((t) => t.key === String(tierKey ?? "").trim().toLowerCase()) || RANK_TIERS[0];
+  return {
+    tier,
+    profile: tier.difficultyProfile,
+  };
+}
+
+function scaleMixToCount(profile, count) {
+  const keys = ["easy", "medium", "hard"];
+  const totalWeight = keys.reduce((sum, k) => sum + Number(profile[k] || 0), 0) || 5;
+  if (count === totalWeight) {
+    return { easy: profile.easy, medium: profile.medium, hard: profile.hard };
+  }
+
+  const raw = keys.map((key) => {
+    const exact = (Number(profile[key] || 0) / totalWeight) * count;
+    return { key, floor: Math.floor(exact), frac: exact - Math.floor(exact) };
+  });
+  let remaining = count - raw.reduce((sum, r) => sum + r.floor, 0);
+  raw.sort((a, b) => b.frac - a.frac || profile.primaryOrder.indexOf(a.key) - profile.primaryOrder.indexOf(b.key));
+  for (let i = 0; i < raw.length && remaining > 0; i += 1) {
+    raw[i].floor += 1;
+    remaining -= 1;
+  }
+
+  const result = { easy: 0, medium: 0, hard: 0 };
+  for (const r of raw) result[r.key] = r.floor;
+  return result;
+}
+
+export async function getUserSolvedMapFromDb(db, userKey) {
+  await ensureQuestionsSchema(db);
+  const trimmedUser = String(userKey ?? "").trim();
+  if (!trimmedUser) return new Map();
+  const res = await db
+    .prepare(
+      `SELECT question_id, MAX(id) AS last_submission_id, COUNT(*) AS attempts
+       FROM submissions
+       WHERE user_key = ?1
+       GROUP BY question_id`
+    )
+    .bind(trimmedUser)
+    .all();
+
+  const map = new Map();
+  for (const row of res?.results || []) {
+    map.set(String(row.question_id), {
+      lastSubmissionId: Number(row.last_submission_id ?? 0),
+      attempts: Number(row.attempts ?? 0),
+    });
+  }
+  return map;
+}
+
+export function selectQuestionsForRankTier(
+  allItems,
+  {
+    tierKey = "bronze",
+    totalPoints = 0,
+    dayNum = null,
+    limitNum = null,
+    solvedMap = null,
+    excludeSolved = true,
+  } = {}
+) {
+  const { tier, profile } = getDifficultyProfileForTier(tierKey);
+  const total = allItems.length;
+  const useSolvedExclusion = Boolean(excludeSolved && solvedMap instanceof Map);
+  const buckets = { easy: [], medium: [], hard: [] };
+  const unsolvedBuckets = { easy: [], medium: [], hard: [] };
+  const solvedBuckets = { easy: [], medium: [], hard: [] };
+  let totalUnsolvedCount = 0;
+
+  for (const item of allItems) {
+    const levelKey = normalizeDifficultyLevel(item.level);
+    buckets[levelKey].push(item);
+    if (useSolvedExclusion) {
+      if (solvedMap.has(item.id)) {
+        solvedBuckets[levelKey].push(item);
+      } else {
+        unsolvedBuckets[levelKey].push(item);
+        totalUnsolvedCount += 1;
+      }
+    }
+  }
+
+  if (useSolvedExclusion) {
+    // Sort solved items oldest-first so recycling maximizes spacing between repeats
+    for (const key of ["easy", "medium", "hard"]) {
+      solvedBuckets[key].sort((a, b) => {
+        const aId = solvedMap.get(a.id)?.lastSubmissionId ?? 0;
+        const bId = solvedMap.get(b.id)?.lastSubmissionId ?? 0;
+        return aId - bId || Number(a.no ?? 0) - Number(b.no ?? 0);
+      });
+    }
+  }
+
+  if (dayNum === null) {
+    const ordered = [];
+    if (useSolvedExclusion) {
+      for (const key of profile.primaryOrder) ordered.push(...unsolvedBuckets[key]);
+      for (const key of profile.primaryOrder) ordered.push(...solvedBuckets[key]);
+    } else {
+      for (const key of profile.primaryOrder) ordered.push(...buckets[key]);
+    }
+    const questions = limitNum !== null ? ordered.slice(0, Math.min(limitNum, total)) : ordered;
+    const actualMix = { easy: 0, medium: 0, hard: 0 };
+    let reusedCount = 0;
+    for (const q of questions) {
+      actualMix[normalizeDifficultyLevel(q.level)] += 1;
+      if (useSolvedExclusion && solvedMap.has(q.id)) reusedCount += 1;
+    }
+    return {
+      questions,
+      rankDifficulty: {
+        applied: true,
+        tier: tier.key,
+        tierLabel: tier.label,
+        totalPoints,
+        excludeSolved: useSolvedExclusion,
+        targetMix: { easy: profile.easy, medium: profile.medium, hard: profile.hard },
+        actualMix,
+        ...(useSolvedExclusion ? { unsolvedCount: totalUnsolvedCount, reusedCount } : {}),
+        recommendedLevels: profile.recommendedLevels,
+        description: profile.description,
+      },
+    };
+  }
+
+  const count = Math.min(limitNum !== null ? limitNum : 5, total);
+  const targetMix = scaleMixToCount(profile, count);
+  const picked = [];
+  const pickedIds = new Set();
+
+  if (useSolvedExclusion) {
+    // 1. Fill each difficulty bucket's quota from unsolved questions first
+    for (const key of profile.primaryOrder) {
+      const quota = targetMix[key];
+      const bucket = unsolvedBuckets[key];
+      for (let i = 0; i < bucket.length && i < quota; i += 1) {
+        const candidate = bucket[i];
+        if (!pickedIds.has(candidate.id)) {
+          picked.push(candidate);
+          pickedIds.add(candidate.id);
+        }
+      }
+    }
+
+    // 2. If any quota couldn't be filled, fill remaining slots with closest-difficulty unsolved questions
+    if (picked.length < count) {
+      for (const key of profile.primaryOrder) {
+        for (const candidate of unsolvedBuckets[key]) {
+          if (picked.length >= count) break;
+          if (!pickedIds.has(candidate.id)) {
+            picked.push(candidate);
+            pickedIds.add(candidate.id);
+          }
+        }
+        if (picked.length >= count) break;
+      }
+    }
+
+    // 3. Only if all unsolved questions are exhausted, recycle oldest-solved questions (preferring tier order)
+    if (picked.length < count) {
+      for (const key of profile.primaryOrder) {
+        for (const candidate of solvedBuckets[key]) {
+          if (picked.length >= count) break;
+          if (!pickedIds.has(candidate.id)) {
+            picked.push(candidate);
+            pickedIds.add(candidate.id);
+          }
+        }
+        if (picked.length >= count) break;
+      }
+    }
+  } else {
+    // Anonymous preview without user history: non-overlapping cyclic day offsets per difficulty bucket
+    for (const key of profile.primaryOrder) {
+      const quota = targetMix[key];
+      const bucket = buckets[key];
+      if (quota <= 0 || bucket.length === 0) continue;
+      const startIdx = ((dayNum - 1) * quota) % bucket.length;
+      let added = 0;
+      for (let step = 0; step < bucket.length && added < quota; step += 1) {
+        const candidate = bucket[(startIdx + step) % bucket.length];
+        if (!pickedIds.has(candidate.id)) {
+          picked.push(candidate);
+          pickedIds.add(candidate.id);
+          added += 1;
+        }
+      }
+    }
+
+    if (picked.length < count) {
+      for (const key of profile.primaryOrder) {
+        const bucket = buckets[key];
+        if (bucket.length === 0) continue;
+        const startIdx = ((dayNum - 1) * count) % bucket.length;
+        for (let step = 0; step < bucket.length && picked.length < count; step += 1) {
+          const candidate = bucket[(startIdx + step) % bucket.length];
+          if (!pickedIds.has(candidate.id)) {
+            picked.push(candidate);
+            pickedIds.add(candidate.id);
+          }
+        }
+        if (picked.length >= count) break;
+      }
+    }
+  }
+
+  const actualMix = { easy: 0, medium: 0, hard: 0 };
+  let reusedCount = 0;
+  for (const q of picked) {
+    actualMix[normalizeDifficultyLevel(q.level)] += 1;
+    if (useSolvedExclusion && solvedMap.has(q.id)) reusedCount += 1;
+  }
+
+  return {
+    questions: picked,
+    rankDifficulty: {
+      applied: true,
+      tier: tier.key,
+      tierLabel: tier.label,
+      totalPoints,
+      excludeSolved: useSolvedExclusion,
+      targetMix,
+      actualMix,
+      ...(useSolvedExclusion ? { unsolvedCount: totalUnsolvedCount, reusedCount } : {}),
+      recommendedLevels: profile.recommendedLevels,
+      description: profile.description,
+    },
+  };
+}
 
 export const RANK_RULES = {
   dailyGoalCount: 5,

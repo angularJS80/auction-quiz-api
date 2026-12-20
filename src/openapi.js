@@ -4,9 +4,29 @@
  * so both `/openapi.json` and `/docs` stay in sync for frontend developers.
  */
 
-export const API_VERSION = "1.23.0";
+export const API_VERSION = "1.25.0";
 
 export const API_CHANGELOG = [
+  {
+    version: "1.25.0",
+    date: "2026-12-20",
+    summary: "풀이 이력(submissions) 기반 중복 문제 자동 제외 및 티어 전환 시 비중복 출제 적용",
+    changes: [
+      "GET /api/db/questions?day=N 호출 시 로그인 토큰(JWT) 또는 userKey가 있으면 이미 푼 문제를 자동 제외하고 티어 난이도 비율에 맞춰 미풀이 문제를 우선 출제",
+      "티어 승급(예: 브론즈 → 실버)으로 난이도 비율이 바뀌어도 기존에 푼 문제가 다시 나오지 않으며, 전체 문제를 모두 푼 경우 가장 오래전에 푼 문제부터 순환 재출제",
+      "excludeSolved 쿼리 파라미터(기본 true, false로 해제 가능) 및 rankDifficulty 내 unsolvedCount·reusedCount 메타 추가",
+    ],
+  },
+  {
+    version: "1.24.0",
+    date: "2026-12-20",
+    summary: "랭크·점수 기반 맞춤형 문제 난이도 자동 배분 및 난이도 정렬 추가",
+    changes: [
+      "GET /api/rank/tiers 각 티어에 난이도 배분 비율(difficultyProfile) 포함 (브론즈: 하4·중1 → 골드: 하1·중3·상1 → 그랜드 마스터: 상5)",
+      "GET /api/db/questions?day=N 호출 시 Bearer JWT 또는 userKey가 있으면 현재 랭크·점수에 맞춰 난이도 비율이 자동 배분되고 rankDifficulty 메타 반환 (matchRank=false로 해제 가능)",
+      "GET /api/db/questions에 tier(특정 티어 미리보기), matchRank(true/false), sort=difficulty_asc/difficulty_desc 지원",
+    ],
+  },
   {
     version: "1.23.0",
     date: "2026-12-20",
@@ -385,8 +405,36 @@ export function getOpenApiSpec(serverOrigin = "") {
               name: "sort",
               in: "query",
               required: false,
-              description: "정렬 방식: no_asc(기본), no_desc, newest",
-              schema: { type: "string", enum: ["no_asc", "no_desc", "newest"], default: "no_asc" },
+              description: "정렬 방식: no_asc(기본), no_desc, newest, difficulty_asc(쉬운순), difficulty_desc(어려운순)",
+              schema: { type: "string", enum: ["no_asc", "no_desc", "newest", "difficulty_asc", "difficulty_desc"], default: "no_asc" },
+            },
+            {
+              name: "matchRank",
+              in: "query",
+              required: false,
+              description: "랭크·점수 기반 맞춤형 난이도 자동 배분 사용 여부. day 조회 시 인증 토큰/userKey가 있으면 기본 자동 적용되며 false로 비활성화할 수 있습니다.",
+              schema: { type: "boolean" },
+            },
+            {
+              name: "tier",
+              in: "query",
+              required: false,
+              description: "특정 랭크 티어 난이도 비율로 직접 출제(미리보기/테스트용)",
+              schema: { type: "string", enum: ["bronze", "silver", "gold", "platinum", "diamond", "master", "grandmaster"] },
+            },
+            {
+              name: "userKey",
+              in: "query",
+              required: false,
+              description: "비로그인 사용자의 현재 랭크·점수를 조회해 난이도를 맞출 때 사용 (Bearer JWT 전달 시 토큰 sub 우선 사용)",
+              schema: { type: "string" },
+            },
+            {
+              name: "excludeSolved",
+              in: "query",
+              required: false,
+              description: "이미 푼 문제(submissions 이력) 자동 제외 여부. 인증 토큰 또는 userKey가 있으면 기본 true이며, 모두 푼 경우 가장 오래전에 푼 문제부터 순환 재출제합니다.",
+              schema: { type: "boolean", default: true },
             },
             {
               name: "day",
