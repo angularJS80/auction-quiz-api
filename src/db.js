@@ -807,3 +807,114 @@ export async function deleteQuestionFromDb(db, id) {
     total: Number(countRow?.count ?? 0),
   };
 }
+
+function shuffleArrayInPlace(arr) {
+  for (let i = arr.length - 1; i > 0; i--) {
+    const j = Math.floor(Math.random() * (i + 1));
+    [arr[i], arr[j]] = [arr[j], arr[i]];
+  }
+  return arr;
+}
+
+export async function shuffleQuestionsAnswersInDb(db, config = {}) {
+  const {
+    onlyAnswerZero = true,
+    excludeZero = true,
+    maxNo = null,
+  } = config;
+
+  await ensureQuestionsSchema(db);
+
+  const rowsRes = await db
+    .prepare("SELECT id, no, options, answer, explain FROM questions ORDER BY no ASC")
+    .all();
+  const rows = rowsRes?.results || [];
+
+  const distributionBefore = {};
+  const distributionAfter = {};
+
+  const targets = [];
+  for (const row of rows) {
+    const ans = Number(row.answer);
+    distributionBefore[ans] = (distributionBefore[ans] || 0) + 1;
+
+    let opts = [];
+    try {
+      const parsed = JSON.parse(row.options);
+      opts = Array.isArray(parsed) ? parsed : [];
+    } catch {
+      opts = [];
+    }
+
+    const matchesFilter =
+      opts.length >= 2 &&
+      Number.isInteger(ans) &&
+      ans >= 0 &&
+      ans < opts.length &&
+      (!onlyAnswerZero || ans === 0) &&
+      (maxNo === null || Number(row.no) <= maxNo);
+
+    if (matchesFilter) {
+      targets.push({ row, opts, ans });
+    } else {
+      distributionAfter[ans] = (distributionAfter[ans] || 0) + 1;
+    }
+  }
+
+  // Assign balanced target answer slots across allowed indices (default: 1..N-1, i.e. 2~4번)
+  const slotPool = [];
+  for (let i = 0; i < targets.length; i++) {
+    const len = targets[i].opts.length;
+    const minIdx = excludeZero && len >= 2 ? 1 : 0;
+    const allowedCount = len - minIdx;
+    slotPool.push(minIdx + (i % allowedCount));
+  }
+  shuffleArrayInPlace(slotPool);
+
+  const updateStatements = [];
+  for (let i = 0; i < targets.length; i++) {
+    const { row, opts, ans } = targets[i];
+    const correctText = opts[ans];
+    const others = opts.filter((_, idx) => idx !== ans);
+    shuffleArrayInPlace(others);
+
+    let newAnswer = slotPool[i];
+    if (newAnswer < 0 || newAnswer >= opts.length) {
+      newAnswer = opts.length > 1 ? 1 : 0;
+    }
+
+    const newOptions = [...others];
+    newOptions.splice(newAnswer, 0, correctText);
+
+    let nextExplain = String(row.explain ?? "");
+    nextExplain = nextExplain.replace(
+      /정답은\s*[1-4]번(입니다|이다|\.)?/g,
+      (match, suffix = "") => `정답은 ${newAnswer + 1}번${suffix}`
+    );
+
+    distributionAfter[newAnswer] = (distributionAfter[newAnswer] || 0) + 1;
+
+    updateStatements.push(
+      db
+        .prepare(
+          `UPDATE questions
+           SET options = ?1, answer = ?2, explain = ?3, updated_at = datetime('now')
+           WHERE id = ?4`
+        )
+        .bind(JSON.stringify(newOptions), newAnswer, nextExplain, row.id)
+    );
+  }
+
+  const BATCH_SIZE = 50;
+  for (let i = 0; i < updateStatements.length; i += BATCH_SIZE) {
+    await db.batch(updateStatements.slice(i, i + BATCH_SIZE));
+  }
+
+  return {
+    totalQuestions: rows.length,
+    updatedCount: targets.length,
+    skippedCount: rows.length - targets.length,
+    distributionBefore,
+    distributionAfter,
+  };
+}

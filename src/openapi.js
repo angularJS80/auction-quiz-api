@@ -4,9 +4,19 @@
  * so both `/openapi.json` and `/docs` stay in sync for frontend developers.
  */
 
-export const API_VERSION = "1.16.0";
+export const API_VERSION = "1.17.0";
 
 export const API_CHANGELOG = [
+  {
+    version: "1.17.0",
+    date: "2026-12-19",
+    summary: "기본 문제은행(1~60번) 정답 분산 및 관리자 일괄 보기·정답 재배치 API(POST /api/admin/questions/shuffle-answers) 추가",
+    changes: [
+      "src/question.json 60문항의 보기를 섞어 정답 인덱스가 1번(0)에 편중되지 않고 2~4번(1~3)에 균등 분포되도록 수정",
+      "POST /api/admin/questions/shuffle-answers 엔드포인트 추가 (기존 D1 DB 내 정답이 1번(0)인 문항들의 보기를 섞어 2~4번(1~3)으로 균등 재배치)",
+      "AI 문제 생성 시에도 보기 순서를 무작위로 섞어 정답 번호가 1~4번에 고르게 분포되도록 개선",
+    ],
+  },
   {
     version: "1.16.0",
     date: "2026-12-19",
@@ -1098,6 +1108,78 @@ export function getOpenApiSpec(serverOrigin = "") {
             },
             500: {
               description: "D1 바인딩 누락 또는 초기화 오류",
+              content: {
+                "application/json": {
+                  schema: { $ref: "#/components/schemas/ErrorResponse" },
+                },
+              },
+            },
+          },
+        },
+      },
+      "/api/admin/questions/shuffle-answers": {
+        post: {
+          tags: ["Admin"],
+          operationId: "shuffleQuestionAnswersInDb",
+          summary: "[관리자] DB 문항 보기 순서 섞기 및 정답 번호(2~4번) 일괄 재배치",
+          description:
+            "기존 DB 문항 중 정답이 1번(`answer: 0`)에 몰려 있는 문제들의 보기를 섞어 정답 인덱스를 2~4번(`1~3`)으로 균등하게 재배치합니다. (관리자 인증 및 권한 필요)",
+          requestBody: {
+            required: false,
+            content: {
+              "application/json": {
+                schema: {
+                  type: "object",
+                  properties: {
+                    onlyAnswerZero: {
+                      type: "boolean",
+                      default: true,
+                      description: "true면 현재 answer가 0(1번)인 문항만 재배치, false면 전체 문항 재배치",
+                    },
+                    excludeZero: {
+                      type: "boolean",
+                      default: true,
+                      description: "true면 새 정답을 2~4번(인덱스 1~3)으로만 배치, false면 1~4번(0~3) 전체 분산",
+                    },
+                    maxNo: {
+                      type: "integer",
+                      minimum: 1,
+                      description: "지정 시 해당 번호 이하(no <= maxNo) 문항만 대상으로 재배치 (예: 63)",
+                    },
+                  },
+                },
+              },
+            },
+          },
+          responses: {
+            200: {
+              description: "보기·정답 재배치 성공",
+              content: {
+                "application/json": {
+                  example: {
+                    ok: true,
+                    dataSource: "db",
+                    onlyAnswerZero: true,
+                    excludeZero: true,
+                    totalQuestions: 63,
+                    updatedCount: 63,
+                    skippedCount: 0,
+                    distributionBefore: { 0: 63 },
+                    distributionAfter: { 1: 21, 2: 21, 3: 21 },
+                  },
+                },
+              },
+            },
+            400: {
+              description: "잘못된 요청 파라미터",
+              content: {
+                "application/json": {
+                  schema: { $ref: "#/components/schemas/ErrorResponse" },
+                },
+              },
+            },
+            401: {
+              description: "관리자 인증 실패",
               content: {
                 "application/json": {
                   schema: { $ref: "#/components/schemas/ErrorResponse" },

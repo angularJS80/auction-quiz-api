@@ -14,6 +14,7 @@ import {
   resetQuestionsInDb,
   saveQuestionFeedbackToDb,
   seedQuestionsToDb,
+  shuffleQuestionsAnswersInDb,
   updateQuestionInDb,
 } from "./db.js";
 import questionBank from "./question.json" with { type: "json" };
@@ -371,8 +372,8 @@ ${optionalLevel ? `요청된 난이도: ${optionalLevel}` : ""}
 - level: "하", "중", "상" 중 하나
 - q: 문제 본문 내용
 - options: 4개의 보기 문자열 배열
-- answer: 정답 인덱스 (0 이상 3 이하의 정수)
-- explain: 정답 상세 해설`;
+- answer: 정답 인덱스 (0, 1, 2, 3 중 균등하게 분포되도록 선택)
+- explain: 정답 상세 해설 (해설 문장에 "정답은 1번입니다"처럼 보기 번호를 직접 언급하지 말고 법리·내용 중심으로 작성)`;
 
   const ai = new GoogleGenAI({
     apiKey,
@@ -854,7 +855,8 @@ export default {
         const createdQuestions = [];
         let lastTotal = 0;
 
-        for (const genItem of generatedList) {
+        for (let idx = 0; idx < generatedList.length; idx++) {
+          const genItem = generatedList[idx];
           const validated = validateCreateQuestionBody(
             {
               ...genItem,
@@ -869,7 +871,27 @@ export default {
           );
 
           if (!validated.error) {
-            const created = await insertQuestionToDb(env.DB, validated.data);
+            const qData = validated.data;
+            if (Array.isArray(qData.options) && qData.options.length >= 2) {
+              const correctText = qData.options[qData.answer];
+              const others = qData.options.filter((_, optIdx) => optIdx !== qData.answer);
+              for (let j = others.length - 1; j > 0; j--) {
+                const k = Math.floor(Math.random() * (j + 1));
+                [others[j], others[k]] = [others[k], others[j]];
+              }
+              const targetIdx = Math.floor(Math.random() * qData.options.length);
+              const shuffledOptions = [...others];
+              shuffledOptions.splice(targetIdx, 0, correctText);
+              qData.options = shuffledOptions;
+              qData.answer = targetIdx;
+              if (qData.explain) {
+                qData.explain = qData.explain.replace(
+                  /정답은\s*[1-4]번(입니다|이다|\.)?/g,
+                  (m, suffix = "") => `정답은 ${targetIdx + 1}번${suffix}`
+                );
+              }
+            }
+            const created = await insertQuestionToDb(env.DB, qData);
             createdQuestions.push(created.question);
             lastTotal = created.total;
           }
@@ -971,6 +993,57 @@ export default {
           {
             ok: false,
             error: "DB 문항 전체 초기화 중 오류가 발생했습니다.",
+            detail: err instanceof Error ? err.message : String(err),
+          },
+          500
+        );
+      }
+    }
+
+    if (url.pathname === "/api/admin/questions/shuffle-answers" && request.method === "POST") {
+      try {
+        let body = {};
+        const rawText = await request.text();
+        if (rawText.trim()) {
+          body = JSON.parse(rawText);
+          if (!body || typeof body !== "object" || Array.isArray(body)) {
+            return jsonResponse(
+              { ok: false, error: "JSON 객체 형식의 요청 본문이 필요합니다." },
+              400
+            );
+          }
+        }
+
+        const onlyAnswerZero = body.onlyAnswerZero !== false;
+        const excludeZero = body.excludeZero !== false;
+        let maxNo = null;
+        if (body.maxNo !== undefined && body.maxNo !== null && String(body.maxNo).trim() !== "") {
+          const parsedMaxNo = Number(body.maxNo);
+          if (!Number.isInteger(parsedMaxNo) || parsedMaxNo < 1) {
+            return jsonResponse({ ok: false, error: "maxNo는 1 이상의 정수여야 합니다." }, 400);
+          }
+          maxNo = parsedMaxNo;
+        }
+
+        const result = await shuffleQuestionsAnswersInDb(env.DB, {
+          onlyAnswerZero,
+          excludeZero,
+          maxNo,
+        });
+
+        return jsonResponse({
+          ok: true,
+          dataSource: "db",
+          onlyAnswerZero,
+          excludeZero,
+          ...(maxNo !== null ? { maxNo } : {}),
+          ...result,
+        });
+      } catch (err) {
+        return jsonResponse(
+          {
+            ok: false,
+            error: "문항 보기·정답 재배치 중 오류가 발생했습니다.",
             detail: err instanceof Error ? err.message : String(err),
           },
           500
