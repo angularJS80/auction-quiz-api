@@ -95,6 +95,21 @@ CREATE TABLE IF NOT EXISTS ai_auto_config (
   updated_at TEXT NOT NULL DEFAULT (datetime('now'))
 )`;
 
+export const FAVORITES_TABLE_SQL = `
+CREATE TABLE IF NOT EXISTS favorites (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  user_key TEXT NOT NULL,
+  question_id TEXT NOT NULL,
+  created_at TEXT NOT NULL DEFAULT (datetime('now')),
+  UNIQUE(user_key, question_id)
+)`;
+
+export const FAVORITES_USER_INDEX_SQL = `
+CREATE INDEX IF NOT EXISTS idx_favorites_user_key ON favorites (user_key)`;
+
+export const FAVORITES_QUESTION_INDEX_SQL = `
+CREATE INDEX IF NOT EXISTS idx_favorites_question_id ON favorites (question_id)`;
+
 let schemaInitPromise = null;
 
 async function migrateQuestionsColumnsIfNeeded(db) {
@@ -136,6 +151,9 @@ export async function ensureQuestionsSchema(db, options = {}) {
         db.prepare(QUESTION_REACTIONS_TABLE_SQL),
         db.prepare(QUESTION_REACTIONS_INDEX_SQL),
         db.prepare(AI_AUTO_CONFIG_TABLE_SQL),
+        db.prepare(FAVORITES_TABLE_SQL),
+        db.prepare(FAVORITES_USER_INDEX_SQL),
+        db.prepare(FAVORITES_QUESTION_INDEX_SQL),
       ]);
       await migrateQuestionsColumnsIfNeeded(db);
     })().catch((err) => {
@@ -242,7 +260,7 @@ export async function getQuestionsFromDb(db, options = {}) {
   }
   sql += " ORDER BY no ASC";
 
-  const [qRes, rRes] = await Promise.all([
+  const [qRes, rRes, fRes] = await Promise.all([
     bindings.length > 0 ? db.prepare(sql).bind(...bindings).all() : db.prepare(sql).all(),
     db
       .prepare(
@@ -251,6 +269,13 @@ export async function getQuestionsFromDb(db, options = {}) {
            SUM(CASE WHEN reaction = 'like' THEN 1 ELSE 0 END) AS likes,
            SUM(CASE WHEN reaction = 'dislike' THEN 1 ELSE 0 END) AS dislikes
          FROM question_reactions
+         GROUP BY question_id`
+      )
+      .all(),
+    db
+      .prepare(
+        `SELECT question_id, COUNT(*) AS count
+         FROM favorites
          GROUP BY question_id`
       )
       .all(),
@@ -264,6 +289,11 @@ export async function getQuestionsFromDb(db, options = {}) {
     });
   }
 
+  const favoriteMap = new Map();
+  for (const f of fRes?.results || []) {
+    favoriteMap.set(f.question_id, Number(f.count ?? 0));
+  }
+
   return (qRes?.results || []).map((row) => {
     let parsedOptions = [];
     try {
@@ -274,6 +304,7 @@ export async function getQuestionsFromDb(db, options = {}) {
     }
     const normalizedCategory = row.category === "anyone" ? "anyone" : "essential";
     const feedback = reactionMap.get(row.id) || { likes: 0, dislikes: 0 };
+    const favoriteCount = favoriteMap.get(row.id) ?? 0;
     return {
       id: row.id,
       no: Number(row.no),
@@ -287,6 +318,7 @@ export async function getQuestionsFromDb(db, options = {}) {
       answer: Number(row.answer),
       explain: row.explain,
       feedback,
+      favoriteCount,
     };
   });
 }
@@ -816,7 +848,10 @@ export async function deleteQuestionFromDb(db, id) {
     throw err;
   }
 
-  await db.prepare("DELETE FROM questions WHERE id = ?1").bind(trimmedId).run();
+  await db.batch([
+    db.prepare("DELETE FROM questions WHERE id = ?1").bind(trimmedId),
+    db.prepare("DELETE FROM favorites WHERE question_id = ?1").bind(trimmedId),
+  ]);
 
   const countRow = await db.prepare("SELECT COUNT(*) AS count FROM questions").first();
 
@@ -1121,4 +1156,74 @@ export async function recordAiAutoRunResultInDb(db, result) {
     .run();
 
   return getAiAutoConfigFromDb(db);
+}
+
+export async function getUserFavoritesFromDb(db, userKey) {
+  await ensureQuestionsSchema(db);
+  const trimmedUser = String(userKey ?? "").trim();
+  if (!trimmedUser) {
+    return [];
+  }
+
+  const res = await db
+    .prepare(
+      `SELECT question_id
+       FROM favorites
+       WHERE user_key = ?1
+       ORDER BY created_at ASC, id ASC`
+    )
+    .bind(trimmedUser)
+    .all();
+
+  return (res?.results || []).map((row) => String(row.question_id));
+}
+
+export async function setQuestionFavoriteInDb(db, questionId, userKey, isFavorite) {
+  await ensureQuestionsSchema(db);
+
+  const trimmedQId = String(questionId ?? "").trim();
+  const trimmedUser = String(userKey ?? "").trim();
+
+  if (!trimmedQId || !trimmedUser) {
+    const err = new Error("questionId와 사용자 인증 정보(userKey)가 필요합니다.");
+    err.status = 400;
+    throw err;
+  }
+
+  const qRow = await db
+    .prepare("SELECT id FROM questions WHERE id = ?1")
+    .bind(trimmedQId)
+    .first();
+
+  if (!qRow) {
+    const err = new Error("해당 문항을 찾을 수 없습니다.");
+    err.status = 404;
+    throw err;
+  }
+
+  if (isFavorite) {
+    await db
+      .prepare(
+        `INSERT OR IGNORE INTO favorites (user_key, question_id, created_at)
+         VALUES (?1, ?2, datetime('now'))`
+      )
+      .bind(trimmedUser, trimmedQId)
+      .run();
+  } else {
+    await db
+      .prepare("DELETE FROM favorites WHERE user_key = ?1 AND question_id = ?2")
+      .bind(trimmedUser, trimmedQId)
+      .run();
+  }
+
+  const countRow = await db
+    .prepare("SELECT COUNT(*) AS count FROM favorites WHERE question_id = ?1")
+    .bind(trimmedQId)
+    .first();
+
+  return {
+    questionId: trimmedQId,
+    isFavorite: Boolean(isFavorite),
+    favoriteCount: Number(countRow?.count ?? 0),
+  };
 }

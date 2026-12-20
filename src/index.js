@@ -16,10 +16,12 @@ import {
   resetQuestionsInDb,
   saveQuestionFeedbackToDb,
   seedQuestionsToDb,
+  setQuestionFavoriteInDb,
   shuffleQuestionsAnswersInDb,
   tryAcquireAiAutoRunLock,
   updateAiAutoConfigInDb,
   updateQuestionInDb,
+  getUserFavoritesFromDb,
 } from "./db.js";
 
 const CORS_HEADERS = {
@@ -905,6 +907,105 @@ export default {
           {
             ok: false,
             error: status !== 500 ? err.message : "문제 피드백 처리 중 오류가 발생했습니다.",
+            ...(status === 500
+              ? { detail: err instanceof Error ? err.message : String(err) }
+              : {}),
+          },
+          status
+        );
+      }
+    }
+
+    if (url.pathname === "/api/favorites" && request.method === "GET") {
+      if (!env.DB) {
+        return jsonResponse(
+          {
+            ok: false,
+            error: "D1 바인딩(DB)이 연결되어 있지 않습니다.",
+          },
+          500
+        );
+      }
+      try {
+        const auth = await resolveRequestAuth(request, env);
+        if (!auth.authenticated || !auth.sub) {
+          return jsonResponse(
+            {
+              ok: false,
+              error:
+                auth.error ||
+                "로그인이 필요합니다. Authorization: Bearer <Supabase JWT> 헤더를 전달해 주세요.",
+            },
+            401
+          );
+        }
+
+        const favoriteIds = await getUserFavoritesFromDb(env.DB, auth.sub);
+        return jsonResponse({
+          ok: true,
+          favoriteIds,
+        });
+      } catch (err) {
+        return jsonResponse(
+          {
+            ok: false,
+            error: "관심 문제 목록을 조회하는 중 오류가 발생했습니다.",
+            detail: err instanceof Error ? err.message : String(err),
+          },
+          500
+        );
+      }
+    }
+
+    const favoriteMatch = url.pathname.match(/^\/api\/questions\/([^/]+)\/favorite$/);
+    if (favoriteMatch && request.method === "POST") {
+      if (!env.DB) {
+        return jsonResponse(
+          {
+            ok: false,
+            error: "D1 바인딩(DB)이 연결되어 있지 않습니다.",
+          },
+          500
+        );
+      }
+      try {
+        const auth = await resolveRequestAuth(request, env);
+        if (!auth.authenticated || !auth.sub) {
+          return jsonResponse(
+            {
+              ok: false,
+              error:
+                auth.error ||
+                "로그인이 필요합니다. Authorization: Bearer <Supabase JWT> 헤더를 전달해 주세요.",
+            },
+            401
+          );
+        }
+
+        const questionId = decodeURIComponent(favoriteMatch[1]).trim();
+        const body = await request.json().catch(() => null);
+        if (!body || typeof body !== "object" || Array.isArray(body) || typeof body.favorite !== "boolean") {
+          return jsonResponse(
+            {
+              ok: false,
+              error: "요청 본문에 boolean 형식의 favorite(true 또는 false) 값이 필요합니다.",
+            },
+            400
+          );
+        }
+
+        const result = await setQuestionFavoriteInDb(env.DB, questionId, auth.sub, body.favorite);
+        return jsonResponse({
+          ok: true,
+          ...result,
+        });
+      } catch (err) {
+        const status =
+          err && typeof err === "object" && typeof err.status === "number" ? err.status : 500;
+        return jsonResponse(
+          {
+            ok: false,
+            error: status !== 500 ? err.message : "관심 문제 상태 변경 중 오류가 발생했습니다.",
             ...(status === 500
               ? { detail: err instanceof Error ? err.message : String(err) }
               : {}),

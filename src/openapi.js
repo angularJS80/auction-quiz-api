@@ -4,9 +4,20 @@
  * so both `/openapi.json` and `/docs` stay in sync for frontend developers.
  */
 
-export const API_VERSION = "1.18.0";
+export const API_VERSION = "1.19.0";
 
 export const API_CHANGELOG = [
+  {
+    version: "1.19.0",
+    date: "2026-12-20",
+    summary: "관심 문제(즐겨찾기) 기능 추가 (favorites 테이블, GET /api/favorites, POST /api/questions/{id}/favorite, favoriteCount)",
+    changes: [
+      "D1 favorites 테이블(user_key, question_id 유니크 키) 자동 생성 지원",
+      "GET /api/favorites 엔드포인트 추가 (로그인 사용자의 관심 문제 ID 목록 조회)",
+      "POST /api/questions/{id}/favorite 엔드포인트 추가 (관심 문제 등록/해제 및 전체 favoriteCount 반환)",
+      "GET /api/db/questions 응답 각 문항에 favoriteCount 필드 포함 (비로그인 조회 시에도 포함)",
+    ],
+  },
   {
     version: "1.18.0",
     date: "2026-12-19",
@@ -573,6 +584,114 @@ export function getOpenApiSpec(serverOrigin = "") {
             },
             500: {
               description: "D1 바인딩 누락 또는 저장 오류",
+              content: {
+                "application/json": {
+                  schema: { $ref: "#/components/schemas/ErrorResponse" },
+                },
+              },
+            },
+          },
+        },
+      },
+      "/api/favorites": {
+        get: {
+          tags: ["User"],
+          operationId: "getUserFavorites",
+          summary: "현재 로그인 사용자의 관심 문제 ID 목록 조회",
+          description:
+            "`Authorization: Bearer <Supabase JWT>` 토큰으로 인증된 사용자가 관심(즐겨찾기) 체크한 문제 ID 배열을 반환합니다.",
+          responses: {
+            200: {
+              description: "관심 문제 목록 조회 성공",
+              content: {
+                "application/json": {
+                  example: {
+                    ok: true,
+                    favoriteIds: ["q_1", "q_5"],
+                  },
+                },
+              },
+            },
+            401: {
+              description: "인증 토큰 누락 또는 유효하지 않음",
+              content: {
+                "application/json": {
+                  schema: { $ref: "#/components/schemas/ErrorResponse" },
+                },
+              },
+            },
+          },
+        },
+      },
+      "/api/questions/{id}/favorite": {
+        post: {
+          tags: ["User"],
+          operationId: "setQuestionFavorite",
+          summary: "관심 문제 등록 및 해제",
+          description:
+            "`Authorization: Bearer <Supabase JWT>` 토큰으로 인증된 사용자가 특정 문제에 대해 관심 등록(`favorite: true`) 또는 해제(`favorite: false`)를 수행하고, 해당 문제의 전체 관심 사용자 수(`favoriteCount`)를 반환합니다.",
+          parameters: [
+            {
+              name: "id",
+              in: "path",
+              required: true,
+              description: "문항 ID (예: q_1)",
+              schema: {
+                type: "string",
+                example: "q_1",
+              },
+            },
+          ],
+          requestBody: {
+            required: true,
+            content: {
+              "application/json": {
+                schema: {
+                  type: "object",
+                  required: ["favorite"],
+                  properties: {
+                    favorite: {
+                      type: "boolean",
+                      description: "true면 관심 문제 등록, false면 해제",
+                      example: true,
+                    },
+                  },
+                },
+              },
+            },
+          },
+          responses: {
+            200: {
+              description: "관심 문제 상태 변경 성공",
+              content: {
+                "application/json": {
+                  example: {
+                    ok: true,
+                    questionId: "q_1",
+                    isFavorite: true,
+                    favoriteCount: 12,
+                  },
+                },
+              },
+            },
+            400: {
+              description: "favorite 필드 누락 또는 boolean 형식 오류",
+              content: {
+                "application/json": {
+                  schema: { $ref: "#/components/schemas/ErrorResponse" },
+                },
+              },
+            },
+            401: {
+              description: "인증 토큰 누락 또는 유효하지 않음",
+              content: {
+                "application/json": {
+                  schema: { $ref: "#/components/schemas/ErrorResponse" },
+                },
+              },
+            },
+            404: {
+              description: "해당 ID의 문항이 존재하지 않음",
               content: {
                 "application/json": {
                   schema: { $ref: "#/components/schemas/ErrorResponse" },
@@ -1760,6 +1879,11 @@ export function getOpenApiSpec(serverOrigin = "") {
             feedback: {
               $ref: "#/components/schemas/FeedbackCounts",
               description: "좋아요/나빠요 피드백 누적 집계",
+            },
+            favoriteCount: {
+              type: "integer",
+              description: "해당 문제를 관심 체크한 전체 사용자 수",
+              example: 12,
             },
             stats: {
               $ref: "#/components/schemas/QuestionStats",
