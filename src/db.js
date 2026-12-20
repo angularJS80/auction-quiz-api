@@ -125,7 +125,58 @@ CREATE TABLE IF NOT EXISTS question_comments (
 export const QUESTION_COMMENTS_QUESTION_INDEX_SQL = `
 CREATE INDEX IF NOT EXISTS idx_question_comments_qid ON question_comments (question_id)`;
 
+export const USER_RANKS_TABLE_SQL = `
+CREATE TABLE IF NOT EXISTS user_ranks (
+  user_key TEXT PRIMARY KEY,
+  display_name TEXT,
+  total_points INTEGER NOT NULL DEFAULT 0,
+  current_streak INTEGER NOT NULL DEFAULT 0,
+  longest_streak INTEGER NOT NULL DEFAULT 0,
+  total_answered INTEGER NOT NULL DEFAULT 0,
+  total_correct INTEGER NOT NULL DEFAULT 0,
+  last_goal_date TEXT,
+  last_active_date TEXT,
+  updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+)`;
+
+export const USER_RANKS_POINTS_INDEX_SQL = `
+CREATE INDEX IF NOT EXISTS idx_user_ranks_points ON user_ranks (total_points DESC, updated_at ASC)`;
+
+export const USER_DAILY_PROGRESS_TABLE_SQL = `
+CREATE TABLE IF NOT EXISTS user_daily_progress (
+  user_key TEXT NOT NULL,
+  activity_date TEXT NOT NULL,
+  answered_count INTEGER NOT NULL DEFAULT 0,
+  correct_count INTEGER NOT NULL DEFAULT 0,
+  base_points INTEGER NOT NULL DEFAULT 0,
+  bonus_points INTEGER NOT NULL DEFAULT 0,
+  comment_count INTEGER NOT NULL DEFAULT 0,
+  comment_points INTEGER NOT NULL DEFAULT 0,
+  daily_goal_completed INTEGER NOT NULL DEFAULT 0,
+  updated_at TEXT NOT NULL DEFAULT (datetime('now')),
+  PRIMARY KEY (user_key, activity_date)
+)`;
+
 let schemaInitPromise = null;
+
+async function migrateUserDailyProgressColumnsIfNeeded(db) {
+  const pragmaRes = await db.prepare("PRAGMA table_info(user_daily_progress)").all();
+  const existingCols = new Set((pragmaRes?.results || []).map((col) => col.name));
+  const migrations = [];
+  if (!existingCols.has("comment_count")) {
+    migrations.push(
+      db.prepare("ALTER TABLE user_daily_progress ADD COLUMN comment_count INTEGER NOT NULL DEFAULT 0")
+    );
+  }
+  if (!existingCols.has("comment_points")) {
+    migrations.push(
+      db.prepare("ALTER TABLE user_daily_progress ADD COLUMN comment_points INTEGER NOT NULL DEFAULT 0")
+    );
+  }
+  if (migrations.length > 0) {
+    await db.batch(migrations);
+  }
+}
 
 async function migrateQuestionsColumnsIfNeeded(db) {
   const pragmaRes = await db.prepare("PRAGMA table_info(questions)").all();
@@ -171,8 +222,12 @@ export async function ensureQuestionsSchema(db, options = {}) {
         db.prepare(FAVORITES_QUESTION_INDEX_SQL),
         db.prepare(QUESTION_COMMENTS_TABLE_SQL),
         db.prepare(QUESTION_COMMENTS_QUESTION_INDEX_SQL),
+        db.prepare(USER_RANKS_TABLE_SQL),
+        db.prepare(USER_RANKS_POINTS_INDEX_SQL),
+        db.prepare(USER_DAILY_PROGRESS_TABLE_SQL),
       ]);
       await migrateQuestionsColumnsIfNeeded(db);
+      await migrateUserDailyProgressColumnsIfNeeded(db);
     })().catch((err) => {
       schemaInitPromise = null;
       throw err;
@@ -1549,3 +1604,540 @@ export async function gradeQuizSetInDb(db, { userKey, answers, source = "android
     results,
   };
 }
+
+export const RANK_TIERS = [
+  { key: "bronze", label: "브론즈", minPoints: 0, maxPoints: 1499 },
+  { key: "silver", label: "실버", minPoints: 1500, maxPoints: 4999 },
+  { key: "gold", label: "골드", minPoints: 5000, maxPoints: 11999 },
+  { key: "platinum", label: "플래티넘", minPoints: 12000, maxPoints: 23999 },
+  { key: "diamond", label: "다이아몬드", minPoints: 24000, maxPoints: 44999 },
+  { key: "master", label: "마스터", minPoints: 45000, maxPoints: 74999 },
+  { key: "grandmaster", label: "그랜드 마스터", minPoints: 75000, maxPoints: null },
+];
+
+export const RANK_RULES = {
+  dailyGoalCount: 5,
+  correctPoints: 20,
+  wrongPoints: 5,
+  dailyGoalBonus: 30,
+  streakBonusPerDay: 10,
+  maxStreakBonus: 100,
+  commentPoints: 10,
+  maxDailyCommentRewardCount: 5,
+  timezone: "Asia/Seoul",
+};
+
+function getKstDateString(nowMs = Date.now()) {
+  const kstMs = nowMs + 9 * 60 * 60 * 1000;
+  return new Date(kstMs).toISOString().slice(0, 10);
+}
+
+function getPreviousDateString(dateStr) {
+  const [y, m, d] = dateStr.split("-").map(Number);
+  const utcMs = Date.UTC(y, m - 1, d) - 24 * 60 * 60 * 1000;
+  return new Date(utcMs).toISOString().slice(0, 10);
+}
+
+function maskDisplayName(displayName, userKey) {
+  const raw = String(displayName ?? "").trim();
+  if (raw) {
+    if (raw.includes("@")) {
+      const [local, domain] = raw.split("@");
+      const visible = local.length <= 2 ? local.slice(0, 1) : local.slice(0, 2);
+      return `${visible}***@${domain || ""}`;
+    }
+    return raw.slice(0, 40);
+  }
+  const suffix = String(userKey ?? "").replace(/[^a-zA-Z0-9]/g, "").slice(-4) || "0000";
+  return `학습자 #${suffix}`;
+}
+
+export function resolveRankTier(points) {
+  const safePoints = Math.max(0, Number(points) || 0);
+  let tierIndex = 0;
+  for (let i = 0; i < RANK_TIERS.length; i += 1) {
+    if (safePoints >= RANK_TIERS[i].minPoints) {
+      tierIndex = i;
+    }
+  }
+  const current = RANK_TIERS[tierIndex];
+  const next = tierIndex < RANK_TIERS.length - 1 ? RANK_TIERS[tierIndex + 1] : null;
+  let progressPercent = 100;
+  if (next) {
+    const span = Math.max(1, next.minPoints - current.minPoints);
+    progressPercent = Math.min(100, Math.max(0, Math.round(((safePoints - current.minPoints) / span) * 100)));
+  }
+  return {
+    key: current.key,
+    label: current.label,
+    minPoints: current.minPoints,
+    maxPoints: current.maxPoints,
+    progressPercent,
+    nextTier: next
+      ? {
+          key: next.key,
+          label: next.label,
+          minPoints: next.minPoints,
+          pointsNeeded: Math.max(0, next.minPoints - safePoints),
+        }
+      : null,
+  };
+}
+
+function computeEffectiveStreak(storedStreak, lastGoalDate, todayStr) {
+  const safeStreak = Math.max(0, Number(storedStreak) || 0);
+  if (!lastGoalDate || safeStreak === 0) return 0;
+  const yesterdayStr = getPreviousDateString(todayStr);
+  if (lastGoalDate === todayStr || lastGoalDate === yesterdayStr) {
+    return safeStreak;
+  }
+  return 0;
+}
+
+async function computeRankPosition(db, totalPoints, updatedAt) {
+  const totalRow = await db.prepare("SELECT COUNT(*) AS cnt FROM user_ranks").first();
+  const totalUsers = Number(totalRow?.cnt ?? 0);
+  if (totalUsers === 0) {
+    return { position: null, totalUsers: 0 };
+  }
+  const aheadRow = await db
+    .prepare(
+      `SELECT COUNT(*) AS cnt FROM user_ranks
+       WHERE total_points > ?1 OR (total_points = ?1 AND updated_at < ?2)`
+    )
+    .bind(totalPoints, updatedAt || "")
+    .first();
+  return {
+    position: Number(aheadRow?.cnt ?? 0) + 1,
+    totalUsers,
+  };
+}
+
+export async function recordRankActivityInDb(
+  db,
+  { userKey, answeredCount = 0, correctCount = 0, displayName = null, nowMs = Date.now() }
+) {
+  await ensureQuestionsSchema(db);
+  const trimmedUser = String(userKey ?? "").trim();
+  const safeAnswered = Math.max(0, Math.trunc(Number(answeredCount) || 0));
+  const safeCorrect = Math.min(safeAnswered, Math.max(0, Math.trunc(Number(correctCount) || 0)));
+  if (!trimmedUser || safeAnswered === 0) {
+    return null;
+  }
+
+  const todayStr = getKstDateString(nowMs);
+  const yesterdayStr = getPreviousDateString(todayStr);
+  const cleanDisplayName = displayName ? String(displayName).trim().slice(0, 80) : null;
+
+  const [existingRank, existingDaily] = await Promise.all([
+    db
+      .prepare(
+        `SELECT user_key, display_name, total_points, current_streak, longest_streak,
+                total_answered, total_correct, last_goal_date, last_active_date, updated_at
+         FROM user_ranks WHERE user_key = ?1`
+      )
+      .bind(trimmedUser)
+      .first(),
+    db
+      .prepare(
+        `SELECT answered_count, correct_count, base_points, bonus_points, daily_goal_completed
+         FROM user_daily_progress WHERE user_key = ?1 AND activity_date = ?2`
+      )
+      .bind(trimmedUser, todayStr)
+      .first(),
+  ]);
+
+  const prevPoints = Number(existingRank?.total_points ?? 0);
+  const previousTier = resolveRankTier(prevPoints);
+  const prevLongestStreak = Number(existingRank?.longest_streak ?? 0);
+  const prevStoredStreak = Number(existingRank?.current_streak ?? 0);
+  const prevLastGoalDate = existingRank?.last_goal_date || null;
+  const prevTotalAnswered = Number(existingRank?.total_answered ?? 0);
+  const prevTotalCorrect = Number(existingRank?.total_correct ?? 0);
+
+  const prevDailyAnswered = Number(existingDaily?.answered_count ?? 0);
+  const prevDailyCorrect = Number(existingDaily?.correct_count ?? 0);
+  const prevDailyBase = Number(existingDaily?.base_points ?? 0);
+  const prevDailyBonus = Number(existingDaily?.bonus_points ?? 0);
+  const wasGoalCompleted = Boolean(existingDaily?.daily_goal_completed);
+
+  const wrongCount = safeAnswered - safeCorrect;
+  const basePoints =
+    safeCorrect * RANK_RULES.correctPoints + wrongCount * RANK_RULES.wrongPoints;
+
+  const nextDailyAnswered = prevDailyAnswered + safeAnswered;
+  const nextDailyCorrect = prevDailyCorrect + safeCorrect;
+  const nextDailyBase = prevDailyBase + basePoints;
+
+  let dailyGoalBonus = 0;
+  let streakBonus = 0;
+  let dailyGoalJustCompleted = false;
+  let nextGoalCompleted = wasGoalCompleted;
+  let nextCurrentStreak = computeEffectiveStreak(prevStoredStreak, prevLastGoalDate, todayStr);
+  let nextLastGoalDate = prevLastGoalDate;
+
+  if (!wasGoalCompleted && nextDailyAnswered >= RANK_RULES.dailyGoalCount) {
+    dailyGoalJustCompleted = true;
+    nextGoalCompleted = true;
+    if (prevLastGoalDate === yesterdayStr) {
+      nextCurrentStreak = prevStoredStreak + 1;
+    } else if (prevLastGoalDate === todayStr) {
+      nextCurrentStreak = Math.max(1, prevStoredStreak);
+    } else {
+      nextCurrentStreak = 1;
+    }
+    nextLastGoalDate = todayStr;
+    dailyGoalBonus = RANK_RULES.dailyGoalBonus;
+    streakBonus = Math.min(
+      RANK_RULES.maxStreakBonus,
+      nextCurrentStreak * RANK_RULES.streakBonusPerDay
+    );
+  }
+
+  const bonusPoints = dailyGoalBonus + streakBonus;
+  const totalAwarded = basePoints + bonusPoints;
+  const nextTotalPoints = prevPoints + totalAwarded;
+  const nextLongestStreak = Math.max(prevLongestStreak, nextCurrentStreak);
+  const nextDailyBonus = prevDailyBonus + bonusPoints;
+  const nextTotalAnswered = prevTotalAnswered + safeAnswered;
+  const nextTotalCorrect = prevTotalCorrect + safeCorrect;
+  const nextDisplayName = cleanDisplayName || existingRank?.display_name || null;
+  const currentTier = resolveRankTier(nextTotalPoints);
+  const promoted = currentTier.minPoints > previousTier.minPoints;
+
+  await db.batch([
+    db
+      .prepare(
+        `INSERT INTO user_ranks (
+           user_key, display_name, total_points, current_streak, longest_streak,
+           total_answered, total_correct, last_goal_date, last_active_date, updated_at
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, datetime('now'))
+         ON CONFLICT(user_key) DO UPDATE SET
+           display_name = COALESCE(excluded.display_name, user_ranks.display_name),
+           total_points = excluded.total_points,
+           current_streak = excluded.current_streak,
+           longest_streak = excluded.longest_streak,
+           total_answered = excluded.total_answered,
+           total_correct = excluded.total_correct,
+           last_goal_date = excluded.last_goal_date,
+           last_active_date = excluded.last_active_date,
+           updated_at = datetime('now')`
+      )
+      .bind(
+        trimmedUser,
+        nextDisplayName,
+        nextTotalPoints,
+        nextCurrentStreak,
+        nextLongestStreak,
+        nextTotalAnswered,
+        nextTotalCorrect,
+        nextLastGoalDate,
+        todayStr
+      ),
+    db
+      .prepare(
+        `INSERT INTO user_daily_progress (
+           user_key, activity_date, answered_count, correct_count,
+           base_points, bonus_points, daily_goal_completed, updated_at
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, datetime('now'))
+         ON CONFLICT(user_key, activity_date) DO UPDATE SET
+           answered_count = excluded.answered_count,
+           correct_count = excluded.correct_count,
+           base_points = excluded.base_points,
+           bonus_points = excluded.bonus_points,
+           daily_goal_completed = excluded.daily_goal_completed,
+           updated_at = datetime('now')`
+      )
+      .bind(
+        trimmedUser,
+        todayStr,
+        nextDailyAnswered,
+        nextDailyCorrect,
+        nextDailyBase,
+        nextDailyBonus,
+        nextGoalCompleted ? 1 : 0
+      ),
+  ]);
+
+  const savedRow = await db
+    .prepare("SELECT updated_at FROM user_ranks WHERE user_key = ?1")
+    .bind(trimmedUser)
+    .first();
+  const pos = await computeRankPosition(db, nextTotalPoints, savedRow?.updated_at);
+
+  return {
+    position: pos.position,
+    totalUsers: pos.totalUsers,
+    totalPoints: nextTotalPoints,
+    tier: currentTier,
+    currentStreak: nextCurrentStreak,
+    longestStreak: nextLongestStreak,
+    today: {
+      date: todayStr,
+      answeredCount: nextDailyAnswered,
+      correctCount: nextDailyCorrect,
+      goalCount: RANK_RULES.dailyGoalCount,
+      goalCompleted: nextGoalCompleted,
+      basePoints: nextDailyBase,
+      bonusPoints: nextDailyBonus,
+    },
+    awarded: {
+      basePoints,
+      dailyGoalBonus,
+      streakBonus,
+      totalAwarded,
+      dailyGoalJustCompleted,
+      promoted,
+      previousTier: { key: previousTier.key, label: previousTier.label },
+      currentTier: { key: currentTier.key, label: currentTier.label },
+    },
+  };
+}
+
+export async function getUserRankFromDb(db, userKey, nowMs = Date.now()) {
+  await ensureQuestionsSchema(db);
+  const trimmedUser = String(userKey ?? "").trim();
+  const todayStr = getKstDateString(nowMs);
+
+  const [row, dailyRow, totalRow] = await Promise.all([
+    db
+      .prepare(
+        `SELECT user_key, display_name, total_points, current_streak, longest_streak,
+                total_answered, total_correct, last_goal_date, last_active_date, updated_at
+         FROM user_ranks WHERE user_key = ?1`
+      )
+      .bind(trimmedUser)
+      .first(),
+    db
+      .prepare(
+        `SELECT answered_count, correct_count, base_points, bonus_points, comment_count, comment_points, daily_goal_completed
+         FROM user_daily_progress WHERE user_key = ?1 AND activity_date = ?2`
+      )
+      .bind(trimmedUser, todayStr)
+      .first(),
+    db.prepare("SELECT COUNT(*) AS cnt FROM user_ranks").first(),
+  ]);
+
+  const totalUsers = Number(totalRow?.cnt ?? 0);
+  const totalPoints = Number(row?.total_points ?? 0);
+  const totalAnswered = Number(row?.total_answered ?? 0);
+  const totalCorrect = Number(row?.total_correct ?? 0);
+  const currentStreak = computeEffectiveStreak(
+    row?.current_streak ?? 0,
+    row?.last_goal_date || null,
+    todayStr
+  );
+  const longestStreak = Number(row?.longest_streak ?? 0);
+  const accuracyRate = totalAnswered > 0 ? roundOneDecimal((totalCorrect / totalAnswered) * 100) : 0;
+
+  let position = null;
+  if (row) {
+    const pos = await computeRankPosition(db, totalPoints, row.updated_at);
+    position = pos.position;
+  }
+
+  return {
+    position,
+    totalUsers,
+    userKey: trimmedUser,
+    displayName: maskDisplayName(row?.display_name, trimmedUser),
+    totalPoints,
+    tier: resolveRankTier(totalPoints),
+    currentStreak,
+    longestStreak,
+    totalAnswered,
+    totalCorrect,
+    accuracyRate,
+    today: {
+      date: todayStr,
+      answeredCount: Number(dailyRow?.answered_count ?? 0),
+      correctCount: Number(dailyRow?.correct_count ?? 0),
+      goalCount: RANK_RULES.dailyGoalCount,
+      goalCompleted: Boolean(dailyRow?.daily_goal_completed),
+      basePoints: Number(dailyRow?.base_points ?? 0),
+      bonusPoints: Number(dailyRow?.bonus_points ?? 0),
+      commentCount: Number(dailyRow?.comment_count ?? 0),
+      commentPoints: Number(dailyRow?.comment_points ?? 0),
+    },
+    lastGoalDate: row?.last_goal_date || null,
+    lastActiveDate: row?.last_active_date || null,
+  };
+}
+
+export async function recordCommentRankPointsInDb(
+  db,
+  { userKey, displayName = null, nowMs = Date.now() }
+) {
+  await ensureQuestionsSchema(db);
+  const trimmedUser = String(userKey ?? "").trim();
+  if (!trimmedUser) {
+    return null;
+  }
+
+  const todayStr = getKstDateString(nowMs);
+  const cleanDisplayName = displayName ? String(displayName).trim().slice(0, 80) : null;
+
+  const [existingRank, existingDaily] = await Promise.all([
+    db
+      .prepare(
+        `SELECT user_key, display_name, total_points, current_streak, longest_streak,
+                total_answered, total_correct, last_goal_date, last_active_date, updated_at
+         FROM user_ranks WHERE user_key = ?1`
+      )
+      .bind(trimmedUser)
+      .first(),
+    db
+      .prepare(
+        `SELECT answered_count, correct_count, base_points, bonus_points, comment_count, comment_points, daily_goal_completed
+         FROM user_daily_progress WHERE user_key = ?1 AND activity_date = ?2`
+      )
+      .bind(trimmedUser, todayStr)
+      .first(),
+  ]);
+
+  const prevPoints = Number(existingRank?.total_points ?? 0);
+  const previousTier = resolveRankTier(prevPoints);
+  const prevStoredStreak = Number(existingRank?.current_streak ?? 0);
+  const prevLongestStreak = Number(existingRank?.longest_streak ?? 0);
+  const prevLastGoalDate = existingRank?.last_goal_date || null;
+  const prevDailyCommentCount = Number(existingDaily?.comment_count ?? 0);
+  const prevDailyCommentPoints = Number(existingDaily?.comment_points ?? 0);
+
+  const canReward = prevDailyCommentCount < RANK_RULES.maxDailyCommentRewardCount;
+  const commentPointsAwarded = canReward ? RANK_RULES.commentPoints : 0;
+  const nextDailyCommentCount = prevDailyCommentCount + 1;
+  const nextDailyCommentPoints = prevDailyCommentPoints + commentPointsAwarded;
+  const nextTotalPoints = prevPoints + commentPointsAwarded;
+  const nextDisplayName = cleanDisplayName || existingRank?.display_name || null;
+  const currentTier = resolveRankTier(nextTotalPoints);
+  const promoted = currentTier.minPoints > previousTier.minPoints;
+
+  await db.batch([
+    db
+      .prepare(
+        `INSERT INTO user_ranks (
+           user_key, display_name, total_points, current_streak, longest_streak,
+           total_answered, total_correct, last_goal_date, last_active_date, updated_at
+         ) VALUES (?1, ?2, ?3, ?4, ?5, 0, 0, ?6, ?7, datetime('now'))
+         ON CONFLICT(user_key) DO UPDATE SET
+           display_name = COALESCE(excluded.display_name, user_ranks.display_name),
+           total_points = excluded.total_points,
+           last_active_date = excluded.last_active_date,
+           updated_at = datetime('now')`
+      )
+      .bind(
+        trimmedUser,
+        nextDisplayName,
+        nextTotalPoints,
+        prevStoredStreak,
+        prevLongestStreak,
+        prevLastGoalDate,
+        todayStr
+      ),
+    db
+      .prepare(
+        `INSERT INTO user_daily_progress (
+           user_key, activity_date, comment_count, comment_points, updated_at
+         ) VALUES (?1, ?2, ?3, ?4, datetime('now'))
+         ON CONFLICT(user_key, activity_date) DO UPDATE SET
+           comment_count = excluded.comment_count,
+           comment_points = excluded.comment_points,
+           updated_at = datetime('now')`
+      )
+      .bind(trimmedUser, todayStr, nextDailyCommentCount, nextDailyCommentPoints),
+  ]);
+
+  const savedRow = await db
+    .prepare("SELECT updated_at FROM user_ranks WHERE user_key = ?1")
+    .bind(trimmedUser)
+    .first();
+  const pos = await computeRankPosition(db, nextTotalPoints, savedRow?.updated_at);
+
+  return {
+    position: pos.position,
+    totalUsers: pos.totalUsers,
+    totalPoints: nextTotalPoints,
+    tier: currentTier,
+    currentStreak: computeEffectiveStreak(prevStoredStreak, prevLastGoalDate, todayStr),
+    longestStreak: prevLongestStreak,
+    today: {
+      date: todayStr,
+      answeredCount: Number(existingDaily?.answered_count ?? 0),
+      correctCount: Number(existingDaily?.correct_count ?? 0),
+      goalCount: RANK_RULES.dailyGoalCount,
+      goalCompleted: Boolean(existingDaily?.daily_goal_completed),
+      basePoints: Number(existingDaily?.base_points ?? 0),
+      bonusPoints: Number(existingDaily?.bonus_points ?? 0),
+      commentCount: nextDailyCommentCount,
+      commentPoints: nextDailyCommentPoints,
+    },
+    awarded: {
+      commentPoints: commentPointsAwarded,
+      totalAwarded: commentPointsAwarded,
+      dailyLimitReached: !canReward,
+      promoted,
+      previousTier: { key: previousTier.key, label: previousTier.label },
+      currentTier: { key: currentTier.key, label: currentTier.label },
+    },
+  };
+}
+
+export async function getRankLeaderboardFromDb(db, { limit = 20, currentUserKey = "", nowMs = Date.now() } = {}) {
+  await ensureQuestionsSchema(db);
+  const safeLimit = Math.min(100, Math.max(1, Math.trunc(Number(limit) || 20)));
+  const todayStr = getKstDateString(nowMs);
+
+  const [listRes, totalRow] = await Promise.all([
+    db
+      .prepare(
+        `SELECT user_key, display_name, total_points, current_streak, longest_streak,
+                total_answered, total_correct, last_goal_date, last_active_date, updated_at
+         FROM user_ranks
+         ORDER BY total_points DESC, updated_at ASC
+         LIMIT ?1`
+      )
+      .bind(safeLimit)
+      .all(),
+    db.prepare("SELECT COUNT(*) AS cnt FROM user_ranks").first(),
+  ]);
+
+  const totalUsers = Number(totalRow?.cnt ?? 0);
+  const leaderboard = (listRes?.results || []).map((row, idx) => {
+    const totalPoints = Number(row.total_points ?? 0);
+    const totalAnswered = Number(row.total_answered ?? 0);
+    const totalCorrect = Number(row.total_correct ?? 0);
+    const accuracyRate = totalAnswered > 0 ? roundOneDecimal((totalCorrect / totalAnswered) * 100) : 0;
+    return {
+      position: idx + 1,
+      userKey: row.user_key,
+      displayName: maskDisplayName(row.display_name, row.user_key),
+      totalPoints,
+      tier: resolveRankTier(totalPoints),
+      currentStreak: computeEffectiveStreak(
+        row.current_streak,
+        row.last_goal_date || null,
+        todayStr
+      ),
+      longestStreak: Number(row.longest_streak ?? 0),
+      totalAnswered,
+      totalCorrect,
+      accuracyRate,
+      lastActiveDate: row.last_active_date || null,
+    };
+  });
+
+  let myRank = null;
+  const trimmedUser = String(currentUserKey ?? "").trim();
+  if (trimmedUser) {
+    myRank = await getUserRankFromDb(db, trimmedUser, nowMs);
+  }
+
+  return {
+    totalUsers,
+    leaderboard,
+    myRank,
+    rules: RANK_RULES,
+    tiers: RANK_TIERS,
+  };
+}
+

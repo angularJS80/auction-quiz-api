@@ -22,10 +22,16 @@ import {
   shuffleQuestionsAnswersInDb,
   tryAcquireAiAutoRunLock,
   updateAiAutoConfigInDb,
-  updateQuestionInDb,
-  getUserFavoritesFromDb,
+  RANK_RULES,
+  RANK_TIERS,
   addCommentToDb,
   deleteCommentFromDb,
+  getRankLeaderboardFromDb,
+  getUserFavoritesFromDb,
+  getUserRankFromDb,
+  recordCommentRankPointsInDb,
+  recordRankActivityInDb,
+  updateQuestionInDb,
 } from "./db.js";
 
 const CORS_HEADERS = {
@@ -1019,6 +1025,102 @@ export default {
       }
     }
 
+    if (url.pathname === "/api/rank/tiers" && request.method === "GET") {
+      return jsonResponse({
+        ok: true,
+        tiers: RANK_TIERS,
+        rules: RANK_RULES,
+      });
+    }
+
+    if ((url.pathname === "/api/rank/me" || url.pathname === "/api/rank") && request.method === "GET") {
+      if (!env.DB) {
+        return jsonResponse(
+          {
+            ok: false,
+            error: "D1 바인딩(DB)이 연결되어 있지 않습니다.",
+          },
+          500
+        );
+      }
+      try {
+        const auth = await resolveRequestAuth(request, env);
+        if (auth.error) {
+          return jsonResponse({ ok: false, error: auth.error }, 401);
+        }
+
+        const queryUserKey = (url.searchParams.get("userKey") || url.searchParams.get("user_key") || "").trim();
+        const userKey = extractUserKey(request, { userKey: queryUserKey }, "", auth);
+        if (!userKey) {
+          return jsonResponse(
+            {
+              ok: false,
+              error: "userKey 쿼리 파라미터 또는 Authorization: Bearer <Supabase JWT> 헤더가 필요합니다.",
+            },
+            400
+          );
+        }
+
+        const rank = await getUserRankFromDb(env.DB, userKey);
+        return jsonResponse({
+          ok: true,
+          userKey,
+          rank,
+          rules: RANK_RULES,
+          tiers: RANK_TIERS,
+        });
+      } catch (err) {
+        return jsonResponse(
+          {
+            ok: false,
+            error: "랭크 정보를 조회하는 중 오류가 발생했습니다.",
+            detail: err instanceof Error ? err.message : String(err),
+          },
+          500
+        );
+      }
+    }
+
+    if ((url.pathname === "/api/rank/leaderboard" || url.pathname === "/api/leaderboard") && request.method === "GET") {
+      if (!env.DB) {
+        return jsonResponse(
+          {
+            ok: false,
+            error: "D1 바인딩(DB)이 연결되어 있지 않습니다.",
+          },
+          500
+        );
+      }
+      try {
+        const auth = await resolveRequestAuth(request, env);
+        if (auth.error) {
+          return jsonResponse({ ok: false, error: auth.error }, 401);
+        }
+
+        const limit = Number(url.searchParams.get("limit") || 20);
+        const queryUserKey = (url.searchParams.get("userKey") || url.searchParams.get("user_key") || "").trim();
+        const currentUserKey = extractUserKey(request, { userKey: queryUserKey }, "", auth);
+        const data = await getRankLeaderboardFromDb(env.DB, {
+          limit,
+          currentUserKey,
+        });
+
+        return jsonResponse({
+          ok: true,
+          ...data,
+        });
+      } catch (err) {
+        return jsonResponse(
+          {
+            ok: false,
+            error: "랭킹 보드를 조회하는 중 오류가 발생했습니다.",
+            detail: err instanceof Error ? err.message : String(err),
+          },
+          500
+        );
+      }
+    }
+
     const commentMatch = url.pathname.match(/^\/api\/questions\/([^/]+)\/comments$/);
     if (commentMatch) {
       const questionId = decodeURIComponent(commentMatch[1]).trim();
@@ -1090,10 +1192,16 @@ export default {
             authorName,
           });
 
+          const rank = await recordCommentRankPointsInDb(env.DB, {
+            userKey,
+            displayName: authorName || auth.email || null,
+          }).catch(() => null);
+
           return jsonResponse(
             {
               ok: true,
               comment: created,
+              ...(rank ? { rank } : {}),
             },
             201
           );
@@ -1576,11 +1684,21 @@ export default {
           .bind(userKey, questionId, selectedOption, isCorrect, source)
           .run();
 
+        const displayName =
+          String(body.displayName ?? body.display_name ?? auth.email ?? "").trim() || null;
+        const rank = await recordRankActivityInDb(env.DB, {
+          userKey,
+          answeredCount: 1,
+          correctCount: isCorrect,
+          displayName,
+        }).catch(() => null);
+
         return jsonResponse({
           ok: true,
           id: result.meta?.last_row_id ?? null,
           userKey,
           ...(auth.sub ? { sub: auth.sub, email: auth.email } : {}),
+          ...(rank ? { rank } : {}),
         });
       } catch (err) {
         return jsonResponse(
@@ -1632,11 +1750,21 @@ export default {
           source,
         });
 
+        const displayName =
+          String(body.displayName ?? body.display_name ?? auth.email ?? "").trim() || null;
+        const rank = await recordRankActivityInDb(env.DB, {
+          userKey,
+          answeredCount: gradeResult.answeredCount,
+          correctCount: gradeResult.correctCount,
+          displayName,
+        }).catch(() => null);
+
         return jsonResponse({
           ok: true,
           userKey,
           ...(auth.sub ? { sub: auth.sub, email: auth.email } : {}),
           ...gradeResult,
+          ...(rank ? { rank } : {}),
         });
       } catch (err) {
         const status =

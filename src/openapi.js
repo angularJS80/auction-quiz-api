@@ -4,9 +4,22 @@
  * so both `/openapi.json` and `/docs` stay in sync for frontend developers.
  */
 
-export const API_VERSION = "1.21.0";
+export const API_VERSION = "1.22.0";
 
 export const API_CHANGELOG = [
+  {
+    version: "1.22.0",
+    date: "2026-12-20",
+    summary: "랭크·티어(브론즈~그랜드 마스터) 및 일일 5문제 연속 학습 보너스 기능 추가",
+    changes: [
+      "D1 user_ranks 및 user_daily_progress 테이블 자동 생성 지원 (KST 일일 기준)",
+      "POST /api/grade 및 POST /api/submit 호출 시 기본 점수(정답 20점, 오답 5점), 일일 5문제 달성 보너스(+30점), 연속 학습 보너스(연속일수 × 10점, 최대 +100점) 자동 적립 및 rank 요약 반환",
+      "POST /api/questions/{id}/comments 호출 시 의견·답변 작성 점수(+10점, 하루 최대 5회) 자동 적립 및 rank 요약 반환",
+      "GET /api/rank/tiers 엔드포인트 추가 (티어 기준표 및 점수 규칙 조회)",
+      "GET /api/rank/me 엔드포인트 추가 (내 랭크·티어·연속 학습일·오늘의 목표 진행도 조회)",
+      "GET /api/rank/leaderboard 엔드포인트 추가 (상위 랭킹 보드 및 내 순위 조회)",
+    ],
+  },
   {
     version: "1.21.0",
     date: "2026-12-20",
@@ -696,7 +709,7 @@ export function getOpenApiSpec(serverOrigin = "") {
           operationId: "createQuestionComment",
           summary: "문항별 질문·의견 또는 답변 등록",
           description:
-            "특정 문항에 새로운 질문·의견을 등록하거나, 기존 의견에 대한 답변(대댓글, `parentId` 지정)을 등록합니다. (`Authorization: Bearer <Supabase JWT>` 인증 필수, 비로그인 요청 시 401 반환)",
+            "특정 문항에 새로운 질문·의견을 등록하거나, 기존 의견에 대한 답변(대댓글, `parentId` 지정)을 등록합니다. (`Authorization: Bearer <Supabase JWT>` 인증 필수, 비로그인 요청 시 401 반환). 작성 시 랭크 점수(+10점, 하루 최대 5회)가 자동 적립되며 응답에 `rank` 요약이 포함됩니다.",
           parameters: [
             {
               name: "id",
@@ -837,6 +850,174 @@ export function getOpenApiSpec(serverOrigin = "") {
               content: {
                 "application/json": {
                   schema: { $ref: "#/components/schemas/ErrorResponse" },
+                },
+              },
+            },
+          },
+        },
+      },
+      "/api/rank/tiers": {
+        get: {
+          tags: ["User"],
+          operationId: "getRankTiers",
+          summary: "랭크 티어 기준표(브론즈~그랜드 마스터) 및 점수 규칙 조회",
+          description: "브론즈부터 그랜드 마스터까지의 승급 점수 구간과 기본 점수·일일 5문제 보너스·연속 학습 보너스 규칙을 조회합니다.",
+          responses: {
+            200: {
+              description: "티어 기준표 및 규칙 조회 성공",
+              content: {
+                "application/json": {
+                  example: {
+                    ok: true,
+                    tiers: [
+                      { key: "bronze", label: "브론즈", minPoints: 0, maxPoints: 1499 },
+                      { key: "silver", label: "실버", minPoints: 1500, maxPoints: 4999 },
+                      { key: "gold", label: "골드", minPoints: 5000, maxPoints: 11999 },
+                      { key: "platinum", label: "플래티넘", minPoints: 12000, maxPoints: 23999 },
+                      { key: "diamond", label: "다이아몬드", minPoints: 24000, maxPoints: 44999 },
+                      { key: "master", label: "마스터", minPoints: 45000, maxPoints: 74999 },
+                      { key: "grandmaster", label: "그랜드 마스터", minPoints: 75000, maxPoints: null },
+                    ],
+                    rules: {
+                      dailyGoalCount: 5,
+                      correctPoints: 20,
+                      wrongPoints: 5,
+                      dailyGoalBonus: 30,
+                      streakBonusPerDay: 10,
+                      maxStreakBonus: 100,
+                      commentPoints: 10,
+                      maxDailyCommentRewardCount: 5,
+                      timezone: "Asia/Seoul",
+                    },
+                  },
+                },
+              },
+            },
+          },
+        },
+      },
+      "/api/rank/me": {
+        get: {
+          tags: ["User"],
+          operationId: "getMyRank",
+          summary: "내 랭크·티어·연속 학습일 및 오늘의 5문제 진행도 조회",
+          description:
+            "선택 인증(`Authorization: Bearer <Supabase JWT>` 또는 `?userKey=...` 쿼리 파라미터)으로 사용자의 현재 순위, 티어, 누적 점수, 연속 학습일, 오늘의 5문제 달성 여부를 조회합니다. (`/api/rank` 경로도 동일하게 동작)",
+          parameters: [
+            {
+              name: "userKey",
+              in: "query",
+              required: false,
+              description: "비로그인 사용자 키 (Bearer JWT 전달 시 토큰 sub 우선 사용)",
+              schema: { type: "string", example: "web-user-1024" },
+            },
+          ],
+          responses: {
+            200: {
+              description: "내 랭크 조회 성공",
+              content: {
+                "application/json": {
+                  example: {
+                    ok: true,
+                    userKey: "web-user-1024",
+                    rank: {
+                      position: 3,
+                      totalUsers: 25,
+                      displayName: "학습자 #1024",
+                      totalPoints: 2340,
+                      tier: {
+                        key: "silver",
+                        label: "실버",
+                        minPoints: 1500,
+                        maxPoints: 4999,
+                        progressPercent: 24,
+                        nextTier: { key: "gold", label: "골드", minPoints: 5000, pointsNeeded: 2660 },
+                      },
+                      currentStreak: 4,
+                      longestStreak: 7,
+                      totalAnswered: 25,
+                      totalCorrect: 20,
+                      accuracyRate: 80,
+                      today: {
+                        date: "2026-12-20",
+                        answeredCount: 5,
+                        correctCount: 4,
+                        goalCount: 5,
+                        goalCompleted: true,
+                        basePoints: 85,
+                        bonusPoints: 70,
+                      },
+                    },
+                  },
+                },
+              },
+            },
+            400: {
+              description: "userKey 또는 인증 토큰 누락",
+              content: {
+                "application/json": {
+                  schema: { $ref: "#/components/schemas/ErrorResponse" },
+                },
+              },
+            },
+            401: {
+              description: "유효하지 않은 인증 토큰",
+              content: {
+                "application/json": {
+                  schema: { $ref: "#/components/schemas/ErrorResponse" },
+                },
+              },
+            },
+          },
+        },
+      },
+      "/api/rank/leaderboard": {
+        get: {
+          tags: ["User"],
+          operationId: "getRankLeaderboard",
+          summary: "전체 랭킹 보드 조회",
+          description:
+            "누적 점수 기준 상위 사용자 목록과 티어, 연속 학습일, 정답률을 반환합니다. 인증 토큰 또는 `userKey`를 전달하면 `myRank`도 함께 반환합니다. (`/api/leaderboard` 경로도 동일하게 동작)",
+          parameters: [
+            {
+              name: "limit",
+              in: "query",
+              required: false,
+              description: "조회할 상위 인원 수 (기본 20, 최대 100)",
+              schema: { type: "integer", minimum: 1, maximum: 100, default: 20 },
+            },
+            {
+              name: "userKey",
+              in: "query",
+              required: false,
+              description: "내 순위(`myRank`)를 함께 조회할 사용자 키 (선택)",
+              schema: { type: "string" },
+            },
+          ],
+          responses: {
+            200: {
+              description: "랭킹 보드 조회 성공",
+              content: {
+                "application/json": {
+                  example: {
+                    ok: true,
+                    totalUsers: 25,
+                    leaderboard: [
+                      {
+                        position: 1,
+                        userKey: "user-a",
+                        displayName: "al***@example.com",
+                        totalPoints: 14160,
+                        tier: { key: "platinum", label: "플래티넘", minPoints: 12000, maxPoints: 23999, progressPercent: 18 },
+                        currentStreak: 9,
+                        longestStreak: 12,
+                        totalAnswered: 90,
+                        totalCorrect: 78,
+                        accuracyRate: 86.7,
+                      },
+                    ],
+                    myRank: null,
+                  },
                 },
               },
             },
