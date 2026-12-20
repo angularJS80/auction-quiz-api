@@ -951,6 +951,7 @@ export function getOpenApiSpec(serverOrigin = "") {
                     cronSchedule: "0 * * * *",
                     config: {
                       enabled: true,
+                      intervalMinutes: 360,
                       intervalHours: 6,
                       count: 5,
                       category: "essential",
@@ -997,11 +998,18 @@ export function getOpenApiSpec(serverOrigin = "") {
                       description: "자동 등록 모드 ON(true) / OFF(false)",
                       example: true,
                     },
+                    intervalMinutes: {
+                      type: "integer",
+                      minimum: 1,
+                      maximum: 10080,
+                      description: "실행 주기 (분 단위, 1~10080분, 예: 10이면 10분마다 실행)",
+                      example: 360,
+                    },
                     intervalHours: {
                       type: "integer",
                       minimum: 1,
                       maximum: 168,
-                      description: "실행 주기 (시간 단위, 1~168시간, 예: 6이면 6시간마다 실행)",
+                      description: "실행 주기 (시간 단위, 선택적 호환)",
                       example: 6,
                     },
                     count: {
@@ -1049,6 +1057,7 @@ export function getOpenApiSpec(serverOrigin = "") {
                     cronSchedule: "0 * * * *",
                     config: {
                       enabled: true,
+                      intervalMinutes: 360,
                       intervalHours: 6,
                       count: 5,
                       category: "essential",
