@@ -330,7 +330,7 @@ export async function getQuestionsFromDb(db, options = {}) {
     sql += " WHERE category = ?1";
     bindings.push(category);
   }
-  sql += " ORDER BY no ASC";
+  sql += " ORDER BY no ASC, id ASC";
 
   const [qRes, rRes, fRes] = await Promise.all([
     bindings.length > 0 ? db.prepare(sql).bind(...bindings).all() : db.prepare(sql).all(),
