@@ -4,9 +4,20 @@
  * so both `/openapi.json` and `/docs` stay in sync for frontend developers.
  */
 
-export const API_VERSION = "1.31.0";
+export const API_VERSION = "1.32.0";
 
 export const API_CHANGELOG = [
+  {
+    version: "1.32.0",
+    date: "2026-12-21",
+    summary: "사용자 닉네임 등록·중복 검사·소셜 로그인 자동 연동 및 전 화면 닉네임 표시 지원",
+    changes: [
+      "GET /api/nicknames/check 엔드포인트 추가 (가입 및 닉네임 변경 시 실시간 유효성·중복 검사 지원)",
+      "GET /api/profile 및 PUT/POST/PATCH /api/profile/nickname 엔드포인트 추가 (로그인 사용자 닉네임 조회 및 중복 확인 후 저장)",
+      "GET /api/me 호출 시 소셜 로그인 기본 닉네임이 중복되지 않으면 자동 등록(AUTO_ASSIGNED)하고, 중복/불가 시 CONFLICT(needsNickname: true)로 변경 유도, 기본 닉네임이 없으면 REQUIRED(needsNickname: true) 반환",
+      "랭킹 보드, 내 랭크, 문항별 질문·의견(댓글) 응답에 등록된 nickname을 우선 표시하도록 개선",
+    ],
+  },
   {
     version: "1.31.0",
     date: "2026-12-21",
@@ -381,9 +392,9 @@ export function getOpenApiSpec(serverOrigin = "") {
         get: {
           tags: ["User"],
           operationId: "getCurrentUser",
-          summary: "현재 로그인 사용자(JWT sub) 및 관리자 여부 확인",
+          summary: "현재 로그인 사용자(JWT sub), 닉네임 설정 상태 및 관리자 여부 확인",
           description:
-            "`Authorization: Bearer <Supabase JWT>` 헤더를 검증·파싱하여 사용자의 `sub`(고유 ID), `email`, 그리고 관리자 여부(`isAdmin`)를 반환합니다. 프론트엔드에서 관리자 메뉴 노출 여부를 판단할 때 사용할 수 있습니다.",
+            "`Authorization: Bearer <Supabase JWT>` 헤더를 검증·파싱하여 사용자의 `sub`, `email`, `nickname`, `needsNickname`, `nicknameStatus`, `isAdmin`을 반환합니다. 소셜 로그인 사용자에게 기본 닉네임이 있고 중복되지 않으면 자동으로 `nickname`을 등록(`AUTO_ASSIGNED`)하고, 이미 사용 중이거나 유효하지 않으면 `needsNickname: true`와 `nicknameStatus: 'CONFLICT'`를 반환해 변경을 유도합니다. 닉네임이 없는 가입자도 `needsNickname: true`, `nicknameStatus: 'REQUIRED'`를 반환합니다.",
           responses: {
             200: {
               description: "사용자 상태 조회 성공 (비로그인 시 authenticated: false 반환)",
@@ -396,6 +407,14 @@ export function getOpenApiSpec(serverOrigin = "") {
                     sub: "ee449ea3-1621-440e-b9df-05f8a213ef02",
                     userKey: "ee449ea3-1621-440e-b9df-05f8a213ef02",
                     email: "admin@example.com",
+                    provider: "google",
+                    nickname: "경매고수",
+                    displayName: "경매고수",
+                    needsNickname: false,
+                    nicknameStatus: "SET",
+                    autoAssignedNickname: false,
+                    suggestedNickname: null,
+                    nicknameMessage: null,
                     isAdmin: true,
                     role: "admin",
                   },
@@ -404,6 +423,151 @@ export function getOpenApiSpec(serverOrigin = "") {
             },
             401: {
               description: "전달된 JWT 토큰이 유효하지 않거나 만료됨",
+              content: {
+                "application/json": {
+                  schema: { $ref: "#/components/schemas/ErrorResponse" },
+                },
+              },
+            },
+          },
+        },
+      },
+      "/api/nicknames/check": {
+        get: {
+          tags: ["User"],
+          operationId: "checkNicknameAvailability",
+          summary: "닉네임 유효성 및 중복 여부 검사",
+          description:
+            "회원가입 또는 소셜 로그인 후 닉네임 입력 화면에서 사용할 닉네임의 형식(2~20자, 이메일 형식 제외)과 중복 여부를 검사합니다. 로그인 토큰이 함께 전달된 경우 본인이 현재 사용 중인 닉네임은 `available: true, isMine: true`로 응답합니다.",
+          parameters: [
+            {
+              name: "nickname",
+              in: "query",
+              required: true,
+              description: "중복 검사할 닉네임 (2~20자)",
+              schema: { type: "string", example: "경매왕123" },
+            },
+          ],
+          responses: {
+            200: {
+              description: "닉네임 검사 결과 반환",
+              content: {
+                "application/json": {
+                  example: {
+                    ok: true,
+                    nickname: "경매왕123",
+                    normalized: "경매왕123",
+                    valid: true,
+                    available: true,
+                    isMine: false,
+                    reason: null,
+                    message: "사용 가능한 닉네임입니다.",
+                  },
+                },
+              },
+            },
+          },
+        },
+      },
+      "/api/profile": {
+        get: {
+          tags: ["User"],
+          operationId: "getUserProfile",
+          summary: "로그인 사용자 프로필 및 닉네임 상태 조회",
+          description:
+            "로그인 사용자의 프로필과 닉네임 설정 필요 여부(`needsNickname`, `nicknameStatus`)를 조회합니다. 소셜 기본 닉네임이 중복되지 않으면 자동 반영됩니다.",
+          responses: {
+            200: {
+              description: "프로필 조회 성공",
+              content: {
+                "application/json": {
+                  example: {
+                    ok: true,
+                    userKey: "ee449ea3-1621-440e-b9df-05f8a213ef02",
+                    nickname: null,
+                    needsNickname: true,
+                    nicknameStatus: "CONFLICT",
+                    autoAssignedNickname: false,
+                    suggestedNickname: "홍길동",
+                    nicknameMessage: "소셜 계정의 기본 닉네임('홍길동')이 이미 사용 중입니다. 새 닉네임을 입력해 주세요.",
+                    email: "user@example.com",
+                    provider: "kakao",
+                  },
+                },
+              },
+            },
+            401: {
+              description: "로그인 인증 필요",
+              content: {
+                "application/json": {
+                  schema: { $ref: "#/components/schemas/ErrorResponse" },
+                },
+              },
+            },
+          },
+        },
+      },
+      "/api/profile/nickname": {
+        put: {
+          tags: ["User"],
+          operationId: "updateUserNickname",
+          summary: "닉네임 등록 및 변경 (중복 검사 포함)",
+          description:
+            "로그인 사용자의 닉네임을 유효성 검증 및 중복 검사 후 저장합니다. 저장 시 랭킹 보드(`user_ranks`)와 작성 댓글(`question_comments`)의 표시 이름도 함께 갱신됩니다. (POST/PATCH 메서드도 동일 지원)",
+          requestBody: {
+            required: true,
+            content: {
+              "application/json": {
+                schema: {
+                  type: "object",
+                  required: ["nickname"],
+                  properties: {
+                    nickname: {
+                      type: "string",
+                      minLength: 2,
+                      maxLength: 20,
+                      description: "등록 또는 변경할 닉네임 (2~20자, @ 불가)",
+                      example: "낙찰마스터",
+                    },
+                  },
+                },
+              },
+            },
+          },
+          responses: {
+            200: {
+              description: "닉네임 저장 성공",
+              content: {
+                "application/json": {
+                  example: {
+                    ok: true,
+                    userKey: "ee449ea3-1621-440e-b9df-05f8a213ef02",
+                    nickname: "낙찰마스터",
+                    needsNickname: false,
+                    nicknameStatus: "SET",
+                    message: "닉네임이 저장되었습니다.",
+                  },
+                },
+              },
+            },
+            400: {
+              description: "유효하지 않은 닉네임 형식",
+              content: {
+                "application/json": {
+                  schema: { $ref: "#/components/schemas/ErrorResponse" },
+                },
+              },
+            },
+            401: {
+              description: "로그인 인증 필요",
+              content: {
+                "application/json": {
+                  schema: { $ref: "#/components/schemas/ErrorResponse" },
+                },
+              },
+            },
+            409: {
+              description: "이미 다른 사용자가 사용 중인 닉네임",
               content: {
                 "application/json": {
                   schema: { $ref: "#/components/schemas/ErrorResponse" },
@@ -3062,6 +3226,19 @@ export function getOpenApiSpec(serverOrigin = "") {
             sub: { type: ["string", "null"], description: "JWT sub 클레임 (Supabase 사용자 UUID)", example: "ee449ea3-1621-440e-b9df-05f8a213ef02" },
             userKey: { type: ["string", "null"], description: "DB 기록용 사용자 키", example: "ee449ea3-1621-440e-b9df-05f8a213ef02" },
             email: { type: ["string", "null"], description: "사용자 이메일", example: "admin@example.com" },
+            provider: { type: ["string", "null"], description: "인증 공급자 (email, google, kakao 등)", example: "google" },
+            nickname: { type: ["string", "null"], description: "등록된 앱 닉네임 (미설정 시 null)", example: "경매고수" },
+            displayName: { type: ["string", "null"], description: "화면 표시용 닉네임", example: "경매고수" },
+            needsNickname: { type: "boolean", description: "닉네임 입력 또는 변경 필요 여부 (true면 닉네임 입력/변경 화면 유도)", example: false },
+            nicknameStatus: {
+              type: "string",
+              enum: ["SET", "AUTO_ASSIGNED", "CONFLICT", "INVALID_SUGGESTION", "REQUIRED", "GUEST"],
+              description: "닉네임 상태 (SET: 기존 설정됨, AUTO_ASSIGNED: 소셜 닉네임 자동 적용됨, CONFLICT: 소셜 닉네임 중복으로 변경 필요, INVALID_SUGGESTION: 소셜 닉네임 형식 불가, REQUIRED: 닉네임 없음 입력 필요)",
+              example: "SET",
+            },
+            autoAssignedNickname: { type: "boolean", description: "이번 조회에서 소셜 기본 닉네임이 자동 등록되었는지 여부", example: false },
+            suggestedNickname: { type: ["string", "null"], description: "소셜 로그인에서 감지된 기본 닉네임 후보", example: "홍길동" },
+            nicknameMessage: { type: ["string", "null"], description: "닉네임 설정/변경 안내 메시지", example: null },
             isAdmin: { type: "boolean", description: "관리자 계정(sub) 여부", example: true },
             role: { type: "string", enum: ["admin", "user", "guest"], example: "admin" },
           },

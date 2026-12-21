@@ -164,6 +164,23 @@ CREATE TABLE IF NOT EXISTS user_daily_progress (
   PRIMARY KEY (user_key, activity_date)
 )`;
 
+export const USER_PROFILES_TABLE_SQL = `
+CREATE TABLE IF NOT EXISTS user_profiles (
+  user_key TEXT PRIMARY KEY,
+  nickname TEXT,
+  nickname_normalized TEXT,
+  email TEXT,
+  provider TEXT,
+  needs_nickname_setup INTEGER NOT NULL DEFAULT 1,
+  created_at TEXT NOT NULL DEFAULT (datetime('now')),
+  updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+)`;
+
+export const USER_PROFILES_NICKNAME_UNIQUE_INDEX_SQL = `
+CREATE UNIQUE INDEX IF NOT EXISTS idx_user_profiles_nickname_unique
+ON user_profiles (nickname_normalized)
+WHERE nickname_normalized IS NOT NULL`;
+
 let schemaInitPromise = null;
 
 async function migrateUserDailyProgressColumnsIfNeeded(db) {
@@ -254,6 +271,8 @@ export async function ensureQuestionsSchema(db, options = {}) {
         db.prepare(USER_RANKS_TABLE_SQL),
         db.prepare(USER_RANKS_POINTS_INDEX_SQL),
         db.prepare(USER_DAILY_PROGRESS_TABLE_SQL),
+        db.prepare(USER_PROFILES_TABLE_SQL),
+        db.prepare(USER_PROFILES_NICKNAME_UNIQUE_INDEX_SQL),
       ]);
       await migrateQuestionsColumnsIfNeeded(db);
       await migrateSubmissionsColumnsIfNeeded(db);
@@ -1582,10 +1601,12 @@ export async function getCommentsForQuestionFromDb(db, questionId) {
 
   const res = await db
     .prepare(
-      `SELECT id, question_id, user_key, author_name, content, parent_id, created_at
-       FROM question_comments
-       WHERE question_id = ?1
-       ORDER BY created_at ASC, id ASC`
+      `SELECT qc.id, qc.question_id, qc.user_key, qc.author_name, qc.content, qc.parent_id, qc.created_at,
+              up.nickname AS profile_nickname
+       FROM question_comments qc
+       LEFT JOIN user_profiles up ON up.user_key = qc.user_key
+       WHERE qc.question_id = ?1
+       ORDER BY qc.created_at ASC, qc.id ASC`
     )
     .bind(trimmedQId)
     .all();
@@ -1595,11 +1616,16 @@ export async function getCommentsForQuestionFromDb(db, questionId) {
   const rootComments = [];
 
   for (const r of rawRows) {
+    const profileNickname = r.profile_nickname ? String(r.profile_nickname).trim() : null;
+    const rawAuthor = r.author_name ? String(r.author_name).trim() : null;
+    const displayAuthor =
+      profileNickname || (rawAuthor ? maskDisplayName(rawAuthor, r.user_key) : null);
     const item = {
       id: Number(r.id),
       questionId: String(r.question_id),
       userKey: String(r.user_key),
-      authorName: r.author_name ? String(r.author_name) : null,
+      nickname: profileNickname,
+      authorName: displayAuthor,
       content: String(r.content),
       parentId: r.parent_id !== null && r.parent_id !== undefined ? Number(r.parent_id) : null,
       createdAt: String(r.created_at),
@@ -1627,7 +1653,7 @@ export async function addCommentToDb(db, questionId, userKey, content, options =
   const parentId = options.parentId !== undefined && options.parentId !== null && String(options.parentId).trim() !== ""
     ? Number(options.parentId)
     : null;
-  const authorName = options.authorName ? String(options.authorName).trim() : null;
+  const fallbackAuthorName = options.authorName ? String(options.authorName).trim() : null;
 
   if (!trimmedQId || !trimmedUser || !text) {
     const err = new Error("questionId, userKey, content 값이 필요합니다.");
@@ -1651,6 +1677,13 @@ export async function addCommentToDb(db, questionId, userKey, content, options =
     }
   }
 
+  const profileRow = await db
+    .prepare("SELECT nickname FROM user_profiles WHERE user_key = ?1 LIMIT 1")
+    .bind(trimmedUser)
+    .first();
+  const profileNickname = profileRow?.nickname ? String(profileRow.nickname).trim() : null;
+  const authorName = profileNickname || fallbackAuthorName;
+
   const res = await db
     .prepare(
       `INSERT INTO question_comments (question_id, user_key, author_name, content, parent_id, created_at)
@@ -1665,11 +1698,14 @@ export async function addCommentToDb(db, questionId, userKey, content, options =
     .bind(newId)
     .first();
 
+  const rawCreatedAuthor = created.author_name ? String(created.author_name).trim() : null;
   return {
     id: Number(created.id),
     questionId: String(created.question_id),
     userKey: String(created.user_key),
-    authorName: created.author_name ? String(created.author_name) : null,
+    nickname: profileNickname,
+    authorName:
+      profileNickname || (rawCreatedAuthor ? maskDisplayName(rawCreatedAuthor, created.user_key) : null),
     content: String(created.content),
     parentId: created.parent_id !== null ? Number(created.parent_id) : null,
     createdAt: String(created.created_at),
@@ -2360,6 +2396,412 @@ function maskDisplayName(displayName, userKey) {
   return `학습자 #${suffix}`;
 }
 
+const RESERVED_NICKNAMES = new Set([
+  "admin",
+  "administrator",
+  "system",
+  "root",
+  "관리자",
+  "운영자",
+  "시스템",
+]);
+
+export function validateNicknameValue(rawNickname, { isAdmin = false } = {}) {
+  const cleaned = String(rawNickname ?? "").trim().replace(/\s+/g, " ");
+  if (!cleaned) {
+    return {
+      valid: false,
+      nickname: "",
+      normalized: null,
+      reason: "EMPTY",
+      message: "닉네임을 입력해 주세요.",
+    };
+  }
+  if (cleaned.includes("@")) {
+    return {
+      valid: false,
+      nickname: cleaned,
+      normalized: null,
+      reason: "EMAIL_NOT_ALLOWED",
+      message: "이메일 형식(@)은 닉네임으로 사용할 수 없습니다.",
+    };
+  }
+  if (cleaned.length < 2 || cleaned.length > 20) {
+    return {
+      valid: false,
+      nickname: cleaned,
+      normalized: null,
+      reason: "LENGTH",
+      message: "닉네임은 2자 이상 20자 이하로 입력해 주세요.",
+    };
+  }
+  if (!/^[가-힣ㄱ-ㅎㅏ-ㅣa-zA-Z0-9._\-\s]+$/.test(cleaned)) {
+    return {
+      valid: false,
+      nickname: cleaned,
+      normalized: null,
+      reason: "INVALID_CHARS",
+      message: "닉네임은 한글, 영문, 숫자, 공백, '.', '_', '-'만 사용할 수 있습니다.",
+    };
+  }
+  const normalized = cleaned.toLowerCase();
+  if (!isAdmin && RESERVED_NICKNAMES.has(normalized)) {
+    return {
+      valid: false,
+      nickname: cleaned,
+      normalized,
+      reason: "RESERVED",
+      message: "사용할 수 없는 예약된 닉네임입니다.",
+    };
+  }
+  return {
+    valid: true,
+    nickname: cleaned,
+    normalized,
+    reason: null,
+    message: null,
+  };
+}
+
+export async function checkNicknameAvailabilityInDb(
+  db,
+  rawNickname,
+  { excludeUserKey = "", isAdmin = false } = {}
+) {
+  await ensureQuestionsSchema(db);
+  const validation = validateNicknameValue(rawNickname, { isAdmin });
+  if (!validation.valid) {
+    return {
+      nickname: validation.nickname,
+      normalized: null,
+      valid: false,
+      available: false,
+      isMine: false,
+      reason: validation.reason,
+      message: validation.message,
+    };
+  }
+
+  const existing = await db
+    .prepare("SELECT user_key, nickname FROM user_profiles WHERE nickname_normalized = ?1 LIMIT 1")
+    .bind(validation.normalized)
+    .first();
+
+  const trimmedExclude = String(excludeUserKey ?? "").trim();
+  if (existing) {
+    const isMine = Boolean(trimmedExclude && String(existing.user_key) === trimmedExclude);
+    if (isMine) {
+      return {
+        nickname: validation.nickname,
+        normalized: validation.normalized,
+        valid: true,
+        available: true,
+        isMine: true,
+        reason: null,
+        message: "현재 사용 중인 본인의 닉네임입니다.",
+      };
+    }
+    return {
+      nickname: validation.nickname,
+      normalized: validation.normalized,
+      valid: true,
+      available: false,
+      isMine: false,
+      reason: "DUPLICATE",
+      message: "이미 사용 중인 닉네임입니다. 다른 닉네임을 입력해 주세요.",
+    };
+  }
+
+  return {
+    nickname: validation.nickname,
+    normalized: validation.normalized,
+    valid: true,
+    available: true,
+    isMine: false,
+    reason: null,
+    message: "사용 가능한 닉네임입니다.",
+  };
+}
+
+export async function getUserProfileFromDb(db, userKey) {
+  await ensureQuestionsSchema(db);
+  const trimmedUser = String(userKey ?? "").trim();
+  if (!trimmedUser) return null;
+
+  const row = await db
+    .prepare(
+      `SELECT user_key, nickname, nickname_normalized, email, provider, needs_nickname_setup, created_at, updated_at
+       FROM user_profiles
+       WHERE user_key = ?1
+       LIMIT 1`
+    )
+    .bind(trimmedUser)
+    .first();
+
+  if (!row) return null;
+  return {
+    userKey: String(row.user_key),
+    nickname: row.nickname ? String(row.nickname).trim() : null,
+    email: row.email ? String(row.email) : null,
+    provider: row.provider ? String(row.provider) : null,
+    needsNickname: !row.nickname || !String(row.nickname).trim() || Boolean(row.needs_nickname_setup),
+    createdAt: row.created_at || null,
+    updatedAt: row.updated_at || null,
+  };
+}
+
+export async function syncUserProfileAndResolveNicknameInDb(
+  db,
+  {
+    userKey,
+    email = null,
+    provider = null,
+    socialNicknameCandidate = null,
+    isAdmin = false,
+  }
+) {
+  await ensureQuestionsSchema(db);
+  const trimmedUser = String(userKey ?? "").trim();
+  if (!trimmedUser) {
+    return null;
+  }
+
+  const cleanEmail = email ? String(email).trim() : null;
+  const cleanProvider = provider ? String(provider).trim() : null;
+  const existing = await getUserProfileFromDb(db, trimmedUser);
+
+  if (existing && existing.nickname) {
+    if ((cleanEmail && cleanEmail !== existing.email) || (cleanProvider && cleanProvider !== existing.provider)) {
+      try {
+        await db
+          .prepare(
+            `UPDATE user_profiles
+             SET email = COALESCE(?1, email),
+                 provider = COALESCE(?2, provider),
+                 needs_nickname_setup = 0,
+                 updated_at = datetime('now')
+             WHERE user_key = ?3`
+          )
+          .bind(cleanEmail, cleanProvider, trimmedUser)
+          .run();
+      } catch {
+        // ignore optional metadata refresh errors
+      }
+    }
+    return {
+      userKey: trimmedUser,
+      nickname: existing.nickname,
+      needsNickname: false,
+      nicknameStatus: "SET",
+      autoAssignedNickname: false,
+      suggestedNickname: null,
+      nicknameMessage: null,
+      email: cleanEmail || existing.email || null,
+      provider: cleanProvider || existing.provider || null,
+      createdAt: existing.createdAt,
+      updatedAt: existing.updatedAt,
+    };
+  }
+
+  await db
+    .prepare(
+      `INSERT INTO user_profiles (user_key, email, provider, needs_nickname_setup, created_at, updated_at)
+       VALUES (?1, ?2, ?3, 1, datetime('now'), datetime('now'))
+       ON CONFLICT(user_key) DO UPDATE SET
+         email = COALESCE(excluded.email, user_profiles.email),
+         provider = COALESCE(excluded.provider, user_profiles.provider),
+         updated_at = datetime('now')`
+    )
+    .bind(trimmedUser, cleanEmail, cleanProvider)
+    .run();
+
+  const candidate = socialNicknameCandidate ? String(socialNicknameCandidate).trim() : "";
+  if (candidate) {
+    const check = await checkNicknameAvailabilityInDb(db, candidate, {
+      excludeUserKey: trimmedUser,
+      isAdmin,
+    });
+    if (check.valid && check.available) {
+      try {
+        await db
+          .prepare(
+            `UPDATE user_profiles
+             SET nickname = ?1,
+                 nickname_normalized = ?2,
+                 needs_nickname_setup = 0,
+                 updated_at = datetime('now')
+             WHERE user_key = ?3 AND (nickname IS NULL OR TRIM(nickname) = '')`
+          )
+          .bind(check.nickname, check.normalized, trimmedUser)
+          .run();
+
+        try {
+          await db
+            .prepare(
+              `UPDATE user_ranks SET display_name = ?1, updated_at = datetime('now') WHERE user_key = ?2`
+            )
+            .bind(check.nickname, trimmedUser)
+            .run();
+        } catch {
+          // ignore if user_ranks row does not exist
+        }
+
+        try {
+          await db
+            .prepare(`UPDATE question_comments SET author_name = ?1 WHERE user_key = ?2`)
+            .bind(check.nickname, trimmedUser)
+            .run();
+        } catch {
+          // ignore comment propagation failure
+        }
+
+        const saved = await getUserProfileFromDb(db, trimmedUser);
+        return {
+          userKey: trimmedUser,
+          nickname: saved?.nickname || check.nickname,
+          needsNickname: false,
+          nicknameStatus: "AUTO_ASSIGNED",
+          autoAssignedNickname: true,
+          suggestedNickname: check.nickname,
+          nicknameMessage: "소셜 계정의 기본 닉네임이 중복되지 않아 자동으로 설정되었습니다.",
+          email: cleanEmail || saved?.email || null,
+          provider: cleanProvider || saved?.provider || null,
+          createdAt: saved?.createdAt || null,
+          updatedAt: saved?.updatedAt || null,
+        };
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        if (!/UNIQUE/i.test(msg)) {
+          throw err;
+        }
+        // Race condition fallback -> CONFLICT below
+      }
+    }
+
+    const latest = await getUserProfileFromDb(db, trimmedUser);
+    return {
+      userKey: trimmedUser,
+      nickname: null,
+      needsNickname: true,
+      nicknameStatus: check.valid ? "CONFLICT" : "INVALID_SUGGESTION",
+      autoAssignedNickname: false,
+      suggestedNickname: candidate,
+      nicknameMessage: check.valid
+        ? `소셜 계정의 기본 닉네임('${check.nickname}')이 이미 사용 중입니다. 새 닉네임을 입력해 주세요.`
+        : `소셜 계정의 기본 닉네임('${candidate}')을 사용할 수 없습니다(${check.message}). 새 닉네임을 입력해 주세요.`,
+      email: cleanEmail || latest?.email || null,
+      provider: cleanProvider || latest?.provider || null,
+      createdAt: latest?.createdAt || null,
+      updatedAt: latest?.updatedAt || null,
+    };
+  }
+
+  const latest = await getUserProfileFromDb(db, trimmedUser);
+  return {
+    userKey: trimmedUser,
+    nickname: null,
+    needsNickname: true,
+    nicknameStatus: "REQUIRED",
+    autoAssignedNickname: false,
+    suggestedNickname: null,
+    nicknameMessage: "서비스에서 사용할 닉네임을 중복 검사 후 입력해 주세요.",
+    email: cleanEmail || latest?.email || null,
+    provider: cleanProvider || latest?.provider || null,
+    createdAt: latest?.createdAt || null,
+    updatedAt: latest?.updatedAt || null,
+  };
+}
+
+export async function updateUserNicknameInDb(
+  db,
+  { userKey, nickname, email = null, provider = null, isAdmin = false }
+) {
+  await ensureQuestionsSchema(db);
+  const trimmedUser = String(userKey ?? "").trim();
+  if (!trimmedUser) {
+    const err = new Error("사용자 인증 정보(userKey)가 필요합니다.");
+    err.status = 401;
+    throw err;
+  }
+
+  const check = await checkNicknameAvailabilityInDb(db, nickname, {
+    excludeUserKey: trimmedUser,
+    isAdmin,
+  });
+  if (!check.valid) {
+    const err = new Error(check.message);
+    err.status = 400;
+    err.code = check.reason;
+    throw err;
+  }
+  if (!check.available) {
+    const err = new Error(check.message);
+    err.status = 409;
+    err.code = check.reason || "DUPLICATE";
+    throw err;
+  }
+
+  const cleanEmail = email ? String(email).trim() : null;
+  const cleanProvider = provider ? String(provider).trim() : null;
+
+  try {
+    await db
+      .prepare(
+        `INSERT INTO user_profiles (
+           user_key, nickname, nickname_normalized, email, provider, needs_nickname_setup, created_at, updated_at
+         ) VALUES (?1, ?2, ?3, ?4, ?5, 0, datetime('now'), datetime('now'))
+         ON CONFLICT(user_key) DO UPDATE SET
+           nickname = excluded.nickname,
+           nickname_normalized = excluded.nickname_normalized,
+           email = COALESCE(excluded.email, user_profiles.email),
+           provider = COALESCE(excluded.provider, user_profiles.provider),
+           needs_nickname_setup = 0,
+           updated_at = datetime('now')`
+      )
+      .bind(trimmedUser, check.nickname, check.normalized, cleanEmail, cleanProvider)
+      .run();
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    if (/UNIQUE/i.test(msg)) {
+      const conflictErr = new Error("이미 사용 중인 닉네임입니다. 다른 닉네임을 입력해 주세요.");
+      conflictErr.status = 409;
+      conflictErr.code = "DUPLICATE";
+      throw conflictErr;
+    }
+    throw err;
+  }
+
+  try {
+    await db
+      .prepare(
+        `UPDATE user_ranks SET display_name = ?1, updated_at = datetime('now') WHERE user_key = ?2`
+      )
+      .bind(check.nickname, trimmedUser)
+      .run();
+  } catch {
+    // ignore rank display_name sync failure
+  }
+  try {
+    await db
+      .prepare(`UPDATE question_comments SET author_name = ?1 WHERE user_key = ?2`)
+      .bind(check.nickname, trimmedUser)
+      .run();
+  } catch {
+    // ignore comment author_name sync failure
+  }
+
+  const saved = await getUserProfileFromDb(db, trimmedUser);
+  return {
+    userKey: trimmedUser,
+    nickname: saved?.nickname || check.nickname,
+    needsNickname: false,
+    nicknameStatus: "SET",
+    email: saved?.email || cleanEmail || null,
+    provider: saved?.provider || cleanProvider || null,
+    updatedAt: saved?.updatedAt || null,
+  };
+}
+
 export function resolveRankTier(points) {
   const safePoints = Math.max(0, Number(points) || 0);
   let tierIndex = 0;
@@ -2437,7 +2879,7 @@ export async function recordRankActivityInDb(
   const yesterdayStr = getPreviousDateString(todayStr);
   const cleanDisplayName = displayName ? String(displayName).trim().slice(0, 80) : null;
 
-  const [existingRank, existingDaily] = await Promise.all([
+  const [existingRank, existingDaily, existingProfile] = await Promise.all([
     db
       .prepare(
         `SELECT user_key, display_name, total_points, current_streak, longest_streak,
@@ -2453,7 +2895,12 @@ export async function recordRankActivityInDb(
       )
       .bind(trimmedUser, todayStr)
       .first(),
+    db
+      .prepare("SELECT nickname FROM user_profiles WHERE user_key = ?1 LIMIT 1")
+      .bind(trimmedUser)
+      .first(),
   ]);
+  const profileNickname = existingProfile?.nickname ? String(existingProfile.nickname).trim() : null;
 
   const prevPoints = Number(existingRank?.total_points ?? 0);
   const previousTier = resolveRankTier(prevPoints);
@@ -2509,7 +2956,7 @@ export async function recordRankActivityInDb(
   const nextDailyBonus = prevDailyBonus + bonusPoints;
   const nextTotalAnswered = prevTotalAnswered + safeAnswered;
   const nextTotalCorrect = prevTotalCorrect + safeCorrect;
-  const nextDisplayName = cleanDisplayName || existingRank?.display_name || null;
+  const nextDisplayName = profileNickname || cleanDisplayName || existingRank?.display_name || null;
   const currentTier = resolveRankTier(nextTotalPoints);
   const promoted = currentTier.minPoints > previousTier.minPoints;
 
@@ -2607,7 +3054,7 @@ export async function getUserRankFromDb(db, userKey, nowMs = Date.now()) {
   const trimmedUser = String(userKey ?? "").trim();
   const todayStr = getKstDateString(nowMs);
 
-  const [row, dailyRow, totalRow] = await Promise.all([
+  const [row, dailyRow, totalRow, profileRow] = await Promise.all([
     db
       .prepare(
         `SELECT user_key, display_name, total_points, current_streak, longest_streak,
@@ -2624,6 +3071,10 @@ export async function getUserRankFromDb(db, userKey, nowMs = Date.now()) {
       .bind(trimmedUser, todayStr)
       .first(),
     db.prepare("SELECT COUNT(*) AS cnt FROM user_ranks").first(),
+    db
+      .prepare("SELECT nickname FROM user_profiles WHERE user_key = ?1 LIMIT 1")
+      .bind(trimmedUser)
+      .first(),
   ]);
 
   const totalUsers = Number(totalRow?.cnt ?? 0);
@@ -2644,11 +3095,14 @@ export async function getUserRankFromDb(db, userKey, nowMs = Date.now()) {
     position = pos.position;
   }
 
+  const profileNickname = profileRow?.nickname ? String(profileRow.nickname).trim() : null;
+
   return {
     position,
     totalUsers,
     userKey: trimmedUser,
-    displayName: maskDisplayName(row?.display_name, trimmedUser),
+    nickname: profileNickname,
+    displayName: profileNickname || maskDisplayName(row?.display_name, trimmedUser),
     totalPoints,
     tier: resolveRankTier(totalPoints),
     currentStreak,
@@ -2685,7 +3139,7 @@ export async function recordCommentRankPointsInDb(
   const todayStr = getKstDateString(nowMs);
   const cleanDisplayName = displayName ? String(displayName).trim().slice(0, 80) : null;
 
-  const [existingRank, existingDaily] = await Promise.all([
+  const [existingRank, existingDaily, existingProfile] = await Promise.all([
     db
       .prepare(
         `SELECT user_key, display_name, total_points, current_streak, longest_streak,
@@ -2701,7 +3155,12 @@ export async function recordCommentRankPointsInDb(
       )
       .bind(trimmedUser, todayStr)
       .first(),
+    db
+      .prepare("SELECT nickname FROM user_profiles WHERE user_key = ?1 LIMIT 1")
+      .bind(trimmedUser)
+      .first(),
   ]);
+  const profileNickname = existingProfile?.nickname ? String(existingProfile.nickname).trim() : null;
 
   const prevPoints = Number(existingRank?.total_points ?? 0);
   const previousTier = resolveRankTier(prevPoints);
@@ -2716,7 +3175,7 @@ export async function recordCommentRankPointsInDb(
   const nextDailyCommentCount = prevDailyCommentCount + 1;
   const nextDailyCommentPoints = prevDailyCommentPoints + commentPointsAwarded;
   const nextTotalPoints = prevPoints + commentPointsAwarded;
-  const nextDisplayName = cleanDisplayName || existingRank?.display_name || null;
+  const nextDisplayName = profileNickname || cleanDisplayName || existingRank?.display_name || null;
   const currentTier = resolveRankTier(nextTotalPoints);
   const promoted = currentTier.minPoints > previousTier.minPoints;
 
@@ -2798,10 +3257,12 @@ export async function getRankLeaderboardFromDb(db, { limit = 20, currentUserKey 
   const [listRes, totalRow] = await Promise.all([
     db
       .prepare(
-        `SELECT user_key, display_name, total_points, current_streak, longest_streak,
-                total_answered, total_correct, last_goal_date, last_active_date, updated_at
-         FROM user_ranks
-         ORDER BY total_points DESC, updated_at ASC
+        `SELECT ur.user_key, ur.display_name, ur.total_points, ur.current_streak, ur.longest_streak,
+                ur.total_answered, ur.total_correct, ur.last_goal_date, ur.last_active_date, ur.updated_at,
+                up.nickname AS profile_nickname
+         FROM user_ranks ur
+         LEFT JOIN user_profiles up ON up.user_key = ur.user_key
+         ORDER BY ur.total_points DESC, ur.updated_at ASC
          LIMIT ?1`
       )
       .bind(safeLimit)
@@ -2815,10 +3276,12 @@ export async function getRankLeaderboardFromDb(db, { limit = 20, currentUserKey 
     const totalAnswered = Number(row.total_answered ?? 0);
     const totalCorrect = Number(row.total_correct ?? 0);
     const accuracyRate = totalAnswered > 0 ? roundOneDecimal((totalCorrect / totalAnswered) * 100) : 0;
+    const profileNickname = row.profile_nickname ? String(row.profile_nickname).trim() : null;
     return {
       position: idx + 1,
       userKey: row.user_key,
-      displayName: maskDisplayName(row.display_name, row.user_key),
+      nickname: profileNickname,
+      displayName: profileNickname || maskDisplayName(row.display_name, row.user_key),
       totalPoints,
       tier: resolveRankTier(totalPoints),
       currentStreak: computeEffectiveStreak(

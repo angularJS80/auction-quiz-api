@@ -31,6 +31,7 @@ import {
   RANK_TIERS,
   SUPPORTED_AI_MODELS,
   addCommentToDb,
+  checkNicknameAvailabilityInDb,
   deleteCommentFromDb,
   deleteWrongSubmissionsForQuestionsFromDb,
   getRankLeaderboardFromDb,
@@ -43,7 +44,9 @@ import {
   recordRankActivityInDb,
   resetUserActivityInDb,
   selectQuestionsForRankTier,
+  syncUserProfileAndResolveNicknameInDb,
   updateQuestionInDb,
+  updateUserNicknameInDb,
 } from "./db.js";
 
 const CORS_HEADERS = {
@@ -893,15 +896,183 @@ export default {
           401
         );
       }
+
+      let profileState = null;
+      const targetUserKey = auth.sub || auth.userKey;
+      if (auth.authenticated && targetUserKey && env.DB) {
+        profileState = await syncUserProfileAndResolveNicknameInDb(env.DB, {
+          userKey: targetUserKey,
+          email: auth.email ?? null,
+          provider: auth.provider ?? null,
+          socialNicknameCandidate: auth.socialNicknameCandidate ?? null,
+          isAdmin: auth.isAdmin,
+        }).catch(() => null);
+      }
+
       return jsonResponse({
         ok: true,
         authenticated: auth.authenticated,
         sub: auth.sub ?? null,
         userKey: auth.userKey ?? null,
         email: auth.email ?? null,
+        provider: profileState?.provider ?? auth.provider ?? null,
+        nickname: profileState?.nickname ?? null,
+        displayName: profileState?.nickname ?? null,
+        needsNickname: auth.authenticated ? (profileState ? profileState.needsNickname : false) : false,
+        nicknameStatus: auth.authenticated ? (profileState?.nicknameStatus ?? "REQUIRED") : "GUEST",
+        autoAssignedNickname: Boolean(profileState?.autoAssignedNickname),
+        suggestedNickname: profileState?.suggestedNickname ?? auth.socialNicknameCandidate ?? null,
+        nicknameMessage: profileState?.nicknameMessage ?? null,
         isAdmin: auth.isAdmin,
         role: auth.isAdmin ? "admin" : auth.authenticated ? "user" : "guest",
       });
+    }
+
+    if (
+      (url.pathname === "/api/nicknames/check" || url.pathname === "/api/profile/nickname/check") &&
+      request.method === "GET"
+    ) {
+      if (!env.DB) {
+        return jsonResponse(
+          { ok: false, error: "D1 바인딩(DB)이 연결되어 있지 않습니다." },
+          500
+        );
+      }
+      try {
+        const auth = await resolveRequestAuth(request, env);
+        if (auth.error) {
+          return jsonResponse({ ok: false, error: auth.error }, 401);
+        }
+        const rawNickname =
+          url.searchParams.get("nickname") ??
+          url.searchParams.get("value") ??
+          "";
+        const result = await checkNicknameAvailabilityInDb(env.DB, rawNickname, {
+          excludeUserKey: auth.authenticated ? (auth.sub || auth.userKey || "") : "",
+          isAdmin: Boolean(auth.isAdmin),
+        });
+        return jsonResponse({
+          ok: true,
+          ...result,
+        });
+      } catch (err) {
+        return jsonResponse(
+          {
+            ok: false,
+            error: "닉네임 중복 검사 중 오류가 발생했습니다.",
+            detail: err instanceof Error ? err.message : String(err),
+          },
+          500
+        );
+      }
+    }
+
+    if (url.pathname === "/api/profile" && request.method === "GET") {
+      if (!env.DB) {
+        return jsonResponse(
+          { ok: false, error: "D1 바인딩(DB)이 연결되어 있지 않습니다." },
+          500
+        );
+      }
+      try {
+        const auth = await resolveRequestAuth(request, env);
+        if (!auth.authenticated || (!auth.sub && !auth.userKey)) {
+          return jsonResponse(
+            {
+              ok: false,
+              error:
+                auth.error ||
+                "프로필 조회를 위해서는 로그인이 필요합니다. Authorization: Bearer <Supabase JWT> 헤더를 전달해 주세요.",
+            },
+            401
+          );
+        }
+        const targetUserKey = auth.sub || auth.userKey;
+        const profile = await syncUserProfileAndResolveNicknameInDb(env.DB, {
+          userKey: targetUserKey,
+          email: auth.email ?? null,
+          provider: auth.provider ?? null,
+          socialNicknameCandidate: auth.socialNicknameCandidate ?? null,
+          isAdmin: auth.isAdmin,
+        });
+        return jsonResponse({
+          ok: true,
+          ...profile,
+          sub: auth.sub ?? null,
+          email: auth.email ?? profile?.email ?? null,
+          isAdmin: auth.isAdmin,
+        });
+      } catch (err) {
+        return jsonResponse(
+          {
+            ok: false,
+            error: "프로필 조회 중 오류가 발생했습니다.",
+            detail: err instanceof Error ? err.message : String(err),
+          },
+          500
+        );
+      }
+    }
+
+    if (
+      url.pathname === "/api/profile/nickname" &&
+      (request.method === "PUT" || request.method === "POST" || request.method === "PATCH")
+    ) {
+      if (!env.DB) {
+        return jsonResponse(
+          { ok: false, error: "D1 바인딩(DB)이 연결되어 있지 않습니다." },
+          500
+        );
+      }
+      try {
+        const auth = await resolveRequestAuth(request, env);
+        if (!auth.authenticated || (!auth.sub && !auth.userKey)) {
+          return jsonResponse(
+            {
+              ok: false,
+              error:
+                auth.error ||
+                "닉네임 설정을 위해서는 로그인이 필요합니다. Authorization: Bearer <Supabase JWT> 헤더를 전달해 주세요.",
+            },
+            401
+          );
+        }
+
+        const body = await request.json().catch(() => null);
+        if (!body || typeof body !== "object" || Array.isArray(body)) {
+          return jsonResponse({ ok: false, error: "JSON 객체 형식의 요청 본문이 필요합니다." }, 400);
+        }
+
+        const rawNickname = body.nickname ?? body.nickName ?? "";
+        const targetUserKey = auth.sub || auth.userKey;
+        const updated = await updateUserNicknameInDb(env.DB, {
+          userKey: targetUserKey,
+          nickname: rawNickname,
+          email: auth.email ?? null,
+          provider: auth.provider ?? null,
+          isAdmin: auth.isAdmin,
+        });
+
+        return jsonResponse({
+          ok: true,
+          ...updated,
+          message: "닉네임이 저장되었습니다.",
+        });
+      } catch (err) {
+        const status =
+          err && typeof err === "object" && typeof err.status === "number" ? err.status : 500;
+        return jsonResponse(
+          {
+            ok: false,
+            error: status !== 500 ? err.message : "닉네임 저장 중 오류가 발생했습니다.",
+            ...(err && typeof err === "object" && err.code ? { code: err.code } : {}),
+            ...(status === 500
+              ? { detail: err instanceof Error ? err.message : String(err) }
+              : {}),
+          },
+          status
+        );
+      }
     }
 
     let adminAuth = null;
@@ -1723,7 +1894,7 @@ export default {
 
           const rank = await recordCommentRankPointsInDb(env.DB, {
             userKey,
-            displayName: authorName || auth.email || null,
+            displayName: created.nickname || authorName || auth.email || null,
           }).catch(() => null);
 
           return jsonResponse(

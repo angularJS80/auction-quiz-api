@@ -159,11 +159,31 @@ async function verifyWithSupabaseAuthServer(token, supabaseUrl, publishableKey) 
     return { valid: false, reason: "토큰에서 사용자 식별 정보(sub)를 확인할 수 없습니다." };
   }
 
+  const appMeta = user.app_metadata && typeof user.app_metadata === "object" ? user.app_metadata : {};
+  const userMeta = user.user_metadata && typeof user.user_metadata === "object" ? user.user_metadata : {};
+
   return {
     valid: true,
     sub: String(user.id),
     email: user.email ? String(user.email) : null,
+    provider: typeof appMeta.provider === "string" ? appMeta.provider : null,
+    userMetadata: userMeta,
   };
+}
+
+export function extractSocialNicknameCandidate(userMetadata) {
+  if (!userMetadata || typeof userMetadata !== "object") return null;
+  const keys = ["nickname", "preferred_username", "user_name", "name", "full_name"];
+  for (const key of keys) {
+    const val = userMetadata[key];
+    if (typeof val === "string") {
+      const trimmed = val.trim().replace(/\s+/g, " ");
+      if (trimmed && !trimmed.includes("@")) {
+        return trimmed;
+      }
+    }
+  }
+  return null;
 }
 
 export async function verifySupabaseJwt(token, env) {
@@ -206,10 +226,17 @@ export async function verifySupabaseJwt(token, env) {
       if (!jwksResult.verified) {
         return { valid: false, reason: "토큰 서명 검증에 실패했습니다." };
       }
+      const appMeta =
+        payload.app_metadata && typeof payload.app_metadata === "object" ? payload.app_metadata : {};
+      const userMeta =
+        payload.user_metadata && typeof payload.user_metadata === "object" ? payload.user_metadata : {};
       return {
         valid: true,
         sub,
         email: typeof payload.email === "string" ? payload.email : null,
+        provider: typeof appMeta.provider === "string" ? appMeta.provider : null,
+        userMetadata: userMeta,
+        socialNicknameCandidate: extractSocialNicknameCandidate(userMeta),
         payload,
       };
     }
@@ -222,10 +249,21 @@ export async function verifySupabaseJwt(token, env) {
     if (!remoteRes.valid) {
       return remoteRes;
     }
+    const mergedUserMeta =
+      remoteRes.userMetadata && Object.keys(remoteRes.userMetadata).length > 0
+        ? remoteRes.userMetadata
+        : payload.user_metadata && typeof payload.user_metadata === "object"
+          ? payload.user_metadata
+          : {};
+    const appMeta =
+      payload.app_metadata && typeof payload.app_metadata === "object" ? payload.app_metadata : {};
     return {
       valid: true,
       sub: remoteRes.sub,
       email: remoteRes.email || (typeof payload.email === "string" ? payload.email : null),
+      provider: remoteRes.provider || (typeof appMeta.provider === "string" ? appMeta.provider : null),
+      userMetadata: mergedUserMeta,
+      socialNicknameCandidate: extractSocialNicknameCandidate(mergedUserMeta),
       payload,
     };
   } catch {
@@ -290,6 +328,8 @@ export async function resolveRequestAuth(request, env) {
         sub: verified.sub,
         userKey: verified.sub,
         email: verified.email,
+        provider: verified.provider || null,
+        socialNicknameCandidate: verified.socialNicknameCandidate || null,
       };
     }
 
