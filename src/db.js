@@ -1958,6 +1958,38 @@ export async function getUserSelectionsForDayFromDb(db, userKey, quizDay) {
   return map;
 }
 
+export async function deleteWrongSubmissionsForQuestionsFromDb(db, userKey, questionIds) {
+  await ensureQuestionsSchema(db);
+  const trimmedUser = String(userKey ?? "").trim();
+  const normalizedIds = [
+    ...new Set(
+      (Array.isArray(questionIds) ? questionIds : [questionIds])
+        .map((id) => String(id ?? "").trim())
+        .filter(Boolean)
+    ),
+  ];
+
+  if (!trimmedUser) {
+    return { deletedCount: 0, questionIds: [] };
+  }
+  if (normalizedIds.length === 0) {
+    return { deletedCount: 0, questionIds: [] };
+  }
+
+  let deletedCount = 0;
+  for (const questionId of normalizedIds) {
+    const result = await db
+      .prepare(
+        "DELETE FROM submissions WHERE user_key = ?1 AND question_id = ?2 AND is_correct = 0"
+      )
+      .bind(trimmedUser, questionId)
+      .run();
+    deletedCount += Number(result?.meta?.changes ?? 0);
+  }
+
+  return { deletedCount, questionIds: normalizedIds };
+}
+
 export function selectQuestionsForRankTier(
   allItems,
   {

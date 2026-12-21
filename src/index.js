@@ -29,6 +29,7 @@ import {
   SUPPORTED_AI_MODELS,
   addCommentToDb,
   deleteCommentFromDb,
+  deleteWrongSubmissionsForQuestionsFromDb,
   getRankLeaderboardFromDb,
   getUserFavoritesFromDb,
   getUserRankFromDb,
@@ -2078,6 +2079,90 @@ export default {
           {
             ok: false,
             error: "요청 처리 중 오류가 발생했습니다.",
+            detail: err instanceof Error ? err.message : String(err),
+          },
+          500
+        );
+      }
+    }
+
+    const submissionDeleteMatch = url.pathname.match(/^\/api\/submissions\/([^/]+)$/);
+    if (submissionDeleteMatch && request.method === "DELETE") {
+      try {
+        const auth = await resolveRequestAuth(request, env);
+        if (auth.error) {
+          return jsonResponse({ ok: false, error: auth.error }, 401);
+        }
+        if (!env.DB) {
+          return jsonResponse({ ok: false, error: "D1 바인딩(DB)이 연결되어 있지 않습니다." }, 500);
+        }
+
+        let questionId;
+        try {
+          questionId = decodeURIComponent(submissionDeleteMatch[1]).trim();
+        } catch {
+          return jsonResponse({ ok: false, error: "잘못된 문항 ID입니다." }, 400);
+        }
+        if (!questionId) {
+          return jsonResponse({ ok: false, error: "문항 ID가 필요합니다." }, 400);
+        }
+
+        const userKey = extractUserKey(request, {}, "", auth);
+        if (!userKey) {
+          return jsonResponse({ ok: false, error: "userKey(또는 로그인 토큰) 값이 필요합니다." }, 400);
+        }
+        const result = await deleteWrongSubmissionsForQuestionsFromDb(env.DB, userKey, [questionId]);
+        return jsonResponse({
+          ok: true,
+          deletedCount: result.deletedCount,
+          questionIds: result.questionIds,
+        });
+      } catch (err) {
+        return jsonResponse(
+          {
+            ok: false,
+            error: "오답 기록 삭제 중 오류가 발생했습니다.",
+            detail: err instanceof Error ? err.message : String(err),
+          },
+          500
+        );
+      }
+    }
+
+    if (url.pathname === "/api/submissions" && request.method === "DELETE") {
+      try {
+        const auth = await resolveRequestAuth(request, env);
+        if (auth.error) {
+          return jsonResponse({ ok: false, error: auth.error }, 401);
+        }
+        if (!env.DB) {
+          return jsonResponse({ ok: false, error: "D1 바인딩(DB)이 연결되어 있지 않습니다." }, 500);
+        }
+
+        const body = await request.json().catch(() => null);
+        if (!body || typeof body !== "object" || Array.isArray(body)) {
+          return jsonResponse({ ok: false, error: "JSON 객체 형식의 요청 본문이 필요합니다." }, 400);
+        }
+        const rawIds = body.questionIds ?? body.question_ids ?? body.ids;
+        if (!Array.isArray(rawIds)) {
+          return jsonResponse({ ok: false, error: "questionIds 배열이 필요합니다." }, 400);
+        }
+
+        const userKey = extractUserKey(request, body, "", auth);
+        if (!userKey) {
+          return jsonResponse({ ok: false, error: "userKey(또는 로그인 토큰) 값이 필요합니다." }, 400);
+        }
+        const result = await deleteWrongSubmissionsForQuestionsFromDb(env.DB, userKey, rawIds);
+        return jsonResponse({
+          ok: true,
+          deletedCount: result.deletedCount,
+          questionIds: result.questionIds,
+        });
+      } catch (err) {
+        return jsonResponse(
+          {
+            ok: false,
+            error: "오답 기록 삭제 중 오류가 발생했습니다.",
             detail: err instanceof Error ? err.message : String(err),
           },
           500

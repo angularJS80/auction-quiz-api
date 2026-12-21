@@ -577,6 +577,87 @@ export function getOpenApiSpec(serverOrigin = "") {
           },
         },
       },
+      "/api/submissions": {
+        delete: {
+          tags: ["User"],
+          operationId: "clearWrongSubmissionQuestions",
+          summary: "선택한 문항의 오답 기록 삭제",
+          description:
+            "오답노트에서 사용자가 선택한 문항들의 오답 기록만 삭제합니다. 전체 오답 기록을 일괄 초기화하는 동작이 아니며, 각 문항은 개별 선택/삭제할 수 있습니다.",
+          requestBody: {
+            required: true,
+            content: {
+              "application/json": {
+                schema: {
+                  type: "object",
+                  required: ["questionIds"],
+                  properties: {
+                    questionIds: {
+                      type: "array",
+                      items: { type: "string" },
+                      description: "오답노트에서 선택한 문항 ID 목록",
+                    },
+                    userKey: { type: "string", description: "비로그인 사용자 식별 키" },
+                  },
+                },
+              },
+            },
+          },
+          responses: {
+            200: {
+              description: "선택한 문항의 오답 기록 삭제 성공",
+              content: {
+                "application/json": {
+                  schema: {
+                    type: "object",
+                    properties: {
+                      ok: { type: "boolean" },
+                      deletedCount: { type: "integer" },
+                      questionIds: { type: "array", items: { type: "string" } },
+                    },
+                  },
+                },
+              },
+            },
+            400: { description: "요청 본문 또는 문항 ID 목록 오류" },
+            401: { description: "인증 오류" },
+          },
+        },
+      },
+      "/api/submissions/{questionId}": {
+        delete: {
+          tags: ["User"],
+          operationId: "clearOneWrongSubmissionQuestion",
+          summary: "한 문항의 오답 기록 삭제",
+          parameters: [
+            {
+              name: "questionId",
+              in: "path",
+              required: true,
+              schema: { type: "string" },
+            },
+          ],
+          responses: {
+            200: {
+              description: "해당 문항의 오답 기록 삭제 성공",
+              content: {
+                "application/json": {
+                  schema: {
+                    type: "object",
+                    properties: {
+                      ok: { type: "boolean" },
+                      deletedCount: { type: "integer" },
+                      questionIds: { type: "array", items: { type: "string" } },
+                    },
+                  },
+                },
+              },
+            },
+            400: { description: "문항 ID 누락 또는 오류" },
+            401: { description: "인증 오류" },
+          },
+        },
+      },
       "/api/submit": {
         post: {
           tags: ["User"],
