@@ -58,6 +58,7 @@ CREATE TABLE IF NOT EXISTS submissions (
   selected_option TEXT NOT NULL,
   is_correct INTEGER NOT NULL DEFAULT 0,
   source TEXT NOT NULL DEFAULT 'android',
+  quiz_day INTEGER,
   created_at TEXT NOT NULL DEFAULT (datetime('now'))
 )`;
 
@@ -213,6 +214,14 @@ async function migrateQuestionsColumnsIfNeeded(db) {
   await db.prepare(QUESTIONS_CATEGORY_INDEX_SQL).run();
 }
 
+async function migrateSubmissionsColumnsIfNeeded(db) {
+  const pragmaRes = await db.prepare("PRAGMA table_info(submissions)").all();
+  const existingCols = new Set((pragmaRes?.results || []).map((col) => col.name));
+  if (!existingCols.has("quiz_day")) {
+    await db.prepare("ALTER TABLE submissions ADD COLUMN quiz_day INTEGER").run();
+  }
+}
+
 export async function ensureQuestionsSchema(db, options = {}) {
   const { force = false } = options;
   if (!db) {
@@ -241,6 +250,7 @@ export async function ensureQuestionsSchema(db, options = {}) {
         db.prepare(USER_DAILY_PROGRESS_TABLE_SQL),
       ]);
       await migrateQuestionsColumnsIfNeeded(db);
+      await migrateSubmissionsColumnsIfNeeded(db);
       await migrateUserDailyProgressColumnsIfNeeded(db);
       await migrateUserRanksColumnsIfNeeded(db);
     })().catch((err) => {
@@ -1569,7 +1579,7 @@ export async function deleteCommentFromDb(db, commentId, userKey, isAdmin = fals
   return { deleted: true, id: cId };
 }
 
-export async function gradeQuizSetInDb(db, { userKey, answers, source = "android" }) {
+export async function gradeQuizSetInDb(db, { userKey, answers, source = "android", quizDay = null }) {
   await ensureQuestionsSchema(db);
 
   const trimmedUser = String(userKey ?? "").trim();
@@ -1584,6 +1594,12 @@ export async function gradeQuizSetInDb(db, { userKey, answers, source = "android
     err.status = 400;
     throw err;
   }
+
+  const parsedQuizDay = Number(quizDay);
+  const normalizedQuizDay =
+    Number.isInteger(parsedQuizDay) && parsedQuizDay >= 1 && parsedQuizDay <= 365
+      ? parsedQuizDay
+      : null;
 
   const qRes = await db
     .prepare("SELECT id, no, options, answer FROM questions")
@@ -1671,10 +1687,17 @@ export async function gradeQuizSetInDb(db, { userKey, answers, source = "android
       insertStatements.push(
         db
           .prepare(
-            `INSERT INTO submissions (user_key, question_id, selected_option, is_correct, source)
-             VALUES (?1, ?2, ?3, ?4, ?5)`
+            `INSERT INTO submissions (user_key, question_id, selected_option, is_correct, source, quiz_day)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)`
           )
-          .bind(trimmedUser, targetQuestion.id, optionValueForDb, isCorrect ? 1 : 0, source)
+          .bind(
+            trimmedUser,
+            targetQuestion.id,
+            optionValueForDb,
+            isCorrect ? 1 : 0,
+            source,
+            normalizedQuizDay
+          )
       );
     }
 
@@ -1885,6 +1908,39 @@ export async function getUserLatestSelectionsFromDb(db, userKey) {
        ORDER BY id DESC`
     )
     .bind(trimmedUser)
+    .all();
+
+  const map = new Map();
+  for (const row of res?.results || []) {
+    const questionId = String(row.question_id ?? "");
+    if (questionId && !map.has(questionId)) {
+      map.set(questionId, {
+        selectedOption: String(row.selected_option ?? ""),
+        isCorrect: Number(row.is_correct ?? 0) === 1,
+        source: String(row.source ?? ""),
+        submittedAt: String(row.created_at ?? ""),
+      });
+    }
+  }
+  return map;
+}
+
+export async function getUserSelectionsForDayFromDb(db, userKey, quizDay) {
+  await ensureQuestionsSchema(db);
+  const trimmedUser = String(userKey ?? "").trim();
+  const parsedDay = Number(quizDay);
+  if (!trimmedUser || !Number.isInteger(parsedDay) || parsedDay < 1 || parsedDay > 365) {
+    return new Map();
+  }
+
+  const res = await db
+    .prepare(
+      `SELECT question_id, selected_option, is_correct, source, created_at
+       FROM submissions
+       WHERE user_key = ?1 AND quiz_day = ?2
+       ORDER BY id DESC`
+    )
+    .bind(trimmedUser, parsedDay)
     .all();
 
   const map = new Map();

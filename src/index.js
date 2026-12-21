@@ -34,6 +34,7 @@ import {
   getUserRankFromDb,
   getUserSolvedMapFromDb,
   getUserLatestSelectionsFromDb,
+  getUserSelectionsForDayFromDb,
   recordCommentRankPointsInDb,
   recordRankActivityInDb,
   selectQuestionsForRankTier,
@@ -902,10 +903,18 @@ export default {
           env.DB,
           resolvedSelectionUserKey
         );
+        const daySelections =
+          parsed.dayNum !== null && resolvedSelectionUserKey
+            ? await getUserSelectionsForDayFromDb(
+                env.DB,
+                resolvedSelectionUserKey,
+                parsed.dayNum
+              ).catch(() => new Map())
+            : new Map();
 
-        const attachLatestSelections = (questions) =>
+        const attachLatestSelections = (questions, selections = latestSelections) =>
           questions.map((question) => {
-            const selection = latestSelections.get(String(question.id));
+            const selection = selections.get(String(question.id));
             if (!selection) {
               return {
                 ...question,
@@ -973,6 +982,23 @@ export default {
         }
 
         const buildAdaptiveOrStandardPayload = (allItems) => {
+          if (daySelections.size > 0) {
+            const submittedQuestions = allItems.filter((question) =>
+              daySelections.has(String(question.id))
+            );
+            return {
+              ok: true,
+              dataSource: "db",
+              title: BANK_TITLE,
+              mode: BANK_MODE,
+              total: allItems.length,
+              ...(parsed.dayNum !== null ? { day: parsed.dayNum } : {}),
+              ...(parsed.dayNum !== null || parsed.limitNum !== null
+                ? { limit: submittedQuestions.length }
+                : {}),
+              questions: attachLatestSelections(submittedQuestions, daySelections),
+            };
+          }
           if (rankDifficultyTarget && allItems.length > 0) {
             const adaptive = selectQuestionsForRankTier(allItems, {
               tierKey: rankDifficultyTarget.tierKey,
@@ -1993,6 +2019,16 @@ export default {
             : 0;
         const rawSource = String(body.source ?? "android").trim().toLowerCase();
         const source = rawSource === "web" ? "web" : "android";
+        const rawQuizDay = body.day ?? body.quizDay ?? body.quiz_day;
+        const parsedQuizDay = rawQuizDay === undefined || rawQuizDay === null || String(rawQuizDay).trim() === ""
+          ? null
+          : Number(rawQuizDay);
+        if (
+          parsedQuizDay !== null &&
+          (!Number.isInteger(parsedQuizDay) || parsedQuizDay < 1 || parsedQuizDay > 365)
+        ) {
+          return jsonResponse({ ok: false, error: "day는 1 이상 365 이하의 정수여야 합니다." }, 400);
+        }
 
         if (!userKey || !questionId || !selectedOption) {
           return jsonResponse(
@@ -2015,10 +2051,10 @@ export default {
         }
 
         const result = await env.DB.prepare(
-          `INSERT INTO submissions (user_key, question_id, selected_option, is_correct, source)
-           VALUES (?1, ?2, ?3, ?4, ?5)`
+          `INSERT INTO submissions (user_key, question_id, selected_option, is_correct, source, quiz_day)
+           VALUES (?1, ?2, ?3, ?4, ?5, ?6)`
         )
-          .bind(userKey, questionId, selectedOption, isCorrect, source)
+          .bind(userKey, questionId, selectedOption, isCorrect, source, parsedQuizDay)
           .run();
 
         const displayName =
@@ -2080,11 +2116,22 @@ export default {
 
         const rawSource = String(body.source ?? "android").trim().toLowerCase();
         const source = rawSource === "web" ? "web" : "android";
+        const rawQuizDay = body.day ?? body.quizDay ?? body.quiz_day;
+        const parsedQuizDay = rawQuizDay === undefined || rawQuizDay === null || String(rawQuizDay).trim() === ""
+          ? null
+          : Number(rawQuizDay);
+        if (
+          parsedQuizDay !== null &&
+          (!Number.isInteger(parsedQuizDay) || parsedQuizDay < 1 || parsedQuizDay > 365)
+        ) {
+          return jsonResponse({ ok: false, error: "day는 1 이상 365 이하의 정수여야 합니다." }, 400);
+        }
 
         const gradeResult = await gradeQuizSetInDb(env.DB, {
           userKey,
           answers: body.answers,
           source,
+          quizDay: parsedQuizDay,
         });
 
         const displayName =

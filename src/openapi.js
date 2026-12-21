@@ -3243,6 +3243,14 @@ export function getOpenApiSpec(serverOrigin = "") {
               example: "q-001",
               "x-aliases": ["question_id"],
             },
+            day: {
+              type: "integer",
+              minimum: 1,
+              maximum: 365,
+              description: "제출한 퀴즈 일차 (별칭: quizDay, quiz_day)",
+              example: 344,
+              "x-aliases": ["quizDay", "quiz_day"],
+            },
             selectedOption: {
               type: "string",
               description: "사용자가 선택한 보기 값 (별칭: selected_option). 공백 제거 후 비어있으면 400 오류 반환",
