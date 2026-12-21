@@ -2812,6 +2812,26 @@ export function getOpenApiSpec(serverOrigin = "") {
       },
     },
     components: {
+      securitySchemes: {
+        bearerAuth: {
+          type: "http",
+          scheme: "bearer",
+          bearerFormat: "JWT",
+          description: "Supabase 로그인 JWT 토큰 또는 관리자 토큰 (`Authorization: Bearer <token>`)",
+        },
+        adminTokenAuth: {
+          type: "apiKey",
+          in: "header",
+          name: "X-Admin-Token",
+          description: "관리자 전용 시크릿 헤더 (`ADMIN_TOKEN`)",
+        },
+        userKeyAuth: {
+          type: "apiKey",
+          in: "header",
+          name: "X-User-Key",
+          description: "비로그인 사용자 식별 키 헤더",
+        },
+      },
       schemas: {
         HealthResponse: {
           type: "object",

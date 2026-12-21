@@ -280,6 +280,11 @@ export function renderDocsHtml(spec) {
         background: #fffbeb;
       }
 
+      .method-DELETE {
+        color: var(--err);
+        background: var(--err-bg);
+      }
+
       .sidebar-path {
         font-family: var(--font-mono);
         font-size: 12px;
@@ -361,6 +366,89 @@ export function renderDocsHtml(spec) {
         overflow: hidden;
         text-overflow: ellipsis;
         white-space: nowrap;
+      }
+
+      .auth-box {
+        margin-top: 16px;
+        background: var(--surface);
+        border: 1px solid var(--border);
+        border-radius: var(--radius);
+        padding: 16px;
+      }
+
+      .auth-header {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        justify-content: space-between;
+        gap: 10px;
+        margin-bottom: 12px;
+      }
+
+      .auth-title-wrap {
+        display: flex;
+        align-items: center;
+        gap: 8px;
+      }
+
+      .auth-status {
+        font-size: 12px;
+        font-weight: 600;
+        padding: 2px 8px;
+        border-radius: 4px;
+        background: var(--bg);
+        border: 1px solid var(--border);
+        color: var(--ink-subtle);
+      }
+
+      .auth-status.active {
+        color: var(--get);
+        background: var(--get-bg);
+        border-color: rgba(4, 120, 87, 0.25);
+      }
+
+      .auth-grid {
+        display: grid;
+        grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+        gap: 12px;
+      }
+
+      .auth-field label {
+        display: block;
+        font-family: var(--font-mono);
+        font-size: 12px;
+        font-weight: 600;
+        color: var(--ink-muted);
+        margin-bottom: 4px;
+      }
+
+      .auth-field input {
+        width: 100%;
+        padding: 8px 10px;
+        font-family: var(--font-mono);
+        font-size: 12.5px;
+        color: var(--ink);
+        background: var(--bg);
+        border: 1px solid var(--border-strong);
+        border-radius: 6px;
+      }
+
+      .auth-hint {
+        margin: 10px 0 0;
+        font-size: 12.5px;
+        color: var(--ink-subtle);
+      }
+
+      .runner-auth-link {
+        font-size: 12px;
+        color: var(--ink-subtle);
+        text-decoration: underline;
+        text-underline-offset: 3px;
+      }
+
+      .runner-auth-link.active {
+        color: var(--get);
+        font-weight: 600;
       }
 
       /* Section Blocks */
@@ -790,6 +878,48 @@ export function renderDocsHtml(spec) {
               </div>
             </div>
           </div>
+
+          <div id="auth-config" class="auth-box">
+            <div class="auth-header">
+              <div class="auth-title-wrap">
+                <span class="surface-label" style="margin-bottom: 0; font-size: 13px; color: var(--ink);">인증 토큰 / 헤더 설정 (Authorize)</span>
+                <span id="authStatusBadge" class="auth-status">미설정</span>
+              </div>
+              <button type="button" class="btn-secondary" id="clearAuthBtn">인증 초기화</button>
+            </div>
+            <div class="auth-grid">
+              <div class="auth-field">
+                <label for="authBearerInput">Authorization (Bearer JWT / 토큰)</label>
+                <input
+                  id="authBearerInput"
+                  type="password"
+                  autocomplete="off"
+                  placeholder="eyJ... 또는 Bearer eyJ... (Bearer 자동 추가)"
+                />
+              </div>
+              <div class="auth-field">
+                <label for="authAdminInput">X-Admin-Token (선택)</label>
+                <input
+                  id="authAdminInput"
+                  type="password"
+                  autocomplete="off"
+                  placeholder="ADMIN_TOKEN 시크릿 값"
+                />
+              </div>
+              <div class="auth-field">
+                <label for="authUserKeyInput">X-User-Key (선택)</label>
+                <input
+                  id="authUserKeyInput"
+                  type="text"
+                  autocomplete="off"
+                  placeholder="비로그인 사용자 식별 키 (예: web-user-1024)"
+                />
+              </div>
+            </div>
+            <p class="auth-hint">
+              여기에 입력한 토큰과 헤더는 아래 모든 엔드포인트의 <strong>요청 보내기</strong> 실행 시 자동으로 HTTP 요청 헤더에 포함됩니다. (현재 브라우저 탭 세션에만 임시 저장)
+            </p>
+          </div>
         </section>
 
         <section id="frontend-snippet" class="section">
@@ -844,6 +974,90 @@ export function renderDocsHtml(spec) {
         document.getElementById("specDescription").textContent = spec.info.description;
         document.getElementById("baseUrlText").textContent = origin;
         document.getElementById("specUrlText").textContent = origin + "/openapi.json";
+
+        const AUTH_STORAGE_KEY = "auction_quiz_docs_auth_v1";
+        const authBearerInput = document.getElementById("authBearerInput");
+        const authAdminInput = document.getElementById("authAdminInput");
+        const authUserKeyInput = document.getElementById("authUserKeyInput");
+        const authStatusBadge = document.getElementById("authStatusBadge");
+
+        function loadSavedAuth() {
+          try {
+            const raw = window.sessionStorage.getItem(AUTH_STORAGE_KEY);
+            if (!raw) return;
+            const parsed = JSON.parse(raw);
+            if (parsed && typeof parsed === "object") {
+              if (typeof parsed.bearer === "string") authBearerInput.value = parsed.bearer;
+              if (typeof parsed.adminToken === "string") authAdminInput.value = parsed.adminToken;
+              if (typeof parsed.userKey === "string") authUserKeyInput.value = parsed.userKey;
+            }
+          } catch (_) {}
+        }
+
+        function getAuthHeaders() {
+          const headers = {};
+          const bearerRaw = authBearerInput.value.trim();
+          const adminRaw = authAdminInput.value.trim();
+          const userKeyRaw = authUserKeyInput.value.trim();
+          if (bearerRaw) {
+            headers["Authorization"] = /^bearer\s+/i.test(bearerRaw)
+              ? bearerRaw
+              : "Bearer " + bearerRaw;
+          }
+          if (adminRaw) {
+            headers["X-Admin-Token"] = adminRaw;
+          }
+          if (userKeyRaw) {
+            headers["X-User-Key"] = userKeyRaw;
+          }
+          return headers;
+        }
+
+        function syncAuthStatus() {
+          const headers = getAuthHeaders();
+          const activeNames = Object.keys(headers);
+          if (activeNames.length > 0) {
+            authStatusBadge.textContent = "적용됨: " + activeNames.join(", ");
+            authStatusBadge.classList.add("active");
+          } else {
+            authStatusBadge.textContent = "미설정";
+            authStatusBadge.classList.remove("active");
+          }
+          document.querySelectorAll("[data-runner-auth]").forEach(function (el) {
+            if (activeNames.length > 0) {
+              el.textContent = "인증 헤더 적용됨 (" + activeNames.join(", ") + ")";
+              el.classList.add("active");
+            } else {
+              el.textContent = "인증 토큰 미설정 · 설정하기";
+              el.classList.remove("active");
+            }
+          });
+        }
+
+        function persistAndSyncAuth() {
+          try {
+            window.sessionStorage.setItem(
+              AUTH_STORAGE_KEY,
+              JSON.stringify({
+                bearer: authBearerInput.value.trim(),
+                adminToken: authAdminInput.value.trim(),
+                userKey: authUserKeyInput.value.trim(),
+              })
+            );
+          } catch (_) {}
+          syncAuthStatus();
+        }
+
+        loadSavedAuth();
+        [authBearerInput, authAdminInput, authUserKeyInput].forEach(function (el) {
+          el.addEventListener("input", persistAndSyncAuth);
+        });
+        document.getElementById("clearAuthBtn").addEventListener("click", function () {
+          authBearerInput.value = "";
+          authAdminInput.value = "";
+          authUserKeyInput.value = "";
+          persistAndSyncAuth();
+        });
 
         const snippet = [
           "const API_BASE = " + JSON.stringify(origin) + ";",
@@ -1211,6 +1425,7 @@ export function renderDocsHtml(spec) {
             }
 
             html +=
+              '<a href="#auth-config" class="runner-auth-link" data-runner-auth="1">인증 토큰 미설정 · 설정하기</a>' +
               '<button type="button" class="btn-primary" data-run-for="' +
               ep.id +
               '">요청 보내기</button>' +
@@ -1276,7 +1491,7 @@ export function renderDocsHtml(spec) {
               html += "</div>";
             }
 
-            if (ep.method === "POST" || ep.method === "PUT" || ep.method === "PATCH") {
+            if (ep.method === "POST" || ep.method === "PUT" || ep.method === "PATCH" || (ep.method === "DELETE" && reqJson)) {
               html +=
                 '<textarea class="code-input" aria-label="요청 JSON 입력" data-input-for="' +
                 ep.id +
@@ -1390,8 +1605,8 @@ export function renderDocsHtml(spec) {
                 }
               }
 
-              const fetchOpts = { method: ep.method, headers: {} };
-              if ((ep.method === "POST" || ep.method === "PUT" || ep.method === "PATCH") && textarea) {
+              const fetchOpts = { method: ep.method, headers: getAuthHeaders() };
+              if ((ep.method === "POST" || ep.method === "PUT" || ep.method === "PATCH" || (ep.method === "DELETE" && textarea)) && textarea) {
                 fetchOpts.headers["Content-Type"] = "application/json";
                 fetchOpts.body = textarea.value;
               }
@@ -1499,11 +1714,13 @@ export function renderDocsHtml(spec) {
         renderEndpoints("");
         renderSchemas();
         renderChangelog();
+        syncAuthStatus();
 
         document.getElementById("endpointSearch").addEventListener("input", function (e) {
           const value = e.target.value;
           renderSidebar(value);
           renderEndpoints(value);
+          syncAuthStatus();
         });
       })();
     </script>
