@@ -1728,106 +1728,56 @@ export async function gradeQuizSetInDb(db, { userKey, answers, source = "android
   };
 }
 
-export const RANK_TIERS = [
-  {
-    key: "bronze",
-    label: "브론즈",
-    minPoints: 0,
-    maxPoints: 1499,
-    difficultyProfile: {
-      easy: 4,
-      medium: 1,
-      hard: 0,
-      recommendedLevels: ["하", "중"],
-      primaryOrder: ["easy", "medium", "hard"],
-      description: "기초 문제(하) 위주로 부담 없이 시작합니다.",
-    },
-  },
-  {
-    key: "silver",
-    label: "실버",
-    minPoints: 1500,
-    maxPoints: 4999,
-    difficultyProfile: {
-      easy: 3,
-      medium: 2,
-      hard: 0,
-      recommendedLevels: ["하", "중"],
-      primaryOrder: ["easy", "medium", "hard"],
-      description: "기초(하)와 기본 응용(중) 문제가 고르게 출제됩니다.",
-    },
-  },
-  {
-    key: "gold",
-    label: "골드",
-    minPoints: 5000,
-    maxPoints: 11999,
-    difficultyProfile: {
-      easy: 1,
-      medium: 3,
-      hard: 1,
-      recommendedLevels: ["중", "하", "상"],
-      primaryOrder: ["medium", "easy", "hard"],
-      description: "중급(중) 중심으로 심화(상) 문제가 조금씩 섞입니다.",
-    },
-  },
-  {
-    key: "platinum",
-    label: "플래티넘",
-    minPoints: 12000,
-    maxPoints: 23999,
-    difficultyProfile: {
-      easy: 0,
-      medium: 3,
-      hard: 2,
-      recommendedLevels: ["중", "상"],
-      primaryOrder: ["medium", "hard", "easy"],
-      description: "중급(중)과 심화(상) 문제가 균형 있게 출제됩니다.",
-    },
-  },
-  {
-    key: "diamond",
-    label: "다이아몬드",
-    minPoints: 24000,
-    maxPoints: 44999,
-    difficultyProfile: {
-      easy: 0,
-      medium: 2,
-      hard: 3,
-      recommendedLevels: ["상", "중"],
-      primaryOrder: ["hard", "medium", "easy"],
-      description: "심화(상) 비중이 높아져 실전 난이도가 올라갑니다.",
-    },
-  },
-  {
-    key: "master",
-    label: "마스터",
-    minPoints: 45000,
-    maxPoints: 74999,
-    difficultyProfile: {
-      easy: 0,
-      medium: 1,
-      hard: 4,
-      recommendedLevels: ["상", "중"],
-      primaryOrder: ["hard", "medium", "easy"],
-      description: "고난도(상) 문제 위주로 구성됩니다.",
-    },
-  },
-  {
-    key: "grandmaster",
-    label: "그랜드 마스터",
-    minPoints: 75000,
-    maxPoints: null,
-    difficultyProfile: {
-      easy: 0,
-      medium: 0,
-      hard: 5,
-      recommendedLevels: ["상"],
-      primaryOrder: ["hard", "medium", "easy"],
-      description: "최고 난이도(상) 실전 문제 중심으로 도전합니다.",
-    },
-  },
+const REQUEST_TIER_DEFINITIONS = [
+  ["임차인 (후순위)", "임차인"],
+  ["임차인 (소액우선변제)", "임차인"],
+  ["임차인 (대항력)", "임차인"],
+  ["임차인 (우선변제)", "임차인"],
+  ["임차인 (임차권 등기)", "임차인"],
+  ["임차인 (전세권 포함)", "임차인"],
+  ["전세권자 (배당요구 X)", "전세권자"],
+  ["전세권자 (선순위)", "전세권자"],
+  ["전세권자 (배당요구 O)", "전세권자"],
+  ["전세권자 (경매신청)", "전세권자"],
+  ["소유권자 (지분소유자)", "소유권자"],
+  ["소유권자 (가등기권자)", "소유권자"],
+  ["소유권자 (공유물분할청구권자)", "소유권자"],
+  ["소유권자 (경매신청인)", "소유권자"],
+  ["소유권자 (가처분권자)", "소유권자"],
+  ["유치권자 (유치권신고자)", "유치권자"],
+  ["유치권자 (가짜 유치권자)", "유치권자"],
+  ["유치권자 (일반 유치권자)", "유치권자"],
+  ["근저당권자 (후순위)", "근저당권자"],
+  ["근저당권자 (선순위)", "근저당권자"],
+  ["임대인", "최상위 권리 및 소유"],
+  ["건물주", "최상위 권리 및 소유"],
+  ["당해세채권자 (국가)", "최상위 권리 및 소유"],
 ];
+
+function getRequestTierDifficultyProfile(index) {
+  if (index < 6) {
+    return { easy: 4, medium: 1, hard: 0, recommendedLevels: ["하", "중"], primaryOrder: ["easy", "medium", "hard"], description: "기초 권리분석 문제 위주로 출제됩니다." };
+  }
+  if (index < 11) {
+    return { easy: 2, medium: 3, hard: 0, recommendedLevels: ["중", "하"], primaryOrder: ["medium", "easy", "hard"], description: "기본 권리분석과 응용 문제가 출제됩니다." };
+  }
+  if (index < 17) {
+    return { easy: 0, medium: 3, hard: 2, recommendedLevels: ["중", "상"], primaryOrder: ["medium", "hard", "easy"], description: "중급과 심화 권리분석 문제가 출제됩니다." };
+  }
+  if (index < 22) {
+    return { easy: 0, medium: 1, hard: 4, recommendedLevels: ["상", "중"], primaryOrder: ["hard", "medium", "easy"], description: "고난도 권리분석 문제 위주로 출제됩니다." };
+  }
+  return { easy: 0, medium: 0, hard: 5, recommendedLevels: ["상"], primaryOrder: ["hard", "medium", "easy"], description: "최고 난이도의 실전 권리분석 문제로 출제됩니다." };
+}
+
+export const RANK_TIERS = REQUEST_TIER_DEFINITIONS.map(([label, group], index) => ({
+  key: `lv${index + 1}`,
+  label: `Lv${index + 1} ${label}`,
+  group,
+  minPoints: index * 1000,
+  maxPoints: index < REQUEST_TIER_DEFINITIONS.length - 1 ? (index + 1) * 1000 - 1 : null,
+  difficultyProfile: getRequestTierDifficultyProfile(index),
+}));
 
 export function normalizeDifficultyLevel(rawLevel) {
   const norm = String(rawLevel ?? "").trim().toLowerCase();
@@ -1993,7 +1943,7 @@ export async function deleteWrongSubmissionsForQuestionsFromDb(db, userKey, ques
 export function selectQuestionsForRankTier(
   allItems,
   {
-    tierKey = "bronze",
+    tierKey = "lv1",
     totalPoints = 0,
     dayNum = null,
     limitNum = null,
@@ -2206,13 +2156,8 @@ export function getKstDayOfYear(nowMs = Date.now()) {
 
 export function getCycleTierForOffset(dayOffset) {
   const safeOffset = ((Math.trunc(Number(dayOffset) || 0)) % 365 + 365) % 365;
-  if (safeOffset < 10) return RANK_TIERS[0];   // Days 1-10: bronze
-  if (safeOffset < 26) return RANK_TIERS[1];   // Days 11-26: silver
-  if (safeOffset < 58) return RANK_TIERS[2];   // Days 27-58: gold
-  if (safeOffset < 114) return RANK_TIERS[3];  // Days 59-114: platinum
-  if (safeOffset < 212) return RANK_TIERS[4];  // Days 115-212: diamond
-  if (safeOffset < 351) return RANK_TIERS[5];  // Days 213-351: master
-  return RANK_TIERS[6];                        // Days 352-365: grandmaster
+  const tierIndex = Math.min(RANK_TIERS.length - 1, Math.floor((safeOffset * RANK_TIERS.length) / 365));
+  return RANK_TIERS[tierIndex];
 }
 
 export async function ensureUserStartDayInDb(db, userKey, nowMs = Date.now()) {

@@ -964,14 +964,14 @@ export default {
             const userRank = await getUserRankFromDb(env.DB, resolvedUserKey).catch(() => null);
             rankDifficultyTarget = userRank
               ? { tierKey: userRank.tier.key, totalPoints: userRank.totalPoints }
-              : { tierKey: "bronze", totalPoints: 0 };
+              : { tierKey: "lv1", totalPoints: 0 };
             if (effectiveStartDay === null) {
               effectiveStartDay = await ensureUserStartDayInDb(env.DB, resolvedUserKey).catch(
                 () => getKstDayOfYear()
               );
             }
           } else if (parsed.matchRank === true) {
-            rankDifficultyTarget = { tierKey: "bronze", totalPoints: 0 };
+            rankDifficultyTarget = { tierKey: "lv1", totalPoints: 0 };
             if (effectiveStartDay === null) {
               effectiveStartDay = getKstDayOfYear();
             }
