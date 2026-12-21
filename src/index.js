@@ -33,6 +33,7 @@ import {
   getUserFavoritesFromDb,
   getUserRankFromDb,
   getUserSolvedMapFromDb,
+  getUserLatestSelectionsFromDb,
   recordCommentRankPointsInDb,
   recordRankActivityInDb,
   selectQuestionsForRankTier,
@@ -888,6 +889,47 @@ export default {
           : {};
         const filterMeta = Object.keys(parsed.filters).length > 0 ? { filters: parsed.filters } : {};
 
+        const selectionAuth = await resolveRequestAuth(request, env);
+        const selectionQueryUserKey = (
+          url.searchParams.get("userKey") ||
+          url.searchParams.get("user_key") ||
+          ""
+        ).trim();
+        const resolvedSelectionUserKey = selectionAuth.error
+          ? selectionQueryUserKey
+          : extractUserKey(request, { userKey: selectionQueryUserKey }, "", selectionAuth);
+        const latestSelections = await getUserLatestSelectionsFromDb(
+          env.DB,
+          resolvedSelectionUserKey
+        );
+
+        const attachLatestSelections = (questions) =>
+          questions.map((question) => {
+            const selection = latestSelections.get(String(question.id));
+            if (!selection) {
+              return {
+                ...question,
+                isSubmitted: false,
+                selectedOption: null,
+                selectedOptionIndex: null,
+                submittedAt: null,
+                submissionIsCorrect: null,
+              };
+            }
+
+            const selectedOptionIndex = Array.isArray(question.options)
+              ? question.options.findIndex((option) => option === selection.selectedOption)
+              : -1;
+            return {
+              ...question,
+              isSubmitted: true,
+              selectedOption: selection.selectedOption,
+              selectedOptionIndex: selectedOptionIndex >= 0 ? selectedOptionIndex : null,
+              submittedAt: selection.submittedAt || null,
+              submissionIsCorrect: selection.isCorrect,
+            };
+          });
+
         // Resolve optional auth / userKey for rank-based adaptive difficulty + 365-day circular cycle + solved exclusion
         let rankDifficultyTarget = null;
         let solvedMap = null;
@@ -953,11 +995,13 @@ export default {
                 ? { limit: adaptive.questions.length }
                 : {}),
               rankDifficulty: adaptive.rankDifficulty,
-              questions: adaptive.questions,
+              questions: attachLatestSelections(adaptive.questions),
             };
             return payload;
           }
-          return buildQuestionsResponse(allItems, "db", parsed.dayNum, parsed.limitNum);
+          const standardPayload = buildQuestionsResponse(allItems, "db", parsed.dayNum, parsed.limitNum);
+          standardPayload.questions = attachLatestSelections(standardPayload.questions);
+          return standardPayload;
         };
 
         if (statsParsed.includeStats) {

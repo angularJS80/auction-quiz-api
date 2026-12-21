@@ -381,7 +381,7 @@ export function getOpenApiSpec(serverOrigin = "") {
           operationId: "getQuizQuestionsFromDb",
           summary: "퀴즈 문제은행 조회 (D1 SQLite DB 기반)",
           description:
-            "Cloudflare D1 `questions` 테이블에서 문제를 실시간 조회합니다(`ORDER BY no ASC`). `?category=essential`(필수 문제) 또는 `?category=anyone`(누구나 문제)로 분류별 필터링이 가능하며, `?day=1..365&limit=5` 및 `?includeStats=true` 옵션을 함께 조합할 수 있습니다.",
+            "Cloudflare D1 `questions` 테이블에서 문제를 실시간 조회합니다(`ORDER BY no ASC`). `?category=essential`(필수 문제) 또는 `?category=anyone`(누구나 문제)로 분류별 필터링이 가능하며, `?day=1..365&limit=5` 및 `?includeStats=true` 옵션을 함께 조합할 수 있습니다. Bearer JWT 또는 userKey가 있으면 각 문항에 해당 사용자의 최신 제출 답안(isSubmitted, selectedOption, selectedOptionIndex, submittedAt, submissionIsCorrect)을 함께 반환합니다.",
           parameters: [
             {
               name: "category",
@@ -547,6 +547,11 @@ export function getOpenApiSpec(serverOrigin = "") {
                         answer: 0,
                         explain:
                           "저당권·근저당권·압류·가압류·담보가등기·경매개시결정 중 가장 빠른 2022.04.12 근저당권이 말소기준권리입니다.",
+                        isSubmitted: true,
+                        selectedOption: "2022.04.12 근저당권",
+                        selectedOptionIndex: 0,
+                        submittedAt: "2026-12-20 12:30:00",
+                        submissionIsCorrect: true,
                       },
                     ],
                   },
@@ -2781,6 +2786,31 @@ export function getOpenApiSpec(serverOrigin = "") {
               type: "integer",
               description: "해당 문제를 관심 체크한 전체 사용자 수",
               example: 12,
+            },
+            isSubmitted: {
+              type: "boolean",
+              description: "Bearer JWT 또는 userKey로 조회한 사용자의 최신 제출 이력이 있는지 여부",
+              example: true,
+            },
+            selectedOption: {
+              type: ["string", "null"],
+              description: "사용자가 가장 최근 제출한 보기 텍스트",
+              example: "2022.04.12 근저당권",
+            },
+            selectedOptionIndex: {
+              type: ["integer", "null"],
+              description: "현재 문항 보기 배열에서 사용자가 선택한 보기의 인덱스 (0부터 시작)",
+              example: 0,
+            },
+            submittedAt: {
+              type: ["string", "null"],
+              description: "사용자의 최신 제출 시각",
+              example: "2026-12-20 12:30:00",
+            },
+            submissionIsCorrect: {
+              type: ["boolean", "null"],
+              description: "사용자의 최신 제출 정답 여부",
+              example: true,
             },
             stats: {
               $ref: "#/components/schemas/QuestionStats",

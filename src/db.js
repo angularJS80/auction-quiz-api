@@ -1872,6 +1872,36 @@ export async function getUserSolvedMapFromDb(db, userKey) {
   return map;
 }
 
+export async function getUserLatestSelectionsFromDb(db, userKey) {
+  await ensureQuestionsSchema(db);
+  const trimmedUser = String(userKey ?? "").trim();
+  if (!trimmedUser) return new Map();
+
+  const res = await db
+    .prepare(
+      `SELECT question_id, selected_option, is_correct, source, created_at
+       FROM submissions
+       WHERE user_key = ?1
+       ORDER BY id DESC`
+    )
+    .bind(trimmedUser)
+    .all();
+
+  const map = new Map();
+  for (const row of res?.results || []) {
+    const questionId = String(row.question_id ?? "");
+    if (questionId && !map.has(questionId)) {
+      map.set(questionId, {
+        selectedOption: String(row.selected_option ?? ""),
+        isCorrect: Number(row.is_correct ?? 0) === 1,
+        source: String(row.source ?? ""),
+        submittedAt: String(row.created_at ?? ""),
+      });
+    }
+  }
+  return map;
+}
+
 export function selectQuestionsForRankTier(
   allItems,
   {
