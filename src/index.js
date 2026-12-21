@@ -10,7 +10,9 @@ import {
   getCategoryLabel,
   getCommentsForQuestionFromDb,
   getKstDayOfYear,
+  getQuestionByIdFromDb,
   getQuestionsFromDb,
+  getQuestionsMissingStudyInfoFromDb,
   getQuestionsSchemaStatus,
   getQuestionsWithStatsFromDb,
   gradeQuizSetInDb,
@@ -24,6 +26,7 @@ import {
   shuffleQuestionsAnswersInDb,
   tryAcquireAiAutoRunLock,
   updateAiAutoConfigInDb,
+  updateQuestionStudyInfoBatchInDb,
   RANK_RULES,
   RANK_TIERS,
   SUPPORTED_AI_MODELS,
@@ -661,6 +664,190 @@ async function generateAndInsertAiQuestions(db, env, options = {}) {
   };
 }
 
+async function generateStudyInfoWithGemini(db, env, questionsMissingStudyInfo, model = null) {
+  const apiKey = env.GEMINI_API_KEY || env.GOOGLE_API_KEY;
+  if (!apiKey) {
+    const err = new Error("GEMINI_API_KEY 또는 GOOGLE_API_KEY 환경 변수가 설정되어 있지 않습니다.");
+    err.status = 500;
+    throw err;
+  }
+
+  const items = (Array.isArray(questionsMissingStudyInfo) ? questionsMissingStudyInfo : [])
+    .filter((item) => item && String(item.id || "").trim() && String(item.q || "").trim())
+    .slice(0, 20);
+
+  let targetModel = String(model || "").trim();
+  if (!targetModel) {
+    const autoConfig = await getAiAutoConfigFromDb(db).catch(() => null);
+    targetModel = String(autoConfig?.model || "").trim() || "gemini-2.5-flash";
+  }
+
+  if (items.length === 0) {
+    return { generatedCount: 0, entries: [], model: targetModel };
+  }
+
+  const questionsBlock = items
+    .map((item, idx) => {
+      const optionsText = Array.isArray(item.options)
+        ? item.options.map((opt, oIdx) => `  (${oIdx + 1}) ${opt}`).join("\n")
+        : "";
+      return [
+        `[문항 ${idx + 1}]`,
+        `id: ${item.id}`,
+        `주제(topic): ${item.topic || ""}`,
+        `난이도(level): ${item.level || "중"}`,
+        `문제(q): ${item.q || ""}`,
+        optionsText ? `보기:\n${optionsText}` : "",
+        item.explain ? `참고 해설(정답 노출 금지): ${item.explain}` : "",
+      ]
+        .filter(Boolean)
+        .join("\n");
+    })
+    .join("\n\n---\n\n");
+
+  const prompt = `아래의 주택 경매 권리분석 퀴즈 문항들에 대해, 사용자가 문제를 풀기 전 카드 한 화면에서 읽을 수 있는 핵심 '학습하기 정보(studyInfo)'를 각각 작성해 주세요.
+
+작성 규칙:
+1. 각 문항의 id를 정확히 유지하여 JSON 배열로 반환하세요.
+2. 분량은 문항당 150~280자 내외로, 카드 한 화면에 깔끔하게 들어오도록 핵심 법리·판례 기준·체크포인트 2~4가지를 간명하게 요약하세요.
+3. 사용자가 문제를 스스로 추론해 풀 수 있도록 개념과 판단 기준만 안내하고, **절대 정답 보기 번호(예: 1번, 2번 등)나 "정답은 ~이다" 같은 직접적인 정답 스포일러를 포함하지 마세요.**
+4. 대한민국 주택임대차보호법, 민사집행법 등 현행 법리에 부합하는 정확한 내용만 작성하세요.
+
+대상 문항:
+${questionsBlock}`;
+
+  const ai = new GoogleGenAI({
+    apiKey,
+    httpOptions: { headers: { "User-Agent": "aistudio-build" } },
+  });
+
+  let interaction;
+  try {
+    interaction = await ai.interactions.create({
+      model: targetModel,
+      input: prompt,
+      system_instruction:
+        "당신은 대한민국 부동산 경매 권리분석 전문 강사입니다. 학습자가 퀴즈를 풀기 전 카드 화면에서 핵심 개념을 빠르게 학습할 수 있도록 정확한 학습 요약(studyInfo)을 지정된 JSON 배열 스키마로만 응답하세요. 정답 번호를 직접 노출하지 마세요.",
+      store: false,
+      response_format: {
+        type: "text",
+        mime_type: "application/json",
+        schema: {
+          type: "array",
+          items: {
+            type: "object",
+            properties: {
+              id: { type: "string", description: "원본 문항 ID" },
+              studyInfo: {
+                type: "string",
+                description: "문제를 풀기 전 카드 화면에 표시할 핵심 학습하기 정보 (정답 번호 스포일러 금지)",
+              },
+            },
+            required: ["id", "studyInfo"],
+          },
+        },
+      },
+    });
+  } catch (apiErr) {
+    const err = new Error(`Gemini API 호출 실패: ${apiErr instanceof Error ? apiErr.message : String(apiErr)}`);
+    if (apiErr && typeof apiErr === "object" && typeof apiErr.status === "number") {
+      err.status = apiErr.status;
+    }
+    throw err;
+  }
+
+  const textContent = interaction?.output_text;
+  if (!textContent) {
+    throw new Error("Gemini API에서 학습 정보 응답 텍스트를 받지 못했습니다.");
+  }
+
+  let cleaned = textContent.trim();
+  if (cleaned.startsWith("```json")) {
+    cleaned = cleaned.slice(7);
+  } else if (cleaned.startsWith("```")) {
+    cleaned = cleaned.slice(3);
+  }
+  if (cleaned.endsWith("```")) {
+    cleaned = cleaned.slice(0, -3);
+  }
+  cleaned = cleaned.trim();
+
+  let parsed;
+  try {
+    parsed = JSON.parse(cleaned);
+  } catch (parseErr) {
+    throw new Error(`Gemini 학습 정보 응답 JSON 파싱 실패: ${parseErr.message}`);
+  }
+
+  if (!Array.isArray(parsed)) {
+    if (parsed && typeof parsed === "object" && (parsed.studyInfo || parsed.study_info)) {
+      parsed = [parsed];
+    } else {
+      throw new Error("Gemini 학습 정보 응답이 JSON 배열 형식이 아닙니다.");
+    }
+  }
+
+  const validIds = new Set(items.map((item) => String(item.id)));
+  const entryMap = new Map();
+  for (let i = 0; i < parsed.length; i++) {
+    const row = parsed[i];
+    if (!row || typeof row !== "object") continue;
+    let id = String(row.id ?? "").trim();
+    if (!id && items.length === 1 && i === 0) {
+      id = String(items[0].id);
+    }
+    const studyInfo = String(row.studyInfo ?? row.study_info ?? "").trim();
+    if (id && validIds.has(id) && studyInfo) {
+      entryMap.set(id, studyInfo);
+    }
+  }
+
+  const entries = Array.from(entryMap.entries()).map(([id, studyInfo]) => ({ id, studyInfo }));
+  if (entries.length > 0) {
+    await updateQuestionStudyInfoBatchInDb(db, entries);
+  }
+
+  return {
+    generatedCount: entries.length,
+    entries,
+    model: targetModel,
+  };
+}
+
+async function enrichQuestionsWithStudyInfo(db, env, questions, options = {}) {
+  if (!Array.isArray(questions) || questions.length === 0) {
+    return questions;
+  }
+  const apiKey = env.GEMINI_API_KEY || env.GOOGLE_API_KEY;
+  if (!apiKey) {
+    return questions;
+  }
+
+  const maxBatch = Math.min(Math.max(Number(options.maxBatch ?? 10) || 10, 1), 20);
+  const missing = questions
+    .filter((q) => q && !String(q.studyInfo ?? "").trim())
+    .slice(0, maxBatch);
+
+  if (missing.length === 0) {
+    return questions;
+  }
+
+  try {
+    const result = await generateStudyInfoWithGemini(db, env, missing, options.model || null);
+    if (!result.entries || result.entries.length === 0) {
+      return questions;
+    }
+    const generatedMap = new Map(result.entries.map((entry) => [String(entry.id), entry.studyInfo]));
+    return questions.map((q) => {
+      const gen = generatedMap.get(String(q.id));
+      return gen ? { ...q, studyInfo: gen } : q;
+    });
+  } catch (err) {
+    console.warn("Auto studyInfo generation warning:", err);
+    return questions;
+  }
+}
+
 export default {
   async fetch(request, env) {
     const url = new URL(request.url);
@@ -1082,6 +1269,9 @@ export default {
           return standardPayload;
         };
 
+        const autoStudyInfoParam = (url.searchParams.get("autoStudyInfo") ?? "").trim().toLowerCase();
+        const shouldAutoStudyInfo = autoStudyInfoParam !== "false" && autoStudyInfoParam !== "0";
+
         if (statsParsed.includeStats) {
           const { questions, summary } = await getQuestionsWithStatsFromDb(env.DB, {
             category: parsed.categoryFilter,
@@ -1093,6 +1283,14 @@ export default {
             sort: parsed.sort,
           });
           const payload = buildAdaptiveOrStandardPayload(questions);
+          if (
+            shouldAutoStudyInfo &&
+            Array.isArray(payload.questions) &&
+            payload.questions.length > 0 &&
+            (parsed.dayNum !== null || parsed.limitNum !== null || payload.questions.length <= 10)
+          ) {
+            payload.questions = await enrichQuestionsWithStudyInfo(env.DB, env, payload.questions);
+          }
           return jsonResponse({
             ...payload,
             ...categoryMeta,
@@ -1111,6 +1309,14 @@ export default {
           sort: parsed.sort,
         });
         const payload = buildAdaptiveOrStandardPayload(dbQuestions);
+        if (
+          shouldAutoStudyInfo &&
+          Array.isArray(payload.questions) &&
+          payload.questions.length > 0 &&
+          (parsed.dayNum !== null || parsed.limitNum !== null || payload.questions.length <= 10)
+        ) {
+          payload.questions = await enrichQuestionsWithStudyInfo(env.DB, env, payload.questions);
+        }
         return jsonResponse({
           ...payload,
           ...categoryMeta,
@@ -1591,6 +1797,85 @@ export default {
         );
       }
     }
+
+    const studyInfoMatch = url.pathname.match(/^\/api\/questions\/([^/]+)\/study-info$/);
+    if (studyInfoMatch && request.method === "POST") {
+      if (!env.DB) {
+        return jsonResponse(
+          {
+            ok: false,
+            error: "D1 바인딩(DB)이 연결되어 있지 않습니다.",
+          },
+          500
+        );
+      }
+      try {
+        const auth = await resolveRequestAuth(request, env);
+        if (auth.error) {
+          return jsonResponse({ ok: false, error: auth.error }, 401);
+        }
+
+        const questionId = decodeURIComponent(studyInfoMatch[1]).trim();
+        if (!questionId) {
+          return jsonResponse({ ok: false, error: "문항 ID가 필요합니다." }, 400);
+        }
+
+        const question = await getQuestionByIdFromDb(env.DB, questionId);
+        if (!question) {
+          return jsonResponse({ ok: false, error: "해당 ID의 문제를 찾을 수 없습니다." }, 404);
+        }
+
+        const body = await request.json().catch(() => ({}));
+        const forceRegenerate = Boolean(
+          body && typeof body === "object" && body.force === true && auth.isAdmin
+        );
+
+        if (question.studyInfo && question.studyInfo.trim() && !forceRegenerate) {
+          return jsonResponse({
+            ok: true,
+            id: question.id,
+            studyInfo: question.studyInfo,
+            generated: false,
+            cached: true,
+          });
+        }
+
+        const requestedModel =
+          body && typeof body === "object" && body.model ? String(body.model).trim() : null;
+        const result = await generateStudyInfoWithGemini(env.DB, env, [question], requestedModel);
+        const generatedEntry = result.entries?.[0];
+        if (!generatedEntry || !generatedEntry.studyInfo) {
+          return jsonResponse(
+            {
+              ok: false,
+              error: "AI가 학습 정보를 생성하지 못했습니다.",
+            },
+            500
+          );
+        }
+
+        return jsonResponse({
+          ok: true,
+          id: question.id,
+          studyInfo: generatedEntry.studyInfo,
+          generated: true,
+          cached: false,
+          model: result.model,
+        });
+      } catch (err) {
+        const status =
+          err && typeof err === "object" && typeof err.status === "number" ? err.status : 500;
+        return jsonResponse(
+          {
+            ok: false,
+            error: status !== 500 ? err.message : "AI 학습 정보 생성 중 오류가 발생했습니다.",
+            detail: err instanceof Error ? err.message : String(err),
+          },
+          status
+        );
+      }
+    }
+
     if (url.pathname === "/api/admin/questions/ai-models" && request.method === "GET") {
       return jsonResponse({
         ok: true,
@@ -1797,6 +2082,54 @@ export default {
             error: status !== 500 ? err.message : "AI 문제 자동 생성 및 등록 중 오류가 발생했습니다.",
             detail: err instanceof Error ? err.message : String(err),
             ...(err && typeof err === "object" && err.raw ? { raw: err.raw } : {}),
+          },
+          status
+        );
+      }
+    }
+
+    if (url.pathname === "/api/admin/questions/generate-study-info" && request.method === "POST") {
+      try {
+        const body = await request.json().catch(() => ({}));
+        const limit = Math.min(Math.max(Number(body?.limit ?? 10) || 10, 1), 20);
+        const force = Boolean(body?.force === true);
+        const requestedModel = body?.model ? String(body.model).trim() : null;
+
+        let targets = [];
+        if (Array.isArray(body?.questionIds) && body.questionIds.length > 0) {
+          const uniqueIds = [...new Set(body.questionIds.map((id) => String(id ?? "").trim()).filter(Boolean))].slice(0, 20);
+          const fetched = await Promise.all(uniqueIds.map((id) => getQuestionByIdFromDb(env.DB, id)));
+          targets = fetched.filter((q) => q && (force || !String(q.studyInfo ?? "").trim()));
+        } else {
+          targets = await getQuestionsMissingStudyInfoFromDb(env.DB, limit);
+        }
+
+        if (targets.length === 0) {
+          return jsonResponse({
+            ok: true,
+            dataSource: "db",
+            generatedCount: 0,
+            items: [],
+            message: "학습 정보가 비어 있는 문제가 없습니다.",
+          });
+        }
+
+        const result = await generateStudyInfoWithGemini(env.DB, env, targets, requestedModel);
+        return jsonResponse({
+          ok: true,
+          dataSource: "db",
+          model: result.model,
+          generatedCount: result.generatedCount,
+          items: result.entries,
+        });
+      } catch (err) {
+        const status =
+          err && typeof err === "object" && typeof err.status === "number" ? err.status : 500;
+        return jsonResponse(
+          {
+            ok: false,
+            error: status !== 500 ? err.message : "학습 정보 일괄 생성 중 오류가 발생했습니다.",
+            detail: err instanceof Error ? err.message : String(err),
           },
           status
         );

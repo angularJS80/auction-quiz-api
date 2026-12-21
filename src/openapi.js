@@ -4,9 +4,19 @@
  * so both `/openapi.json` and `/docs` stay in sync for frontend developers.
  */
 
-export const API_VERSION = "1.30.0";
+export const API_VERSION = "1.31.0";
 
 export const API_CHANGELOG = [
+  {
+    version: "1.31.0",
+    date: "2026-12-21",
+    summary: "학습 정보(studyInfo) 누락 시 AI 즉시 자동 생성·DB 저장 및 온디맨드/일괄 생성 API 추가",
+    changes: [
+      "GET /api/db/questions?day=N(또는 limit 지정) 조회 시 studyInfo가 비어 있는 문항이 있으면 즉시 Gemini AI로 학습 정보를 생성해 D1 DB에 저장 후 바로 반환 (?autoStudyInfo=false로 비활성화 가능)",
+      "POST /api/questions/{id}/study-info 엔드포인트 추가 (특정 문항의 studyInfo가 없을 때 즉시 AI로 생성·저장하고, 이미 존재하면 저장된 캐시를 즉시 반환)",
+      "POST /api/admin/questions/generate-study-info 엔드포인트 추가 (관리자용 studyInfo 누락 문항 일괄 생성·보강)",
+    ],
+  },
   {
     version: "1.30.0",
     date: "2026-12-21",
@@ -532,6 +542,17 @@ export function getOpenApiSpec(serverOrigin = "") {
                 enum: ["all", "web", "android"],
                 default: "all",
                 example: "all",
+              },
+            },
+            {
+              name: "autoStudyInfo",
+              in: "query",
+              required: false,
+              description: "day 또는 limit 지정(또는 10문항 이하) 조회 시 studyInfo가 비어 있는 문항에 대해 AI로 학습 정보를 즉시 생성·저장해 함께 반환할지 여부 (기본값 true)",
+              schema: {
+                type: "boolean",
+                default: true,
+                example: true,
               },
             },
           ],
@@ -1463,6 +1484,171 @@ export function getOpenApiSpec(serverOrigin = "") {
             },
             404: {
               description: "해당 ID의 문항이 존재하지 않음",
+              content: {
+                "application/json": {
+                  schema: { $ref: "#/components/schemas/ErrorResponse" },
+                },
+              },
+            },
+          },
+        },
+      },
+      "/api/questions/{id}/study-info": {
+        post: {
+          tags: ["User"],
+          operationId: "ensureQuestionStudyInfo",
+          summary: "문항별 학습하기 정보(studyInfo) 즉시 AI 생성 및 조회",
+          description:
+            "특정 문항의 학습하기 정보(`studyInfo`)가 비어 있으면 즉시 Gemini AI를 호출해 생성·D1 DB에 저장한 뒤 반환합니다. 이미 저장된 학습 정보가 있으면 AI를 다시 호출하지 않고 저장된 값을 즉시 반환합니다. (관리자가 `force: true` 전달 시 재생성 가능)",
+          parameters: [
+            {
+              name: "id",
+              in: "path",
+              required: true,
+              description: "문항 ID (예: q_1)",
+              schema: {
+                type: "string",
+                example: "q_1",
+              },
+            },
+          ],
+          requestBody: {
+            required: false,
+            content: {
+              "application/json": {
+                schema: {
+                  type: "object",
+                  properties: {
+                    model: {
+                      type: "string",
+                      description: "생성에 사용할 Gemini AI 모델 (선택, 미지정 시 서버 설정 모델 사용)",
+                      example: "gemini-2.5-flash",
+                    },
+                    force: {
+                      type: "boolean",
+                      default: false,
+                      description: "관리자 인증 시 기존 studyInfo가 있어도 강제 재생성 여부",
+                      example: false,
+                    },
+                  },
+                },
+              },
+            },
+          },
+          responses: {
+            200: {
+              description: "학습하기 정보 조회 또는 즉시 생성 성공",
+              content: {
+                "application/json": {
+                  example: {
+                    ok: true,
+                    id: "q_1",
+                    studyInfo: "말소기준권리(저당권·근저당권·압류·가압류 등)보다 뒤에 등기된 권리는 경매 낙찰로 소멸합니다.",
+                    generated: true,
+                    cached: false,
+                    model: "gemini-2.5-flash",
+                  },
+                },
+              },
+            },
+            401: {
+              description: "유효하지 않은 인증 토큰",
+              content: {
+                "application/json": {
+                  schema: { $ref: "#/components/schemas/ErrorResponse" },
+                },
+              },
+            },
+            404: {
+              description: "해당 ID의 문항을 찾을 수 없음",
+              content: {
+                "application/json": {
+                  schema: { $ref: "#/components/schemas/ErrorResponse" },
+                },
+              },
+            },
+            500: {
+              description: "Gemini API 키 미설정 또는 AI 생성 오류",
+              content: {
+                "application/json": {
+                  schema: { $ref: "#/components/schemas/ErrorResponse" },
+                },
+              },
+            },
+          },
+        },
+      },
+      "/api/admin/questions/generate-study-info": {
+        post: {
+          tags: ["Admin"],
+          operationId: "batchGenerateStudyInfo",
+          summary: "[관리자] 학습하기 정보(studyInfo) 누락 문항 일괄 AI 생성 및 저장",
+          description:
+            "기존 D1 DB 문항 중 `studyInfo`가 비어 있는 문항(최대 20개) 또는 지정한 `questionIds` 목록에 대해 Gemini AI로 학습하기 정보를 일괄 생성하고 D1 DB에 저장합니다. (관리자 인증 및 권한 필요)",
+          requestBody: {
+            required: false,
+            content: {
+              "application/json": {
+                schema: {
+                  type: "object",
+                  properties: {
+                    questionIds: {
+                      type: "array",
+                      items: { type: "string" },
+                      description: "특정 문항 ID 목록만 대상으로 생성할 경우 지정 (선택, 최대 20개)",
+                    },
+                    limit: {
+                      type: "integer",
+                      minimum: 1,
+                      maximum: 20,
+                      default: 10,
+                      description: "questionIds 미지정 시 누락 문항을 앞에서부터 처리할 개수 (기본 10개, 최대 20개)",
+                    },
+                    force: {
+                      type: "boolean",
+                      default: false,
+                      description: "questionIds 지정 시 이미 studyInfo가 있는 문항도 덮어쓸지 여부",
+                    },
+                    model: {
+                      type: "string",
+                      description: "생성에 사용할 Gemini AI 모델 (선택)",
+                      example: "gemini-2.5-flash",
+                    },
+                  },
+                },
+              },
+            },
+          },
+          responses: {
+            200: {
+              description: "학습 정보 일괄 생성 성공",
+              content: {
+                "application/json": {
+                  example: {
+                    ok: true,
+                    dataSource: "db",
+                    model: "gemini-2.5-flash",
+                    generatedCount: 5,
+                    items: [
+                      {
+                        id: "q_1",
+                        studyInfo: "말소기준권리 이후 설정된 임차권·가압류 등은 원칙적으로 매각으로 소멸합니다.",
+                      },
+                    ],
+                  },
+                },
+              },
+            },
+            401: {
+              description: "관리자 인증 실패",
+              content: {
+                "application/json": {
+                  schema: { $ref: "#/components/schemas/ErrorResponse" },
+                },
+              },
+            },
+            500: {
+              description: "Gemini API 키 미설정 또는 AI 생성 오류",
               content: {
                 "application/json": {
                   schema: { $ref: "#/components/schemas/ErrorResponse" },

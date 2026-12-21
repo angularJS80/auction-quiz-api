@@ -272,8 +272,8 @@ export async function seedQuestionsToDb(db, questions) {
   await ensureQuestionsSchema(db, { force: true });
 
   const upsertSql = `
-    INSERT INTO questions (id, no, category, author_key, level, topic, q, options, answer, explain, updated_at)
-    VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, datetime('now'))
+    INSERT INTO questions (id, no, category, author_key, level, topic, q, options, answer, explain, study_info, updated_at)
+    VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, datetime('now'))
     ON CONFLICT(id) DO UPDATE SET
       no = excluded.no,
       category = excluded.category,
@@ -284,6 +284,10 @@ export async function seedQuestionsToDb(db, questions) {
       options = excluded.options,
       answer = excluded.answer,
       explain = excluded.explain,
+      study_info = CASE
+        WHEN excluded.study_info != '' THEN excluded.study_info
+        ELSE questions.study_info
+      END,
       updated_at = datetime('now')
   `;
 
@@ -300,7 +304,8 @@ export async function seedQuestionsToDb(db, questions) {
         String(item.q ?? ""),
         JSON.stringify(Array.isArray(item.options) ? item.options : []),
         Number(item.answer ?? 0),
-        String(item.explain ?? "")
+        String(item.explain ?? ""),
+        String(item.studyInfo ?? item.study_info ?? "").trim()
       )
   );
 
@@ -484,6 +489,110 @@ export async function getQuestionsFromDb(db, options = {}) {
       favoriteCount,
     };
   });
+}
+
+export async function getQuestionByIdFromDb(db, id) {
+  await ensureQuestionsSchema(db);
+  const trimmedId = String(id ?? "").trim();
+  if (!trimmedId) return null;
+
+  const row = await db
+    .prepare(
+      "SELECT id, no, category, author_key, level, topic, q, options, answer, explain, study_info FROM questions WHERE id = ?1 LIMIT 1"
+    )
+    .bind(trimmedId)
+    .first();
+
+  if (!row) return null;
+
+  let parsedOptions = [];
+  try {
+    const val = JSON.parse(row.options);
+    parsedOptions = Array.isArray(val) ? val : [];
+  } catch {
+    parsedOptions = [];
+  }
+  const normalizedCategory = row.category === "anyone" ? "anyone" : "essential";
+
+  return {
+    id: row.id,
+    no: Number(row.no),
+    category: normalizedCategory,
+    categoryLabel: getCategoryLabel(normalizedCategory),
+    authorKey: row.author_key || "admin",
+    level: row.level,
+    topic: row.topic,
+    q: row.q,
+    options: parsedOptions,
+    answer: Number(row.answer),
+    explain: row.explain,
+    studyInfo: String(row.study_info ?? ""),
+  };
+}
+
+export async function getQuestionsMissingStudyInfoFromDb(db, limit = 10) {
+  await ensureQuestionsSchema(db);
+  const safeLimit = Math.min(Math.max(Number(limit) || 10, 1), 20);
+  const res = await db
+    .prepare(
+      `SELECT id, no, category, author_key, level, topic, q, options, answer, explain, study_info
+       FROM questions
+       WHERE TRIM(COALESCE(study_info, '')) = ''
+       ORDER BY no ASC, id ASC
+       LIMIT ?1`
+    )
+    .bind(safeLimit)
+    .all();
+
+  return (res?.results || []).map((row) => {
+    let parsedOptions = [];
+    try {
+      const val = JSON.parse(row.options);
+      parsedOptions = Array.isArray(val) ? val : [];
+    } catch {
+      parsedOptions = [];
+    }
+    const normalizedCategory = row.category === "anyone" ? "anyone" : "essential";
+    return {
+      id: row.id,
+      no: Number(row.no),
+      category: normalizedCategory,
+      categoryLabel: getCategoryLabel(normalizedCategory),
+      authorKey: row.author_key || "admin",
+      level: row.level,
+      topic: row.topic,
+      q: row.q,
+      options: parsedOptions,
+      answer: Number(row.answer),
+      explain: row.explain,
+      studyInfo: String(row.study_info ?? ""),
+    };
+  });
+}
+
+export async function updateQuestionStudyInfoBatchInDb(db, entries) {
+  await ensureQuestionsSchema(db);
+  const validEntries = (Array.isArray(entries) ? entries : [])
+    .map((entry) => ({
+      id: String(entry?.id ?? "").trim(),
+      studyInfo: String(entry?.studyInfo ?? "").trim(),
+    }))
+    .filter((entry) => entry.id && entry.studyInfo);
+
+  if (validEntries.length === 0) return 0;
+
+  const statements = validEntries.map((entry) =>
+    db
+      .prepare("UPDATE questions SET study_info = ?1, updated_at = datetime('now') WHERE id = ?2")
+      .bind(entry.studyInfo, entry.id)
+  );
+
+  const BATCH_SIZE = 50;
+  for (let i = 0; i < statements.length; i += BATCH_SIZE) {
+    await db.batch(statements.slice(i, i + BATCH_SIZE));
+  }
+
+  return validEntries.length;
 }
 
 export async function insertQuestionToDb(db, input) {
