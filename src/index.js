@@ -1054,6 +1054,10 @@ export default {
               ...(parsed.dayNum !== null || parsed.limitNum !== null
                 ? { limit: adaptive.questions.length }
                 : {}),
+              hasNewQuestions: adaptive.hasNewQuestions,
+              allSolved: adaptive.allSolved,
+              unsolvedCount: adaptive.unsolvedCount,
+              ...(adaptive.message ? { message: adaptive.message } : {}),
               rankDifficulty: adaptive.rankDifficulty,
               questions: attachLatestSelections(adaptive.questions, selectionScopeMap),
             };
@@ -1061,6 +1065,12 @@ export default {
           }
           const standardPayload = buildQuestionsResponse(allItems, "db", parsed.dayNum, parsed.limitNum);
           standardPayload.questions = attachLatestSelections(standardPayload.questions, selectionScopeMap);
+          if (allItems.length === 0) {
+            standardPayload.hasNewQuestions = false;
+            standardPayload.allSolved = false;
+            standardPayload.unsolvedCount = 0;
+            standardPayload.message = "등록된 문제가 없습니다.";
+          }
           return standardPayload;
         };
 

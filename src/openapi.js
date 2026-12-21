@@ -4,9 +4,18 @@
  * so both `/openapi.json` and `/docs` stay in sync for frontend developers.
  */
 
-export const API_VERSION = "1.28.0";
+export const API_VERSION = "1.29.0";
 
 export const API_CHANGELOG = [
+  {
+    version: "1.29.0",
+    date: "2026-12-21",
+    summary: "모든 문제 풀이 완료 시 중복 재출제 중단 및 '신규 문제가 없습니다' 상태·메시지 반환",
+    changes: [
+      "GET /api/db/questions?day=N 호출 시 미풀이 신규 문제가 모두 소진된 경우 기존 문제를 중복 출제하지 않고 questions: [], limit: 0 반환",
+      "응답 및 rankDifficulty에 hasNewQuestions, allSolved, unsolvedCount, message('신규 문제가 없습니다. 현재 등록된 모든 문제를 이미 풀었습니다.') 필드 추가",
+    ],
+  },
   {
     version: "1.28.0",
     date: "2026-12-21",
@@ -391,7 +400,7 @@ export function getOpenApiSpec(serverOrigin = "") {
           operationId: "getQuizQuestionsFromDb",
           summary: "퀴즈 문제은행 조회 (D1 SQLite DB 기반)",
           description:
-            "Cloudflare D1 `questions` 테이블에서 문제를 실시간 조회합니다(`ORDER BY no ASC`). `?category=essential`(필수 문제) 또는 `?category=anyone`(누구나 문제)로 분류별 필터링이 가능하며, `?day=1..365&limit=5` 및 `?includeStats=true` 옵션을 함께 조합할 수 있습니다. Bearer JWT 또는 userKey가 있을 때, `day`를 지정하면 제출 이력의 `quiz_day` 값을 기준으로 해당 일차에 이미 제출한 기록이 있는 경우 해당 일차의 제출 문항·답안(isSubmitted: true)을 반환하고, 제출 기록이 없는 일차는 미풀이(isSubmitted: false) 상태로 미풀이 문항을 우선 출제합니다.",
+            "Cloudflare D1 `questions` 테이블에서 문제를 실시간 조회합니다(`ORDER BY no ASC`). `?category=essential`(필수 문제) 또는 `?category=anyone`(누구나 문제)로 분류별 필터링이 가능하며, `?day=1..365&limit=5` 및 `?includeStats=true` 옵션을 함께 조합할 수 있습니다. Bearer JWT 또는 userKey가 있을 때, `day`를 지정하면 제출 이력의 `quiz_day` 값을 기준으로 해당 일차에 이미 제출한 기록이 있는 경우 해당 일차의 제출 문항·답안(isSubmitted: true)을 반환하고, 제출 기록이 없는 일차는 미풀이(isSubmitted: false) 상태의 신규 문항만 출제합니다. 등록된 모든 문제를 이미 풀어서 남은 신규 문제가 없으면 중복 재출제하지 않고 `questions: []`, `hasNewQuestions: false`, `allSolved: true`, `message: '신규 문제가 없습니다...'`를 반환합니다.",
           parameters: [
             {
               name: "category",
@@ -3182,6 +3191,26 @@ export function getOpenApiSpec(serverOrigin = "") {
               type: "integer",
               description: "day 또는 limit 쿼리 파라미터를 전달한 경우 포함되는 반환 문항 수",
               example: 5,
+            },
+            hasNewQuestions: {
+              type: "boolean",
+              description: "현재 사용자 기준으로 아직 풀지 않은 신규 문제 잔여 여부",
+              example: true,
+            },
+            allSolved: {
+              type: "boolean",
+              description: "등록된 모든 문제를 이미 풀어 신규 문제가 전혀 없는지 여부",
+              example: false,
+            },
+            unsolvedCount: {
+              type: "integer",
+              description: "남아 있는 미풀이 신규 문제 수",
+              example: 15,
+            },
+            message: {
+              type: "string",
+              description: "신규 문제가 없거나 등록된 문제가 없을 때 전달되는 안내 메시지",
+              example: "신규 문제가 없습니다. 현재 등록된 모든 문제를 이미 풀었습니다.",
             },
             summary: {
               $ref: "#/components/schemas/QuestionsStatsSummary",

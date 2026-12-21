@@ -2005,49 +2005,44 @@ export function selectQuestionsForRankTier(
   const hasSolvedMap = solvedMap instanceof Map;
   const buckets = { easy: [], medium: [], hard: [] };
   const unsolvedBuckets = { easy: [], medium: [], hard: [] };
-  const solvedBuckets = { easy: [], medium: [], hard: [] };
   let totalUnsolvedCount = 0;
 
   for (const item of allItems) {
     const levelKey = normalizeDifficultyLevel(item.level);
     buckets[levelKey].push(item);
-    if (hasSolvedMap) {
-      if (solvedMap.has(item.id)) {
-        solvedBuckets[levelKey].push(item);
-      } else {
-        unsolvedBuckets[levelKey].push(item);
-        totalUnsolvedCount += 1;
-      }
+    if (hasSolvedMap && !solvedMap.has(item.id)) {
+      unsolvedBuckets[levelKey].push(item);
+      totalUnsolvedCount += 1;
     }
   }
 
-  if (hasSolvedMap) {
-    for (const key of ["easy", "medium", "hard"]) {
-      solvedBuckets[key].sort((a, b) => {
-        const aId = solvedMap.get(a.id)?.lastSubmissionId ?? 0;
-        const bId = solvedMap.get(b.id)?.lastSubmissionId ?? 0;
-        return aId - bId || Number(a.no ?? 0) - Number(b.no ?? 0);
-      });
-    }
-  }
+  const allSolved = hasSolvedMap && total > 0 && totalUnsolvedCount === 0;
+  const hasNewQuestions = hasSolvedMap ? totalUnsolvedCount > 0 : total > 0;
+  const emptyMessage =
+    total === 0
+      ? "등록된 문제가 없습니다."
+      : allSolved
+        ? "신규 문제가 없습니다. 현재 등록된 모든 문제를 이미 풀었습니다."
+        : null;
 
   if (dayNum === null) {
     const ordered = [];
     if (hasSolvedMap) {
       for (const key of profile.primaryOrder) ordered.push(...unsolvedBuckets[key]);
-      for (const key of profile.primaryOrder) ordered.push(...solvedBuckets[key]);
     } else {
       for (const key of profile.primaryOrder) ordered.push(...buckets[key]);
     }
-    const questions = limitNum !== null ? ordered.slice(0, Math.min(limitNum, total)) : ordered;
+    const questions = limitNum !== null ? ordered.slice(0, Math.min(limitNum, ordered.length)) : ordered;
     const actualMix = { easy: 0, medium: 0, hard: 0 };
-    let reusedCount = 0;
     for (const q of questions) {
       actualMix[normalizeDifficultyLevel(q.level)] += 1;
-      if (hasSolvedMap && solvedMap.has(q.id)) reusedCount += 1;
     }
     return {
       questions,
+      hasNewQuestions,
+      allSolved,
+      unsolvedCount: hasSolvedMap ? totalUnsolvedCount : total,
+      ...(emptyMessage ? { message: emptyMessage } : {}),
       rankDifficulty: {
         applied: true,
         tier: tier.key,
@@ -2060,7 +2055,14 @@ export function selectQuestionsForRankTier(
         totalPoints,
         targetMix: { easy: profile.easy, medium: profile.medium, hard: profile.hard },
         actualMix,
-        ...(hasSolvedMap ? { unsolvedCount: totalUnsolvedCount, reusedCount } : {}),
+        ...(hasSolvedMap
+          ? {
+              unsolvedCount: totalUnsolvedCount,
+              reusedCount: 0,
+              allSolved,
+              hasNewQuestions,
+            }
+          : {}),
         recommendedLevels: profile.recommendedLevels,
         description: profile.description,
       },
@@ -2073,8 +2075,7 @@ export function selectQuestionsForRankTier(
   const pickedIds = new Set();
 
   // Always advance by dayOffset across each FULL difficulty bucket (수건 돌리기),
-  // prioritizing unsolved questions when solvedMap is available so today != tomorrow even before solving
-  // AND already-solved questions never repeat across days or tier transitions.
+  // strictly skipping already-solved questions so solved questions never masquerade as new ones.
   for (const key of profile.primaryOrder) {
     const quota = targetMix[key];
     const bucket = buckets[key];
@@ -2091,7 +2092,7 @@ export function selectQuestionsForRankTier(
     }
   }
 
-  // Fallback 1: closest difficulty unsolved questions (still advancing by dayOffset)
+  // Fallback: fill remaining slots with closest difficulty unsolved questions (still advancing by dayOffset)
   if (picked.length < count) {
     for (const key of profile.primaryOrder) {
       const bucket = buckets[key];
@@ -2108,29 +2109,22 @@ export function selectQuestionsForRankTier(
     }
   }
 
-  // Fallback 2: only after ALL unsolved questions are exhausted, recycle oldest-solved questions
-  if (picked.length < count && hasSolvedMap) {
-    for (const key of profile.primaryOrder) {
-      for (const candidate of solvedBuckets[key]) {
-        if (picked.length >= count) break;
-        if (!pickedIds.has(candidate.id)) {
-          picked.push(candidate);
-          pickedIds.add(candidate.id);
-        }
-      }
-      if (picked.length >= count) break;
-    }
-  }
-
   const actualMix = { easy: 0, medium: 0, hard: 0 };
-  let reusedCount = 0;
   for (const q of picked) {
     actualMix[normalizeDifficultyLevel(q.level)] += 1;
-    if (hasSolvedMap && solvedMap.has(q.id)) reusedCount += 1;
   }
+
+  const dayMessage =
+    picked.length === 0
+      ? emptyMessage || "신규 문제가 없습니다. 현재 등록된 모든 문제를 이미 풀었습니다."
+      : null;
 
   return {
     questions: picked,
+    hasNewQuestions,
+    allSolved,
+    unsolvedCount: hasSolvedMap ? totalUnsolvedCount : total,
+    ...(dayMessage ? { message: dayMessage } : {}),
     rankDifficulty: {
       applied: true,
       tier: tier.key,
@@ -2143,7 +2137,14 @@ export function selectQuestionsForRankTier(
       totalPoints,
       targetMix,
       actualMix,
-      ...(hasSolvedMap ? { unsolvedCount: totalUnsolvedCount, reusedCount } : {}),
+      ...(hasSolvedMap
+        ? {
+            unsolvedCount: totalUnsolvedCount,
+            reusedCount: 0,
+            allSolved,
+            hasNewQuestions,
+          }
+        : {}),
       recommendedLevels: profile.recommendedLevels,
       description: profile.description,
     },
