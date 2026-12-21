@@ -15,18 +15,23 @@ import {
   getQuestionsMissingStudyInfoFromDb,
   getQuestionsSchemaStatus,
   getQuestionsWithStatsFromDb,
+  getStudyInfoAutoConfigFromDb,
+  getStudyInfoStatsFromDb,
   gradeQuizSetInDb,
   insertQuestionToDb,
   normalizeCategoryValue,
   recordAiAutoRunResultInDb,
+  recordStudyInfoAutoRunResultInDb,
   resetQuestionsInDb,
   saveQuestionFeedbackToDb,
   seedQuestionsToDb,
   setQuestionFavoriteInDb,
   shuffleQuestionsAnswersInDb,
   tryAcquireAiAutoRunLock,
+  tryAcquireStudyInfoAutoRunLock,
   updateAiAutoConfigInDb,
   updateQuestionStudyInfoBatchInDb,
+  updateStudyInfoAutoConfigInDb,
   RANK_RULES,
   RANK_TIERS,
   SUPPORTED_AI_MODELS,
@@ -2210,6 +2215,200 @@ export default {
       }
     }
 
+    if (url.pathname === "/api/admin/questions/study-info-auto-config" && request.method === "GET") {
+      try {
+        const [config, stats] = await Promise.all([
+          getStudyInfoAutoConfigFromDb(env.DB),
+          getStudyInfoStatsFromDb(env.DB),
+        ]);
+        return jsonResponse({
+          ok: true,
+          dataSource: "db",
+          cronSchedule: "* * * * *",
+          config,
+          stats,
+          availableModels: SUPPORTED_AI_MODELS,
+        });
+      } catch (err) {
+        return jsonResponse(
+          {
+            ok: false,
+            error: "학습 정보 자동 업데이트 설정을 조회하는 중 오류가 발생했습니다.",
+            detail: err instanceof Error ? err.message : String(err),
+          },
+          500
+        );
+      }
+    }
+
+    if (
+      url.pathname === "/api/admin/questions/study-info-auto-config" &&
+      (request.method === "PUT" || request.method === "PATCH" || request.method === "POST")
+    ) {
+      try {
+        const body = await request.json().catch(() => null);
+        if (!body || typeof body !== "object" || Array.isArray(body)) {
+          return jsonResponse({ ok: false, error: "JSON 객체 형식의 요청 본문이 필요합니다." }, 400);
+        }
+
+        const updatedBy = adminAuth?.sub || adminAuth?.userKey || "admin";
+        let config = await updateStudyInfoAutoConfigInDb(env.DB, body, updatedBy);
+
+        let immediateResult = null;
+        if (body.runImmediately === true || body.runNow === true) {
+          const nowMs = Date.now();
+          const nowIso = new Date(nowMs).toISOString();
+          const nextRunAt = config.enabled
+            ? new Date(nowMs + config.intervalMinutes * 60 * 1000).toISOString()
+            : null;
+
+          try {
+            const targets = await getQuestionsMissingStudyInfoFromDb(env.DB, config.batchSize);
+            if (targets.length === 0) {
+              immediateResult = {
+                generatedCount: 0,
+                items: [],
+                model: config.model,
+                message: "학습 정보가 비어 있는 문제가 없습니다.",
+              };
+            } else {
+              const genRes = await generateStudyInfoWithGemini(env.DB, env, targets, config.model);
+              immediateResult = {
+                generatedCount: genRes.generatedCount,
+                items: genRes.entries,
+                model: genRes.model,
+              };
+            }
+            config = await recordStudyInfoAutoRunResultInDb(env.DB, {
+              lastRunAt: nowIso,
+              nextRunAt,
+              lastStatus: "success",
+              lastUpdatedCount: immediateResult.generatedCount,
+              lastError: null,
+            });
+          } catch (runErr) {
+            config = await recordStudyInfoAutoRunResultInDb(env.DB, {
+              lastRunAt: nowIso,
+              nextRunAt,
+              lastStatus: "error",
+              lastUpdatedCount: 0,
+              lastError: runErr instanceof Error ? runErr.message : String(runErr),
+            });
+            throw runErr;
+          }
+        }
+
+        const stats = await getStudyInfoStatsFromDb(env.DB);
+        return jsonResponse({
+          ok: true,
+          dataSource: "db",
+          cronSchedule: "* * * * *",
+          config,
+          stats,
+          availableModels: SUPPORTED_AI_MODELS,
+          ...(immediateResult ? { execution: immediateResult } : {}),
+        });
+      } catch (err) {
+        const status = err && typeof err === "object" && typeof err.status === "number" ? err.status : 500;
+        return jsonResponse(
+          {
+            ok: false,
+            error: status !== 500 ? err.message : "학습 정보 자동 업데이트 설정을 저장하는 중 오류가 발생했습니다.",
+            ...(status === 500 ? { detail: err instanceof Error ? err.message : String(err) } : {}),
+          },
+          status
+        );
+      }
+    }
+
+    if (url.pathname === "/api/admin/questions/study-info-auto-config/run-now" && request.method === "POST") {
+      const nowMs = Date.now();
+      const nowIso = new Date(nowMs).toISOString();
+      let config = await getStudyInfoAutoConfigFromDb(env.DB);
+      const nextRunAt = config.enabled
+        ? new Date(nowMs + config.intervalMinutes * 60 * 1000).toISOString()
+        : null;
+
+      const body = await request.json().catch(() => ({}));
+      const runModel =
+        body && typeof body === "object" && body.model ? String(body.model).trim() : config.model;
+      const rawBatch =
+        body && typeof body === "object"
+          ? (body.batchSize !== undefined ? body.batchSize : body.count)
+          : undefined;
+      const runBatchSize =
+        rawBatch !== undefined
+          ? Math.min(Math.max(Number(rawBatch) || config.batchSize, 1), 20)
+          : config.batchSize;
+
+      try {
+        const targets = await getQuestionsMissingStudyInfoFromDb(env.DB, runBatchSize);
+        let result;
+        if (targets.length === 0) {
+          result = {
+            generatedCount: 0,
+            items: [],
+            model: runModel || config.model,
+            message: "학습 정보가 비어 있는 문제가 없습니다.",
+          };
+        } else {
+          const genRes = await generateStudyInfoWithGemini(
+            env.DB,
+            env,
+            targets,
+            runModel || config.model
+          );
+          result = {
+            generatedCount: genRes.generatedCount,
+            items: genRes.entries,
+            model: genRes.model,
+          };
+        }
+
+        const [savedConfig, stats] = await Promise.all([
+          recordStudyInfoAutoRunResultInDb(env.DB, {
+            lastRunAt: nowIso,
+            nextRunAt,
+            lastStatus: "success",
+            lastUpdatedCount: result.generatedCount,
+            lastError: null,
+          }),
+          getStudyInfoStatsFromDb(env.DB),
+        ]);
+        config = savedConfig;
+
+        return jsonResponse({
+          ok: true,
+          dataSource: "db",
+          config,
+          stats,
+          ...result,
+        });
+      } catch (err) {
+        try {
+          await recordStudyInfoAutoRunResultInDb(env.DB, {
+            lastRunAt: nowIso,
+            nextRunAt,
+            lastStatus: "error",
+            lastUpdatedCount: 0,
+            lastError: err instanceof Error ? err.message : String(err),
+          });
+        } catch {
+          // ignore secondary error recording failure
+        }
+
+        const status = err && typeof err === "object" && typeof err.status === "number" ? err.status : 500;
+        return jsonResponse(
+          {
+            ok: false,
+            error: status !== 500 ? err.message : "학습 정보 자동 업데이트 즉시 실행 중 오류가 발생했습니다.",
+            detail: err instanceof Error ? err.message : String(err),
+          },
+          status
+        );
+      }
+    }
+
     if (url.pathname === "/api/admin/questions/ai-generate" && request.method === "POST") {
       try {
         let body = {};
@@ -2810,13 +3009,8 @@ export default {
   },
 
   async scheduled(controller, env, ctx) {
-    const runTask = async () => {
-      if (!env.DB) return;
-      await ensureQuestionsSchema(env.DB);
-      const config = await getAiAutoConfigFromDb(env.DB);
-      if (!config.enabled) return;
-
-      const nowMs = Date.now();
+    const isDue = (config, nowMs) => {
+      if (!config?.enabled) return false;
       const intervalMs = config.intervalMinutes * 60 * 1000;
       const graceMs = Math.min(15 * 1000, Math.floor(intervalMs / 4));
       const lastRunMs = config.lastRunAt ? Date.parse(config.lastRunAt) : NaN;
@@ -2828,9 +3022,13 @@ export default {
           : Number.isFinite(rawNextRunMs)
             ? rawNextRunMs
             : expectedNextRunMs;
-      if (Number.isFinite(nextRunMs) && nowMs + graceMs < nextRunMs) {
-        return;
-      }
+      return !(Number.isFinite(nextRunMs) && nowMs + graceMs < nextRunMs);
+    };
+
+    const runAiQuestionAutoTask = async () => {
+      const config = await getAiAutoConfigFromDb(env.DB);
+      const nowMs = Date.now();
+      if (!isDue(config, nowMs)) return;
 
       const lock = await tryAcquireAiAutoRunLock(env.DB);
       if (!lock.acquired) return;
@@ -2864,6 +3062,49 @@ export default {
           lastError: err instanceof Error ? err.message : String(err),
         });
       }
+    };
+
+    const runStudyInfoAutoTask = async () => {
+      const config = await getStudyInfoAutoConfigFromDb(env.DB);
+      const nowMs = Date.now();
+      if (!isDue(config, nowMs)) return;
+
+      const lock = await tryAcquireStudyInfoAutoRunLock(env.DB);
+      if (!lock.acquired) return;
+
+      const nowIso = new Date(nowMs).toISOString();
+      const nextRunAt = new Date(nowMs + config.intervalMinutes * 60 * 1000).toISOString();
+
+      try {
+        const targets = await getQuestionsMissingStudyInfoFromDb(env.DB, config.batchSize);
+        let updatedCount = 0;
+        if (targets.length > 0) {
+          const result = await generateStudyInfoWithGemini(env.DB, env, targets, config.model);
+          updatedCount = result.generatedCount;
+        }
+
+        await recordStudyInfoAutoRunResultInDb(env.DB, {
+          lastRunAt: nowIso,
+          nextRunAt,
+          lastStatus: "success",
+          lastUpdatedCount: updatedCount,
+          lastError: null,
+        });
+      } catch (err) {
+        await recordStudyInfoAutoRunResultInDb(env.DB, {
+          lastRunAt: nowIso,
+          nextRunAt,
+          lastStatus: "error",
+          lastUpdatedCount: 0,
+          lastError: err instanceof Error ? err.message : String(err),
+        });
+      }
+    };
+
+    const runTask = async () => {
+      if (!env.DB) return;
+      await ensureQuestionsSchema(env.DB);
+      await Promise.allSettled([runAiQuestionAutoTask(), runStudyInfoAutoTask()]);
     };
 
     if (ctx && typeof ctx.waitUntil === "function") {

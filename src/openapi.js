@@ -4,9 +4,19 @@
  * so both `/openapi.json` and `/docs` stay in sync for frontend developers.
  */
 
-export const API_VERSION = "1.32.0";
+export const API_VERSION = "1.33.0";
 
 export const API_CHANGELOG = [
+  {
+    version: "1.33.0",
+    date: "2026-12-21",
+    summary: "학습 정보(studyInfo) AI 주기적 자동 업데이트 스케줄러 및 관리자 설정 API 추가",
+    changes: [
+      "study_info_auto_config 테이블 및 Cron Trigger(scheduled) 독립 작업 추가 (자동 문제 출제 설정과 별도로 주기·배치 수·AI 모델 설정 가능)",
+      "GET / PUT / PATCH / POST /api/admin/questions/study-info-auto-config 엔드포인트 추가 (ON/OFF, 주기 분/시간, 회당 처리 수 batchSize/count, 모델, 전체/누락/완료 stats 반환)",
+      "POST /api/admin/questions/study-info-auto-config/run-now 엔드포인트 추가 (저장된 설정으로 즉시 1회 실행)",
+    ],
+  },
   {
     version: "1.32.0",
     date: "2026-12-21",
@@ -2170,6 +2180,138 @@ export function getOpenApiSpec(serverOrigin = "") {
                   schema: { $ref: "#/components/schemas/ErrorResponse" },
                 },
               },
+            },
+          },
+        },
+      },
+      "/api/admin/questions/study-info-auto-config": {
+        get: {
+          tags: ["Admin"],
+          operationId: "getStudyInfoAutoConfig",
+          summary: "[관리자] 학습 정보(studyInfo) AI 자동 업데이트 스케줄러 설정 및 현황 조회",
+          description:
+            "자동 문제 출제 설정(`/api/admin/questions/ai-auto-config`)과 동일한 형태로 학습 정보 자동 업데이트 ON/OFF, 실행 주기(분/시간), 1회 처리 문항 수(`batchSize`/`count`), AI 모델(`model`), 마지막/다음 실행 시각, 그리고 전체·누락·완료 통계(`stats`)를 조회합니다. (관리자 인증 및 권한 필요)",
+          responses: {
+            200: {
+              description: "학습 정보 자동 업데이트 설정 조회 성공",
+              content: {
+                "application/json": {
+                  example: {
+                    ok: true,
+                    dataSource: "db",
+                    cronSchedule: "* * * * *",
+                    config: {
+                      enabled: true,
+                      model: "gemini-2.5-flash",
+                      intervalMinutes: 360,
+                      intervalHours: 6,
+                      batchSize: 5,
+                      count: 5,
+                      lastRunAt: "2026-12-21T04:00:00.000Z",
+                      nextRunAt: "2026-12-21T10:00:00.000Z",
+                      lastStatus: "success",
+                      lastUpdatedCount: 5,
+                      lastError: null,
+                      updatedBy: "ee449ea3-1621-440e-b9df-05f8a213ef02",
+                      updatedAt: "2026-12-21 04:00:00",
+                    },
+                    stats: {
+                      totalQuestions: 60,
+                      missingCount: 15,
+                      filledCount: 45,
+                    },
+                  },
+                },
+              },
+            },
+            401: {
+              description: "관리자 인증 실패",
+              content: {
+                "application/json": {
+                  schema: { $ref: "#/components/schemas/ErrorResponse" },
+                },
+              },
+            },
+          },
+        },
+        put: {
+          tags: ["Admin"],
+          operationId: "updateStudyInfoAutoConfig",
+          summary: "[관리자] 학습 정보(studyInfo) AI 자동 업데이트 스케줄러 설정 변경",
+          description:
+            "학습 정보 자동 업데이트 ON/OFF(`enabled`), 실행 주기(`intervalMinutes` 1~10080분 또는 `intervalHours` 1~168시간), 회당 처리 문항 수(`batchSize` 또는 `count`, 1~20), AI 모델(`model`)을 저장합니다. `PATCH` 또는 `POST`도 동일하게 지원하며, `runImmediately: true`를 전달하면 저장과 함께 즉시 1회 실행합니다.",
+          requestBody: {
+            required: true,
+            content: {
+              "application/json": {
+                schema: {
+                  type: "object",
+                  properties: {
+                    enabled: { type: "boolean", description: "자동 업데이트 ON(true) / OFF(false)", example: true },
+                    model: { type: "string", default: "gemini-2.5-flash", description: "사용할 Gemini AI 모델", example: "gemini-2.5-flash" },
+                    intervalMinutes: { type: "integer", minimum: 1, maximum: 10080, description: "실행 주기 (분 단위, 1~10080)", example: 360 },
+                    intervalHours: { type: "integer", minimum: 1, maximum: 168, description: "실행 주기 (시간 단위, 선택적 호환)", example: 6 },
+                    batchSize: { type: "integer", minimum: 1, maximum: 20, default: 5, description: "회당 자동 업데이트할 누락 문항 수 (1~20)", example: 5 },
+                    count: { type: "integer", minimum: 1, maximum: 20, description: "batchSize 별칭 (ai-auto-config 호환)", example: 5 },
+                    runImmediately: { type: "boolean", default: false, description: "true 전달 시 저장과 동시에 즉시 1회 실행" },
+                  },
+                },
+              },
+            },
+          },
+          responses: {
+            200: { description: "학습 정보 자동 업데이트 설정 저장 성공" },
+            400: {
+              description: "유효하지 않은 설정 값",
+              content: { "application/json": { schema: { $ref: "#/components/schemas/ErrorResponse" } } },
+            },
+            401: {
+              description: "관리자 인증 실패",
+              content: { "application/json": { schema: { $ref: "#/components/schemas/ErrorResponse" } } },
+            },
+          },
+        },
+        patch: {
+          tags: ["Admin"],
+          operationId: "patchStudyInfoAutoConfig",
+          summary: "[관리자] 학습 정보 AI 자동 업데이트 설정 부분 수정 (PUT과 동일)",
+          description: "`PUT /api/admin/questions/study-info-auto-config` 와 동일하게 동작합니다.",
+          responses: {
+            200: { description: "학습 정보 자동 업데이트 설정 저장 성공" },
+          },
+        },
+      },
+      "/api/admin/questions/study-info-auto-config/run-now": {
+        post: {
+          tags: ["Admin"],
+          operationId: "runStudyInfoAutoUpdateNow",
+          summary: "[관리자] 저장된 학습 정보 자동 업데이트 설정으로 즉시 1회 실행",
+          description:
+            "저장된 `study_info_auto_config` 설정(model, batchSize)으로 `studyInfo`가 비어 있는 문항에 대해 즉시 AI 학습 정보를 생성·저장하고 실행 이력과 통계(`stats`)를 반환합니다. 요청 본문에 `model`, `batchSize`(또는 `count`)를 전달해 1회 임시 지정할 수도 있습니다.",
+          requestBody: {
+            required: false,
+            content: {
+              "application/json": {
+                schema: {
+                  type: "object",
+                  properties: {
+                    model: { type: "string", description: "이번 실행에만 1회 적용할 Gemini AI 모델", example: "gemini-2.5-flash" },
+                    batchSize: { type: "integer", minimum: 1, maximum: 20, description: "이번 실행에만 1회 적용할 문항 수 (1~20)", example: 5 },
+                    count: { type: "integer", minimum: 1, maximum: 20, description: "batchSize 별칭", example: 5 },
+                  },
+                },
+              },
+            },
+          },
+          responses: {
+            200: { description: "즉시 실행 완료 (누락 문항이 없으면 generatedCount: 0 반환)" },
+            401: {
+              description: "관리자 인증 실패",
+              content: { "application/json": { schema: { $ref: "#/components/schemas/ErrorResponse" } } },
+            },
+            500: {
+              description: "Gemini API 키 미설정 또는 호출 오류",
+              content: { "application/json": { schema: { $ref: "#/components/schemas/ErrorResponse" } } },
             },
           },
         },

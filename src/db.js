@@ -102,6 +102,23 @@ CREATE TABLE IF NOT EXISTS ai_auto_config (
   updated_at TEXT NOT NULL DEFAULT (datetime('now'))
 )`;
 
+export const STUDY_INFO_AUTO_CONFIG_TABLE_SQL = `
+CREATE TABLE IF NOT EXISTS study_info_auto_config (
+  id INTEGER PRIMARY KEY CHECK (id = 1),
+  enabled INTEGER NOT NULL DEFAULT 0,
+  interval_hours INTEGER NOT NULL DEFAULT 6,
+  interval_minutes INTEGER NOT NULL DEFAULT 360,
+  batch_size INTEGER NOT NULL DEFAULT 5,
+  model TEXT NOT NULL DEFAULT 'gemini-2.5-flash',
+  last_run_at TEXT,
+  next_run_at TEXT,
+  last_status TEXT NOT NULL DEFAULT 'idle',
+  last_updated_count INTEGER NOT NULL DEFAULT 0,
+  last_error TEXT,
+  updated_by TEXT,
+  updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+)`;
+
 export const FAVORITES_TABLE_SQL = `
 CREATE TABLE IF NOT EXISTS favorites (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -263,6 +280,7 @@ export async function ensureQuestionsSchema(db, options = {}) {
         db.prepare(QUESTION_REACTIONS_TABLE_SQL),
         db.prepare(QUESTION_REACTIONS_INDEX_SQL),
         db.prepare(AI_AUTO_CONFIG_TABLE_SQL),
+        db.prepare(STUDY_INFO_AUTO_CONFIG_TABLE_SQL),
         db.prepare(FAVORITES_TABLE_SQL),
         db.prepare(FAVORITES_USER_INDEX_SQL),
         db.prepare(FAVORITES_QUESTION_INDEX_SQL),
@@ -1520,6 +1538,227 @@ export async function recordAiAutoRunResultInDb(db, result) {
     .run();
 
   return getAiAutoConfigFromDb(db);
+}
+
+function formatStudyInfoAutoConfigRow(row) {
+  const intervalMinutes = Number(row?.interval_minutes ?? (Number(row?.interval_hours ?? 6) * 60));
+  const batchSize = Number(row?.batch_size ?? 5);
+  const model = String(row?.model || "gemini-2.5-flash").trim() || "gemini-2.5-flash";
+  return {
+    enabled: Boolean(row?.enabled),
+    intervalMinutes,
+    intervalHours: Math.max(1, Math.round(intervalMinutes / 60)),
+    batchSize,
+    count: batchSize,
+    model,
+    lastRunAt: row?.last_run_at || null,
+    nextRunAt: row?.next_run_at || null,
+    lastStatus: row?.last_status || "idle",
+    lastUpdatedCount: Number(row?.last_updated_count ?? 0),
+    lastError: row?.last_error || null,
+    updatedBy: row?.updated_by || null,
+    updatedAt: row?.updated_at || null,
+  };
+}
+
+export async function getStudyInfoStatsFromDb(db) {
+  await ensureQuestionsSchema(db);
+  const row = await db
+    .prepare(
+      `SELECT
+         COUNT(*) AS total_questions,
+         SUM(CASE WHEN TRIM(COALESCE(study_info, '')) = '' THEN 1 ELSE 0 END) AS missing_count,
+         SUM(CASE WHEN TRIM(COALESCE(study_info, '')) != '' THEN 1 ELSE 0 END) AS filled_count
+       FROM questions`
+    )
+    .first();
+  return {
+    totalQuestions: Number(row?.total_questions ?? 0),
+    missingCount: Number(row?.missing_count ?? 0),
+    filledCount: Number(row?.filled_count ?? 0),
+  };
+}
+
+export async function getStudyInfoAutoConfigFromDb(db) {
+  await ensureQuestionsSchema(db);
+  await db.prepare("INSERT OR IGNORE INTO study_info_auto_config (id) VALUES (1)").run();
+
+  const row = await db
+    .prepare(
+      `SELECT id, enabled, interval_hours, interval_minutes, batch_size, model,
+              last_run_at, next_run_at, last_status, last_updated_count, last_error,
+              updated_by, updated_at
+       FROM study_info_auto_config WHERE id = 1`
+    )
+    .first();
+  return formatStudyInfoAutoConfigRow(row);
+}
+
+export async function updateStudyInfoAutoConfigInDb(db, patch, updatedBy = "admin") {
+  const current = await getStudyInfoAutoConfigFromDb(db);
+
+  let nextEnabled = current.enabled;
+  if (patch.enabled !== undefined) {
+    if (typeof patch.enabled === "boolean") {
+      nextEnabled = patch.enabled;
+    } else if (patch.enabled === 1 || patch.enabled === "1" || patch.enabled === "true") {
+      nextEnabled = true;
+    } else if (patch.enabled === 0 || patch.enabled === "0" || patch.enabled === "false") {
+      nextEnabled = false;
+    } else {
+      const err = new Error("enabled 값은 boolean(true 또는 false)이어야 합니다.");
+      err.status = 400;
+      throw err;
+    }
+  }
+
+  let nextIntervalMinutes = current.intervalMinutes;
+  if (patch.intervalMinutes !== undefined) {
+    const parsed = Number(patch.intervalMinutes);
+    if (!Number.isInteger(parsed) || parsed < 1 || parsed > 10080) {
+      const err = new Error("intervalMinutes는 1 이상 10080 이하의 정수(분 단위)여야 합니다.");
+      err.status = 400;
+      throw err;
+    }
+    nextIntervalMinutes = parsed;
+  } else if (patch.intervalHours !== undefined) {
+    const parsed = Number(patch.intervalHours);
+    if (!Number.isInteger(parsed) || parsed < 1 || parsed > 168) {
+      const err = new Error("intervalHours는 1 이상 168 이하의 정수여야 합니다.");
+      err.status = 400;
+      throw err;
+    }
+    nextIntervalMinutes = parsed * 60;
+  }
+  const nextIntervalHours = Math.max(1, Math.round(nextIntervalMinutes / 60));
+
+  let nextBatchSize = current.batchSize;
+  const rawBatch =
+    patch.batchSize !== undefined
+      ? patch.batchSize
+      : patch.count !== undefined
+        ? patch.count
+        : undefined;
+  if (rawBatch !== undefined) {
+    const parsedBatch = Number(rawBatch);
+    if (!Number.isInteger(parsedBatch) || parsedBatch < 1 || parsedBatch > 20) {
+      const err = new Error("batchSize(또는 count)는 1 이상 20 이하의 정수여야 합니다.");
+      err.status = 400;
+      throw err;
+    }
+    nextBatchSize = parsedBatch;
+  }
+
+  let nextModel = current.model;
+  if (patch.model !== undefined) {
+    const rawModel = String(patch.model ?? "").trim();
+    if (!rawModel) {
+      const err = new Error("model(AI 모델) 값은 비어 있을 수 없습니다.");
+      err.status = 400;
+      throw err;
+    }
+    nextModel = rawModel;
+  }
+
+  const nowMs = Date.now();
+  const intervalMs = nextIntervalMinutes * 60 * 1000;
+  const intervalChanged =
+    (patch.intervalMinutes !== undefined && nextIntervalMinutes !== current.intervalMinutes) ||
+    (patch.intervalHours !== undefined && nextIntervalMinutes !== current.intervalMinutes);
+  const baseMs = current.lastRunAt ? Date.parse(current.lastRunAt) : nowMs;
+  const expectedTargetMs = (Number.isFinite(baseMs) ? baseMs : nowMs) + intervalMs;
+  const currentNextMs = current.nextRunAt ? Date.parse(current.nextRunAt) : NaN;
+  const isStaleNextRun =
+    Number.isFinite(currentNextMs) && currentNextMs > expectedTargetMs + 60 * 1000;
+
+  let nextRunAt = current.nextRunAt;
+  if (!nextEnabled) {
+    nextRunAt = null;
+  } else if (!current.enabled || !current.nextRunAt) {
+    nextRunAt = new Date(nowMs + intervalMs).toISOString();
+  } else if (intervalChanged || isStaleNextRun) {
+    nextRunAt = new Date(Math.max(expectedTargetMs, nowMs)).toISOString();
+  }
+
+  await db
+    .prepare(
+      `UPDATE study_info_auto_config
+       SET enabled = ?1,
+           interval_hours = ?2,
+           interval_minutes = ?3,
+           batch_size = ?4,
+           model = ?5,
+           next_run_at = ?6,
+           updated_by = ?7,
+           updated_at = datetime('now')
+       WHERE id = 1`
+    )
+    .bind(
+      nextEnabled ? 1 : 0,
+      nextIntervalHours,
+      nextIntervalMinutes,
+      nextBatchSize,
+      nextModel,
+      nextRunAt,
+      String(updatedBy || "admin")
+    )
+    .run();
+
+  return getStudyInfoAutoConfigFromDb(db);
+}
+
+export async function tryAcquireStudyInfoAutoRunLock(db) {
+  const current = await getStudyInfoAutoConfigFromDb(db);
+  if (current.lastStatus === "running" && current.updatedAt) {
+    const updatedMs = Date.parse(
+      current.updatedAt.endsWith("Z") ? current.updatedAt : `${current.updatedAt.replace(" ", "T")}Z`
+    );
+    if (Number.isFinite(updatedMs) && Date.now() - updatedMs < 10 * 60 * 1000) {
+      return { acquired: false, config: current };
+    }
+  }
+
+  await db
+    .prepare(
+      `UPDATE study_info_auto_config
+       SET last_status = 'running', updated_at = datetime('now')
+       WHERE id = 1`
+    )
+    .run();
+
+  return { acquired: true, config: current };
+}
+
+export async function recordStudyInfoAutoRunResultInDb(db, result) {
+  const {
+    lastRunAt,
+    nextRunAt,
+    lastStatus,
+    lastUpdatedCount = 0,
+    lastError = null,
+  } = result;
+
+  await db
+    .prepare(
+      `UPDATE study_info_auto_config
+       SET last_run_at = ?1,
+           next_run_at = ?2,
+           last_status = ?3,
+           last_updated_count = ?4,
+           last_error = ?5,
+           updated_at = datetime('now')
+       WHERE id = 1`
+    )
+    .bind(
+      lastRunAt,
+      nextRunAt,
+      lastStatus,
+      Number(lastUpdatedCount) || 0,
+      lastError ? String(lastError) : null
+    )
+    .run();
+
+  return getStudyInfoAutoConfigFromDb(db);
 }
 
 export async function getUserFavoritesFromDb(db, userKey) {
