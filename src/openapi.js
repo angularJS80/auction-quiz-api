@@ -2639,6 +2639,49 @@ export function getOpenApiSpec(serverOrigin = "") {
           },
         },
       },
+      "/api/admin/users/reset-activity": {
+        post: {
+          tags: ["Admin"],
+          operationId: "resetUserActivity",
+          summary: "특정 사용자의 모든 활동을 초기화",
+          description:
+            "관리자 권한으로 지정한 사용자의 제출 이력, 랭크/일일 진행 기록, 즐겨찾기, 반응, 의견을 삭제하여 회원가입 직후 상태로 되돌립니다. Supabase 계정 자체는 삭제하지 않습니다.",
+          requestBody: {
+            required: true,
+            content: {
+              "application/json": {
+                schema: {
+                  type: "object",
+                  required: ["userKey"],
+                  properties: {
+                    userKey: { type: "string", description: "랭킹 목록의 사용자 식별자", example: "sb_<supabase-user-id>" },
+                  },
+                },
+              },
+            },
+          },
+          responses: {
+            200: {
+              description: "사용자 활동 초기화 성공",
+              content: {
+                "application/json": {
+                  example: {
+                    ok: true,
+                    reset: true,
+                    userKey: "sb_<supabase-user-id>",
+                    deletedCount: 12,
+                    message: "사용자 활동이 초기화되어 회원가입 직후 상태로 전환되었습니다.",
+                  },
+                },
+              },
+            },
+            400: { description: "userKey 누락 또는 잘못된 요청 본문" },
+            401: { description: "관리자 인증 필요" },
+            403: { description: "관리자 권한 없음" },
+            500: { description: "초기화 실패" },
+          },
+        },
+      },
       "/api/admin/schema-status": {
         get: {
           tags: ["Admin"],

@@ -1940,6 +1940,31 @@ export async function deleteWrongSubmissionsForQuestionsFromDb(db, userKey, ques
   return { deletedCount, questionIds: normalizedIds };
 }
 
+export async function resetUserActivityInDb(db, userKey) {
+  await ensureQuestionsSchema(db);
+  const trimmedUser = String(userKey ?? "").trim();
+  if (!trimmedUser) {
+    throw new Error("userKey가 필요합니다.");
+  }
+
+  const results = await db.batch([
+    db.prepare("DELETE FROM submissions WHERE user_key = ?1").bind(trimmedUser),
+    db.prepare("DELETE FROM user_ranks WHERE user_key = ?1").bind(trimmedUser),
+    db.prepare("DELETE FROM user_daily_progress WHERE user_key = ?1").bind(trimmedUser),
+    db.prepare("DELETE FROM favorites WHERE user_key = ?1").bind(trimmedUser),
+    db.prepare("DELETE FROM question_reactions WHERE user_key = ?1").bind(trimmedUser),
+    db.prepare("DELETE FROM question_comments WHERE user_key = ?1").bind(trimmedUser),
+  ]);
+
+  return {
+    userKey: trimmedUser,
+    deletedCount: results.reduce(
+      (sum, result) => sum + Number(result?.meta?.changes ?? 0),
+      0
+    ),
+  };
+}
+
 export function selectQuestionsForRankTier(
   allItems,
   {

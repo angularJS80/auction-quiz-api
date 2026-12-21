@@ -38,6 +38,7 @@ import {
   getUserSelectionsForDayFromDb,
   recordCommentRankPointsInDb,
   recordRankActivityInDb,
+  resetUserActivityInDb,
   selectQuestionsForRankTier,
   updateQuestionInDb,
 } from "./db.js";
@@ -772,6 +773,51 @@ export default {
             detail: err instanceof Error ? err.message : String(err),
           },
           500
+        );
+      }
+    }
+
+    const resetActivityMatch = url.pathname.match(/^\/api\/admin\/users\/([^/]+)\/reset-activity$/);
+    if (
+      (url.pathname === "/api/admin/users/reset-activity" && request.method === "POST") ||
+      (resetActivityMatch && request.method === "POST")
+    ) {
+      try {
+        let body = {};
+        const rawText = await request.text();
+        if (rawText.trim()) {
+          body = JSON.parse(rawText);
+        }
+        const pathUserKey = resetActivityMatch
+          ? decodeURIComponent(resetActivityMatch[1]).trim()
+          : "";
+        const userKey = String(body.userKey ?? body.user_key ?? pathUserKey).trim();
+        if (!userKey) {
+          return jsonResponse(
+            { ok: false, error: "userKey가 필요합니다." },
+            400
+          );
+        }
+
+        const result = await resetUserActivityInDb(env.DB, userKey);
+        return jsonResponse({
+          ok: true,
+          reset: true,
+          userKey: result.userKey,
+          deletedCount: result.deletedCount,
+          message: "사용자 활동이 초기화되어 회원가입 직후 상태로 전환되었습니다.",
+        });
+      } catch (err) {
+        const status = err instanceof SyntaxError ? 400 : 500;
+        return jsonResponse(
+          {
+            ok: false,
+            error: status === 400
+              ? "요청 본문이 올바른 JSON 형식이 아닙니다."
+              : "사용자 활동 초기화 중 오류가 발생했습니다.",
+            detail: err instanceof Error ? err.message : String(err),
+          },
+          status
         );
       }
     }
