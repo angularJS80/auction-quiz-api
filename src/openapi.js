@@ -4,9 +4,19 @@
  * so both `/openapi.json` and `/docs` stay in sync for frontend developers.
  */
 
-export const API_VERSION = "1.27.0";
+export const API_VERSION = "1.28.0";
 
 export const API_CHANGELOG = [
+  {
+    version: "1.28.0",
+    date: "2026-12-21",
+    summary: "excludeSolved 쿼리 파라미터 제거 및 제출 day(quiz_day) 기준 일차별 풀이 상태·재풀이 판정 일원화",
+    changes: [
+      "GET /api/db/questions의 excludeSolved 쿼리 파라미터 및 rankDifficulty.excludeSolved 필드 제거",
+      "제출(POST /api/grade, POST /api/submit)의 day(quiz_day) 값을 기준으로 해당 일차에 제출 이력이 있으면 그 일차는 풀었다고 간주해 제출된 문항·답안(isSubmitted: true)을 그대로 반환(다시 풀기/복습용)",
+      "해당 일차에 제출 이력이 없는 날은 미풀이(isSubmitted: false)로 처리하고 다른 일차에서 풀지 않은 문제를 우선 자동 배분",
+    ],
+  },
   {
     version: "1.27.0",
     date: "2026-12-20",
@@ -381,7 +391,7 @@ export function getOpenApiSpec(serverOrigin = "") {
           operationId: "getQuizQuestionsFromDb",
           summary: "퀴즈 문제은행 조회 (D1 SQLite DB 기반)",
           description:
-            "Cloudflare D1 `questions` 테이블에서 문제를 실시간 조회합니다(`ORDER BY no ASC`). `?category=essential`(필수 문제) 또는 `?category=anyone`(누구나 문제)로 분류별 필터링이 가능하며, `?day=1..365&limit=5` 및 `?includeStats=true` 옵션을 함께 조합할 수 있습니다. Bearer JWT 또는 userKey가 있으면 각 문항에 해당 사용자의 최신 제출 답안(isSubmitted, selectedOption, selectedOptionIndex, submittedAt, submissionIsCorrect)을 함께 반환합니다.",
+            "Cloudflare D1 `questions` 테이블에서 문제를 실시간 조회합니다(`ORDER BY no ASC`). `?category=essential`(필수 문제) 또는 `?category=anyone`(누구나 문제)로 분류별 필터링이 가능하며, `?day=1..365&limit=5` 및 `?includeStats=true` 옵션을 함께 조합할 수 있습니다. Bearer JWT 또는 userKey가 있을 때, `day`를 지정하면 제출 이력의 `quiz_day` 값을 기준으로 해당 일차에 이미 제출한 기록이 있는 경우 해당 일차의 제출 문항·답안(isSubmitted: true)을 반환하고, 제출 기록이 없는 일차는 미풀이(isSubmitted: false) 상태로 미풀이 문항을 우선 출제합니다.",
           parameters: [
             {
               name: "category",
@@ -450,13 +460,6 @@ export function getOpenApiSpec(serverOrigin = "") {
               required: false,
               description: "비로그인 사용자의 현재 랭크·점수를 조회해 난이도를 맞출 때 사용 (Bearer JWT 전달 시 토큰 sub 우선 사용)",
               schema: { type: "string" },
-            },
-            {
-              name: "excludeSolved",
-              in: "query",
-              required: false,
-              description: "이미 푼 문제(submissions 이력) 자동 제외 여부. 인증 토큰 또는 userKey가 있으면 기본 true이며, 모두 푼 경우 가장 오래전에 푼 문제부터 순환 재출제합니다.",
-              schema: { type: "boolean", default: true },
             },
             {
               name: "startDay",

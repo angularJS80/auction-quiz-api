@@ -185,19 +185,6 @@ function parseQuestionsQuery(url) {
     tierOverride = tierParam;
   }
 
-  const excludeSolvedParam = url.searchParams.get("excludeSolved");
-  let excludeSolved = true;
-  if (excludeSolvedParam !== null && excludeSolvedParam.trim() !== "") {
-    const normalizedExclude = excludeSolvedParam.trim().toLowerCase();
-    if (normalizedExclude === "true" || normalizedExclude === "1") {
-      excludeSolved = true;
-    } else if (normalizedExclude === "false" || normalizedExclude === "0") {
-      excludeSolved = false;
-    } else {
-      return { error: "excludeSolved 파라미터는 true 또는 false 여야 합니다." };
-    }
-  }
-
   const startDayParam = url.searchParams.get("startDay") ?? url.searchParams.get("start_day");
   let startDay = null;
   if (startDayParam !== null && startDayParam.trim() !== "") {
@@ -227,7 +214,6 @@ function parseQuestionsQuery(url) {
     sort,
     matchRank,
     tierOverride,
-    excludeSolved,
     startDay,
     filters,
   };
@@ -946,10 +932,10 @@ export default {
         const resolvedSelectionUserKey = selectionAuth.error
           ? selectionQueryUserKey
           : extractUserKey(request, { userKey: selectionQueryUserKey }, "", selectionAuth);
-        const latestSelections = await getUserLatestSelectionsFromDb(
-          env.DB,
-          resolvedSelectionUserKey
-        );
+        const latestSelections =
+          parsed.dayNum === null
+            ? await getUserLatestSelectionsFromDb(env.DB, resolvedSelectionUserKey)
+            : new Map();
         const daySelections =
           parsed.dayNum !== null && resolvedSelectionUserKey
             ? await getUserSelectionsForDayFromDb(
@@ -1023,10 +1009,12 @@ export default {
             }
           }
 
-          if (rankDifficultyTarget && resolvedUserKey && parsed.excludeSolved) {
+          if (rankDifficultyTarget && resolvedUserKey) {
             solvedMap = await getUserSolvedMapFromDb(env.DB, resolvedUserKey).catch(() => null);
           }
         }
+
+        const selectionScopeMap = parsed.dayNum !== null ? daySelections : latestSelections;
 
         const buildAdaptiveOrStandardPayload = (allItems) => {
           if (daySelections.size > 0) {
@@ -1053,7 +1041,6 @@ export default {
               dayNum: parsed.dayNum,
               limitNum: parsed.limitNum,
               solvedMap,
-              excludeSolved: parsed.excludeSolved,
               startDay: effectiveStartDay,
               useCycleProgression,
             });
@@ -1068,12 +1055,12 @@ export default {
                 ? { limit: adaptive.questions.length }
                 : {}),
               rankDifficulty: adaptive.rankDifficulty,
-              questions: attachLatestSelections(adaptive.questions),
+              questions: attachLatestSelections(adaptive.questions, selectionScopeMap),
             };
             return payload;
           }
           const standardPayload = buildQuestionsResponse(allItems, "db", parsed.dayNum, parsed.limitNum);
-          standardPayload.questions = attachLatestSelections(standardPayload.questions);
+          standardPayload.questions = attachLatestSelections(standardPayload.questions, selectionScopeMap);
           return standardPayload;
         };
 

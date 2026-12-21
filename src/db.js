@@ -1973,7 +1973,6 @@ export function selectQuestionsForRankTier(
     dayNum = null,
     limitNum = null,
     solvedMap = null,
-    excludeSolved = true,
     startDay = null,
     useCycleProgression = true,
   } = {}
@@ -2003,7 +2002,7 @@ export function selectQuestionsForRankTier(
   const profile = tier.difficultyProfile;
 
   const total = allItems.length;
-  const useSolvedExclusion = Boolean(excludeSolved && solvedMap instanceof Map);
+  const hasSolvedMap = solvedMap instanceof Map;
   const buckets = { easy: [], medium: [], hard: [] };
   const unsolvedBuckets = { easy: [], medium: [], hard: [] };
   const solvedBuckets = { easy: [], medium: [], hard: [] };
@@ -2012,7 +2011,7 @@ export function selectQuestionsForRankTier(
   for (const item of allItems) {
     const levelKey = normalizeDifficultyLevel(item.level);
     buckets[levelKey].push(item);
-    if (useSolvedExclusion) {
+    if (hasSolvedMap) {
       if (solvedMap.has(item.id)) {
         solvedBuckets[levelKey].push(item);
       } else {
@@ -2022,7 +2021,7 @@ export function selectQuestionsForRankTier(
     }
   }
 
-  if (useSolvedExclusion) {
+  if (hasSolvedMap) {
     for (const key of ["easy", "medium", "hard"]) {
       solvedBuckets[key].sort((a, b) => {
         const aId = solvedMap.get(a.id)?.lastSubmissionId ?? 0;
@@ -2034,7 +2033,7 @@ export function selectQuestionsForRankTier(
 
   if (dayNum === null) {
     const ordered = [];
-    if (useSolvedExclusion) {
+    if (hasSolvedMap) {
       for (const key of profile.primaryOrder) ordered.push(...unsolvedBuckets[key]);
       for (const key of profile.primaryOrder) ordered.push(...solvedBuckets[key]);
     } else {
@@ -2045,7 +2044,7 @@ export function selectQuestionsForRankTier(
     let reusedCount = 0;
     for (const q of questions) {
       actualMix[normalizeDifficultyLevel(q.level)] += 1;
-      if (useSolvedExclusion && solvedMap.has(q.id)) reusedCount += 1;
+      if (hasSolvedMap && solvedMap.has(q.id)) reusedCount += 1;
     }
     return {
       questions,
@@ -2059,10 +2058,9 @@ export function selectQuestionsForRankTier(
         dayOffset,
         cycleDay,
         totalPoints,
-        excludeSolved: useSolvedExclusion,
         targetMix: { easy: profile.easy, medium: profile.medium, hard: profile.hard },
         actualMix,
-        ...(useSolvedExclusion ? { unsolvedCount: totalUnsolvedCount, reusedCount } : {}),
+        ...(hasSolvedMap ? { unsolvedCount: totalUnsolvedCount, reusedCount } : {}),
         recommendedLevels: profile.recommendedLevels,
         description: profile.description,
       },
@@ -2075,7 +2073,7 @@ export function selectQuestionsForRankTier(
   const pickedIds = new Set();
 
   // Always advance by dayOffset across each FULL difficulty bucket (수건 돌리기),
-  // skipping solved questions when excludeSolved is enabled so today != tomorrow even before solving
+  // prioritizing unsolved questions when solvedMap is available so today != tomorrow even before solving
   // AND already-solved questions never repeat across days or tier transitions.
   for (const key of profile.primaryOrder) {
     const quota = targetMix[key];
@@ -2086,7 +2084,7 @@ export function selectQuestionsForRankTier(
     for (let step = 0; step < bucket.length && added < quota; step += 1) {
       const candidate = bucket[(startIdx + step) % bucket.length];
       if (pickedIds.has(candidate.id)) continue;
-      if (useSolvedExclusion && solvedMap.has(candidate.id)) continue;
+      if (hasSolvedMap && solvedMap.has(candidate.id)) continue;
       picked.push(candidate);
       pickedIds.add(candidate.id);
       added += 1;
@@ -2102,7 +2100,7 @@ export function selectQuestionsForRankTier(
       for (let step = 0; step < bucket.length && picked.length < count; step += 1) {
         const candidate = bucket[(startIdx + step) % bucket.length];
         if (pickedIds.has(candidate.id)) continue;
-        if (useSolvedExclusion && solvedMap.has(candidate.id)) continue;
+        if (hasSolvedMap && solvedMap.has(candidate.id)) continue;
         picked.push(candidate);
         pickedIds.add(candidate.id);
       }
@@ -2111,7 +2109,7 @@ export function selectQuestionsForRankTier(
   }
 
   // Fallback 2: only after ALL unsolved questions are exhausted, recycle oldest-solved questions
-  if (picked.length < count && useSolvedExclusion) {
+  if (picked.length < count && hasSolvedMap) {
     for (const key of profile.primaryOrder) {
       for (const candidate of solvedBuckets[key]) {
         if (picked.length >= count) break;
@@ -2128,7 +2126,7 @@ export function selectQuestionsForRankTier(
   let reusedCount = 0;
   for (const q of picked) {
     actualMix[normalizeDifficultyLevel(q.level)] += 1;
-    if (useSolvedExclusion && solvedMap.has(q.id)) reusedCount += 1;
+    if (hasSolvedMap && solvedMap.has(q.id)) reusedCount += 1;
   }
 
   return {
@@ -2143,10 +2141,9 @@ export function selectQuestionsForRankTier(
       dayOffset,
       cycleDay,
       totalPoints,
-      excludeSolved: useSolvedExclusion,
       targetMix,
       actualMix,
-      ...(useSolvedExclusion ? { unsolvedCount: totalUnsolvedCount, reusedCount } : {}),
+      ...(hasSolvedMap ? { unsolvedCount: totalUnsolvedCount, reusedCount } : {}),
       recommendedLevels: profile.recommendedLevels,
       description: profile.description,
     },
