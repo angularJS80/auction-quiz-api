@@ -300,6 +300,7 @@ function validateCreateQuestionBody(body, optionsConfig = {}, request = null, au
   const q = String(body.q ?? "").trim();
   const level = String(body.level ?? "중").trim() || "중";
   const explain = String(body.explain ?? "").trim();
+  const studyInfo = String(body.studyInfo ?? body.study_info ?? "").trim();
 
   if (!topic) {
     return { error: "topic(주제) 값이 필요합니다." };
@@ -353,7 +354,7 @@ function validateCreateQuestionBody(body, optionsConfig = {}, request = null, au
   }
 
   return {
-    data: { id, no, category, authorKey, level, topic, q, options, answer, explain },
+    data: { id, no, category, authorKey, level, topic, q, options, answer, explain, studyInfo },
   };
 }
 
@@ -430,6 +431,11 @@ function validateUpdateQuestionBody(body) {
     hasField = true;
   }
 
+  if (body.studyInfo !== undefined || body.study_info !== undefined) {
+    patch.studyInfo = String(body.studyInfo ?? body.study_info ?? "").trim();
+    hasField = true;
+  }
+
   if (body.no !== undefined) {
     const parsedNo = Number(body.no);
     if (!Number.isInteger(parsedNo) || parsedNo < 1) {
@@ -483,7 +489,8 @@ ${optionalLevel ? `요청된 난이도: ${optionalLevel}` : ""}
 - q: 문제 본문 내용
 - options: 4개의 보기 문자열 배열
 - answer: 정답 인덱스 (0, 1, 2, 3 중 균등하게 분포되도록 선택)
-- explain: 정답 상세 해설 (해설 문장에 "정답은 1번입니다"처럼 보기 번호를 직접 언급하지 말고 법리·내용 중심으로 작성)`;
+- explain: 정답 상세 해설 (해설 문장에 "정답은 1번입니다"처럼 보기 번호를 직접 언급하지 말고 법리·내용 중심으로 작성)
+- studyInfo: 해당 문제를 풀기 위해 미리 알아야 할 핵심 법률 조항, 판례 또는 권리분석 학습하기 정보 (카드 화면에 띄울 간략하고 명확한 요약 가이드)`;
 
   const ai = new GoogleGenAI({
     apiKey,
@@ -518,8 +525,9 @@ ${optionalLevel ? `요청된 난이도: ${optionalLevel}` : ""}
               },
               answer: { type: "integer", description: "정답 인덱스 (0 이상 3 이하의 정수)" },
               explain: { type: "string", description: "정답 상세 해설" },
+              studyInfo: { type: "string", description: "문제를 풀기 위한 핵심 학습하기 정보 (요약 가이드)" },
             },
-            required: ["topic", "level", "q", "options", "answer", "explain"],
+            required: ["topic", "level", "q", "options", "answer", "explain", "studyInfo"],
           },
         },
       },

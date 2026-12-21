@@ -40,6 +40,7 @@ CREATE TABLE IF NOT EXISTS questions (
   options TEXT NOT NULL,
   answer INTEGER NOT NULL,
   explain TEXT NOT NULL,
+  study_info TEXT NOT NULL DEFAULT '',
   created_at TEXT NOT NULL DEFAULT (datetime('now')),
   updated_at TEXT NOT NULL DEFAULT (datetime('now'))
 )`;
@@ -207,6 +208,11 @@ async function migrateQuestionsColumnsIfNeeded(db) {
       db.prepare("ALTER TABLE questions ADD COLUMN author_key TEXT NOT NULL DEFAULT 'admin'")
     );
   }
+  if (!existingCols.has("study_info")) {
+    migrations.push(
+      db.prepare("ALTER TABLE questions ADD COLUMN study_info TEXT NOT NULL DEFAULT ''")
+    );
+  }
 
   if (migrations.length > 0) {
     await db.batch(migrations);
@@ -360,7 +366,7 @@ export async function getQuestionsFromDb(db, options = {}) {
   await ensureQuestionsSchema(db);
 
   let sql =
-    "SELECT id, no, category, author_key, level, topic, q, options, answer, explain FROM questions";
+    "SELECT id, no, category, author_key, level, topic, q, options, answer, explain, study_info FROM questions";
   const conditions = [];
   const bindings = [];
 
@@ -473,6 +479,7 @@ export async function getQuestionsFromDb(db, options = {}) {
       options: parsedOptions,
       answer: Number(row.answer),
       explain: row.explain,
+      studyInfo: String(row.study_info ?? ""),
       feedback,
       favoriteCount,
     };
@@ -515,11 +522,12 @@ export async function insertQuestionToDb(db, input) {
 
   const category = input.category === "anyone" ? "anyone" : "essential";
   const authorKey = String(input.authorKey ?? (category === "anyone" ? "anonymous" : "admin")).trim() || "admin";
+  const studyInfo = String(input.studyInfo ?? input.study_info ?? "").trim();
 
   await db
     .prepare(
-      `INSERT INTO questions (id, no, category, author_key, level, topic, q, options, answer, explain, created_at, updated_at)
-       VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, datetime('now'), datetime('now'))`
+      `INSERT INTO questions (id, no, category, author_key, level, topic, q, options, answer, explain, study_info, created_at, updated_at)
+       VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, datetime('now'), datetime('now'))`
     )
     .bind(
       nextId,
@@ -531,7 +539,8 @@ export async function insertQuestionToDb(db, input) {
       input.q,
       JSON.stringify(input.options),
       input.answer,
-      input.explain
+      input.explain,
+      studyInfo
     )
     .run();
 
@@ -551,6 +560,7 @@ export async function insertQuestionToDb(db, input) {
       options: input.options,
       answer: input.answer,
       explain: input.explain,
+      studyInfo,
     },
   };
 }
@@ -560,7 +570,7 @@ export async function updateQuestionInDb(db, id, patch) {
 
   const existing = await db
     .prepare(
-      "SELECT id, no, category, author_key, level, topic, q, options, answer, explain FROM questions WHERE id = ?1"
+      "SELECT id, no, category, author_key, level, topic, q, options, answer, explain, study_info FROM questions WHERE id = ?1"
     )
     .bind(id)
     .first();
@@ -590,6 +600,12 @@ export async function updateQuestionInDb(db, id, patch) {
   const nextOptions = patch.options !== undefined ? patch.options : existingOptions;
   const nextAnswer = patch.answer !== undefined ? patch.answer : Number(existing.answer);
   const nextExplain = patch.explain !== undefined ? patch.explain : existing.explain;
+  const nextStudyInfo =
+    patch.studyInfo !== undefined
+      ? String(patch.studyInfo ?? "").trim()
+      : patch.study_info !== undefined
+        ? String(patch.study_info ?? "").trim()
+        : String(existing.study_info ?? "").trim();
 
   if (!Number.isInteger(nextAnswer) || nextAnswer < 0 || nextAnswer >= nextOptions.length) {
     const err = new Error(
@@ -614,8 +630,8 @@ export async function updateQuestionInDb(db, id, patch) {
   await db
     .prepare(
       `UPDATE questions
-       SET no = ?1, category = ?2, author_key = ?3, level = ?4, topic = ?5, q = ?6, options = ?7, answer = ?8, explain = ?9, updated_at = datetime('now')
-       WHERE id = ?10`
+       SET no = ?1, category = ?2, author_key = ?3, level = ?4, topic = ?5, q = ?6, options = ?7, answer = ?8, explain = ?9, study_info = ?10, updated_at = datetime('now')
+       WHERE id = ?11`
     )
     .bind(
       nextNo,
@@ -627,6 +643,7 @@ export async function updateQuestionInDb(db, id, patch) {
       JSON.stringify(nextOptions),
       nextAnswer,
       nextExplain,
+      nextStudyInfo,
       id
     )
     .run();
@@ -643,6 +660,7 @@ export async function updateQuestionInDb(db, id, patch) {
     options: nextOptions,
     answer: nextAnswer,
     explain: nextExplain,
+    studyInfo: nextStudyInfo,
   };
 }
 
@@ -657,8 +675,8 @@ export async function resetQuestionsInDb(db, defaultQuestions, options = {}) {
 
   if (reseed && Array.isArray(defaultQuestions) && defaultQuestions.length > 0) {
     const insertSql = `
-      INSERT INTO questions (id, no, category, author_key, level, topic, q, options, answer, explain, created_at, updated_at)
-      VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, datetime('now'), datetime('now'))
+      INSERT INTO questions (id, no, category, author_key, level, topic, q, options, answer, explain, study_info, created_at, updated_at)
+      VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, datetime('now'), datetime('now'))
     `;
     for (const item of defaultQuestions) {
       statements.push(
@@ -674,7 +692,8 @@ export async function resetQuestionsInDb(db, defaultQuestions, options = {}) {
             String(item.q ?? ""),
             JSON.stringify(Array.isArray(item.options) ? item.options : []),
             Number(item.answer ?? 0),
-            String(item.explain ?? "")
+            String(item.explain ?? ""),
+            String(item.studyInfo ?? item.study_info ?? "")
           )
       );
     }

@@ -4,9 +4,18 @@
  * so both `/openapi.json` and `/docs` stay in sync for frontend developers.
  */
 
-export const API_VERSION = "1.29.0";
+export const API_VERSION = "1.30.0";
 
 export const API_CHANGELOG = [
+  {
+    version: "1.30.0",
+    date: "2026-12-21",
+    summary: "퀴즈 문항별 학습하기 정보(studyInfo) 필드 추가 및 AI 자동 생성 연동",
+    changes: [
+      "questions 테이블 및 API 응답에 studyInfo 필드 추가 (문항별 핵심 학습 가이드 및 법리 요약 제공)",
+      "관리자 수동 생성/수정 및 Gemini AI 자동 생성 시 studyInfo 필드를 함께 생성·저장하도록 개선",
+    ],
+  },
   {
     version: "1.29.0",
     date: "2026-12-21",
@@ -2949,6 +2958,11 @@ export function getOpenApiSpec(serverOrigin = "") {
               description: "정답 해설",
               example:
                 "저당권·근저당권·압류·가압류·담보가등기·경매개시결정 중 가장 빠른 2022.04.12 근저당권이 말소기준권리입니다.",
+            },
+            studyInfo: {
+              type: "string",
+              description: "해당 문제를 풀기 위한 핵심 법률 조항, 판례 또는 권리분석 학습하기 정보 (카드 화면 요약 가이드)",
+              example: "말소기준권리(저당·근저당·압류·가압류 등)보다 뒤에 설정된 권리는 낙찰로 모두 소멸합니다.",
             },
             feedback: {
               $ref: "#/components/schemas/FeedbackCounts",
