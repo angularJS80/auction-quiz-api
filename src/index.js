@@ -44,6 +44,8 @@ import {
   deleteGlossaryTermFromDb,
   deleteUserFcmTokensFromDb,
   deleteWrongSubmissionsForQuestionsFromDb,
+  extractAndRegisterGlossaryTermsFromAllQuestionsInDb,
+  extractGlossaryTermsFromQuestion,
   getFcmTopicByCode,
   getGlossaryTermFromDb,
   getRankLeaderboardFromDb,
@@ -53,9 +55,11 @@ import {
   getUserSolvedMapFromDb,
   getUserLatestSelectionsFromDb,
   getUserSelectionsForDayFromDb,
+  incrementGlossaryLookupCountInDb,
   listGlossaryTermsFromDb,
   recordCommentRankPointsInDb,
   recordRankActivityInDb,
+  registerGlossaryTermNamesInDb,
   resetUserActivityInDb,
   resetUserSubmissionsInDb,
   selectQuestionsForRankTier,
@@ -377,8 +381,13 @@ function validateCreateQuestionBody(body, optionsConfig = {}, request = null, au
     id = String(body.id).trim();
   }
 
+  const rawTerms = body.terms ?? body.glossaryTerms ?? body.glossary_terms;
+  const terms = Array.isArray(rawTerms)
+    ? rawTerms.map((t) => String(t ?? "").trim()).filter(Boolean).slice(0, 40)
+    : [];
+
   return {
-    data: { id, no, category, authorKey, level, topic, q, options, answer, explain, studyInfo },
+    data: { id, no, category, authorKey, level, topic, q, options, answer, explain, studyInfo, terms },
   };
 }
 
@@ -460,6 +469,14 @@ function validateUpdateQuestionBody(body) {
     hasField = true;
   }
 
+  if (body.terms !== undefined || body.glossaryTerms !== undefined || body.glossary_terms !== undefined) {
+    const rawTerms = body.terms ?? body.glossaryTerms ?? body.glossary_terms;
+    if (Array.isArray(rawTerms)) {
+      patch.terms = rawTerms.map((t) => String(t ?? "").trim()).filter(Boolean).slice(0, 40);
+      hasField = true;
+    }
+  }
+
   if (body.no !== undefined) {
     const parsedNo = Number(body.no);
     if (!Number.isInteger(parsedNo) || parsedNo < 1) {
@@ -514,7 +531,8 @@ ${optionalLevel ? `요청된 난이도: ${optionalLevel}` : ""}
 - options: 4개의 보기 문자열 배열
 - answer: 정답 인덱스 (0, 1, 2, 3 중 균등하게 분포되도록 선택)
 - explain: 정답 상세 해설 (해설 문장에 "정답은 1번입니다"처럼 보기 번호를 직접 언급하지 말고 법리·내용 중심으로 작성)
-- studyInfo: 해당 문제를 풀기 위해 미리 알아야 할 핵심 법률 조항, 판례 또는 권리분석 학습하기 정보 (카드 화면에 띄울 간략하고 명확한 요약 가이드)`;
+- studyInfo: 해당 문제를 풀기 위해 미리 알아야 할 핵심 법률 조항, 판례 또는 권리분석 학습하기 정보 (카드 화면에 띄울 간략하고 명확한 요약 가이드)
+- terms: 문제와 학습 정보에 등장하는 핵심 경매·법률 용어명 문자열 배열 (예: ["말소기준권리", "대항력", "근저당권"], 설명 없이 용어명만 나열)`;
 
   const ai = new GoogleGenAI({
     apiKey,
@@ -550,6 +568,11 @@ ${optionalLevel ? `요청된 난이도: ${optionalLevel}` : ""}
               answer: { type: "integer", description: "정답 인덱스 (0 이상 3 이하의 정수)" },
               explain: { type: "string", description: "정답 상세 해설" },
               studyInfo: { type: "string", description: "문제를 풀기 위한 핵심 학습하기 정보 (요약 가이드)" },
+              terms: {
+                type: "array",
+                items: { type: "string" },
+                description: "문제·해설·학습정보에 등장하는 핵심 경매·법률 용어명 목록",
+              },
             },
             required: ["topic", "level", "q", "options", "answer", "explain", "studyInfo"],
           },
@@ -769,6 +792,11 @@ ${questionsBlock}`;
                 type: "string",
                 description: "문제를 풀기 전 카드 화면에 표시할 핵심 학습하기 정보 (정답 번호 스포일러 금지)",
               },
+              terms: {
+                type: "array",
+                items: { type: "string" },
+                description: "문항 및 학습 정보에 등장하는 핵심 경매·법률 용어명 목록 (설명 없이 용어명만)",
+              },
             },
             required: ["id", "studyInfo"],
           },
@@ -824,12 +852,15 @@ ${questionsBlock}`;
       id = String(items[0].id);
     }
     const studyInfo = String(row.studyInfo ?? row.study_info ?? "").trim();
+    const rowTerms = Array.isArray(row.terms)
+      ? row.terms.map((t) => String(t ?? "").trim()).filter(Boolean).slice(0, 20)
+      : [];
     if (id && validIds.has(id) && studyInfo) {
-      entryMap.set(id, studyInfo);
+      entryMap.set(id, { id, studyInfo, terms: rowTerms });
     }
   }
 
-  const entries = Array.from(entryMap.entries()).map(([id, studyInfo]) => ({ id, studyInfo }));
+  const entries = Array.from(entryMap.values());
   if (entries.length > 0) {
     await updateQuestionStudyInfoBatchInDb(db, entries);
   }
@@ -1009,20 +1040,30 @@ async function lookupOrGenerateGlossaryTerm(
 ) {
   const validated = validateGlossaryTermInput(term);
   const shouldForce = Boolean(forceRefresh && isAdmin);
+  const existing = await getGlossaryTermFromDb(db, validated.term, { incrementLookup: false });
 
-  if (!shouldForce) {
-    const existing = await getGlossaryTermFromDb(db, validated.term, { incrementLookup: true });
+  if (!shouldForce && existing && existing.hasDescription) {
+    await incrementGlossaryLookupCountInDb(db, existing.id);
+    existing.lookupCount = Number(existing.lookupCount ?? 0) + 1;
+    return {
+      found: true,
+      cached: true,
+      generated: false,
+      hasDescription: true,
+      glossary: existing,
+    };
+  }
+
+  if (!autoGenerate) {
     if (existing) {
       return {
         found: true,
         cached: true,
         generated: false,
+        hasDescription: Boolean(existing.hasDescription),
         glossary: existing,
       };
     }
-  }
-
-  if (!autoGenerate) {
     return {
       found: false,
       cached: false,
@@ -1032,15 +1073,21 @@ async function lookupOrGenerateGlossaryTerm(
     };
   }
 
-  const generated = await generateGlossaryTermWithGemini(db, env, validated.term, {
-    context,
-    model,
-  });
+  const generated = await generateGlossaryTermWithGemini(
+    db,
+    env,
+    existing?.term || validated.term,
+    {
+      context,
+      model,
+    }
+  );
 
   return {
     found: true,
     cached: false,
     generated: true,
+    hasDescription: true,
     model: generated?.model || normalizeAiModel(model, "gemini-helium"),
     glossary: generated,
   };
@@ -1739,6 +1786,8 @@ export default {
             category: created.question.category,
             categoryLabel: created.question.categoryLabel,
             total: created.total,
+            registeredGlossaryTerms: created.registeredTerms || [],
+            newlyRegisteredGlossaryCount: created.newlyRegisteredTermsCount || 0,
             question: created.question,
           },
           201
@@ -2658,6 +2707,14 @@ export default {
         ).trim();
         const category = (url.searchParams.get("category") ?? "").trim();
         const source = (url.searchParams.get("source") ?? "").trim();
+        const status = (url.searchParams.get("status") ?? "").trim();
+        const hasDescParam = (url.searchParams.get("hasDescription") ?? "").trim().toLowerCase();
+        const hasDescription =
+          hasDescParam === "true" || hasDescParam === "1"
+            ? true
+            : hasDescParam === "false" || hasDescParam === "0"
+              ? false
+              : null;
         const limit = Number(url.searchParams.get("limit") || 50);
         const offset = Number(url.searchParams.get("offset") || 0);
 
@@ -2665,6 +2722,8 @@ export default {
           search,
           category,
           source,
+          status,
+          hasDescription,
           limit,
           offset,
         });
@@ -2838,6 +2897,14 @@ export default {
         ).trim();
         const category = (url.searchParams.get("category") ?? "").trim();
         const source = (url.searchParams.get("source") ?? "").trim();
+        const status = (url.searchParams.get("status") ?? "").trim();
+        const hasDescParam = (url.searchParams.get("hasDescription") ?? "").trim().toLowerCase();
+        const hasDescription =
+          hasDescParam === "true" || hasDescParam === "1"
+            ? true
+            : hasDescParam === "false" || hasDescParam === "0"
+              ? false
+              : null;
         const limit = Number(url.searchParams.get("limit") || 50);
         const offset = Number(url.searchParams.get("offset") || 0);
 
@@ -2845,6 +2912,8 @@ export default {
           search,
           category,
           source,
+          status,
+          hasDescription,
           limit,
           offset,
         });
@@ -2861,6 +2930,31 @@ export default {
       }
     }
 
+    if (url.pathname === "/api/admin/glossary/extract-from-questions" && request.method === "POST") {
+      try {
+        const body = await request.json().catch(() => ({}));
+        const result = await extractAndRegisterGlossaryTermsFromAllQuestionsInDb(env.DB, {
+          questionIds: Array.isArray(body?.questionIds) ? body.questionIds : [],
+          limit: body?.limit ?? 500,
+          offset: body?.offset ?? 0,
+          dryRun: body?.dryRun === true,
+        });
+        return jsonResponse({
+          ok: true,
+          ...result,
+        });
+      } catch (err) {
+        return jsonResponse(
+          {
+            ok: false,
+            error: "문제·학습설명 용어 일괄 추출 및 등록 중 오류가 발생했습니다.",
+            detail: err instanceof Error ? err.message : String(err),
+          },
+          500
+        );
+      }
+    }
+
     if (url.pathname === "/api/admin/glossary" && request.method === "POST") {
       try {
         const body = await request.json().catch(() => null);
@@ -2868,16 +2962,37 @@ export default {
           return jsonResponse({ ok: false, error: "JSON 객체 형식의 요청 본문이 필요합니다." }, 400);
         }
 
+        if (Array.isArray(body.terms)) {
+          const result = await registerGlossaryTermNamesInDb(env.DB, body.terms, {
+            defaultCategory: body.category || "부동산 경매",
+            source: body.source || "admin",
+          });
+          return jsonResponse(
+            {
+              ok: true,
+              termOnly: true,
+              ...result,
+              message: "용어명만 사전 인덱스에 선등록되었습니다.",
+            },
+            201
+          );
+        }
+
+        const isTermOnly = Boolean(
+          body.termOnly === true || (!body.summary && !body.meaning && body.term)
+        );
+
         const saved = await upsertGlossaryTermToDb(env.DB, {
           term: body.term,
           category: body.category || "부동산 경매",
-          summary: body.summary,
-          meaning: body.meaning,
+          summary: body.summary ?? "",
+          meaning: body.meaning ?? "",
           easyExplanation: body.easyExplanation ?? body.easy_explanation ?? "",
           auctionPoint: body.auctionPoint ?? body.auction_point ?? "",
           example: body.example ?? "",
           relatedTerms: body.relatedTerms ?? body.related_terms ?? [],
-          source: "admin",
+          termOnly: isTermOnly,
+          source: body.source || (isTermOnly ? "extracted" : "admin"),
           model: null,
           incrementLookup: false,
         });
@@ -2885,8 +3000,11 @@ export default {
         return jsonResponse(
           {
             ok: true,
+            termOnly: !saved?.hasDescription,
             glossary: saved,
-            message: "용어 사전 항목이 저장되었습니다.",
+            message: saved?.hasDescription
+              ? "용어 사전 항목이 저장되었습니다."
+              : "용어명만 선등록되었습니다. (조회 시 AI 설명 자동 생성 가능)",
           },
           201
         );
@@ -3518,6 +3636,8 @@ export default {
             ok: true,
             dataSource: "db",
             total: created.total,
+            registeredGlossaryTerms: created.registeredTerms || [],
+            newlyRegisteredGlossaryCount: created.newlyRegisteredTermsCount || 0,
             question: created.question,
           },
           201
@@ -3648,9 +3768,14 @@ export default {
         }
 
         const updated = await updateQuestionInDb(env.DB, targetId, validated.data);
+        const extractedTerms = extractGlossaryTermsFromQuestion({
+          ...updated,
+          terms: validated.data.terms,
+        }).map((t) => t.term);
         return jsonResponse({
           ok: true,
           dataSource: "db",
+          registeredGlossaryTerms: extractedTerms,
           question: updated,
         });
       } catch (err) {

@@ -4,9 +4,20 @@
  * so both `/openapi.json` and `/docs` stay in sync for frontend developers.
  */
 
-export const API_VERSION = "1.37.1";
+export const API_VERSION = "1.38.0";
 
 export const API_CHANGELOG = [
+  {
+    version: "1.38.0",
+    date: "2026-12-22",
+    summary: "문제·학습 설명(studyInfo) 등록/수정 시 경매 용어명 자동 추출 및 용어 사전 선등록(term_only) 지원",
+    changes: [
+      "문제 등록·수정(POST /api/questions, POST/PATCH/PUT /api/admin/questions), 시드, AI 문제 생성 및 학습 설명(studyInfo) 저장 시 본문·주제·보기·해설·학습정보에서 핵심 경매·법률 용어를 자동 추출해 glossary_terms에 설명 없는 용어명(status: 'term_only', source: 'extracted')으로 선등록(기존 설명 보유 용어는 유지)",
+      "선등록된 용어(hasDescription: false)를 /api/glossary 또는 /api/glossary/lookup으로 조회 시 설명이 비어 있으면 즉시 Gemini AI로 상세 해설을 생성·저장해 반환",
+      "GET /api/glossary 및 GET /api/admin/glossary에 status(ready/term_only)·hasDescription 필터와 stats(total/readyCount/termOnlyCount) 추가",
+      "POST /api/admin/glossary에서 termOnly/terms 배열 선등록 지원 및 POST /api/admin/glossary/extract-from-questions 기존 문항 일괄 추출 엔드포인트 추가",
+    ],
+  },
   {
     version: "1.37.1",
     date: "2026-12-22",
@@ -2285,8 +2296,22 @@ export function getOpenApiSpec(serverOrigin = "") {
               name: "source",
               in: "query",
               required: false,
-              description: "출처 필터 (seed, ai, admin)",
-              schema: { type: "string", enum: ["seed", "ai", "admin"] },
+              description: "출처 필터 (seed, ai, admin, extracted)",
+              schema: { type: "string", enum: ["seed", "ai", "admin", "extracted"] },
+            },
+            {
+              name: "status",
+              in: "query",
+              required: false,
+              description: "설명 보유 상태 필터 (ready: 설명 완료, term_only: 용어명만 선등록됨, all: 전체)",
+              schema: { type: "string", enum: ["ready", "term_only", "all"] },
+            },
+            {
+              name: "hasDescription",
+              in: "query",
+              required: false,
+              description: "설명 보유 여부 불리언 필터 (true 또는 false)",
+              schema: { type: "boolean" },
             },
             {
               name: "limit",
@@ -2457,24 +2482,36 @@ export function getOpenApiSpec(serverOrigin = "") {
           tags: ["Admin"],
           operationId: "adminListGlossaryTerms",
           summary: "[관리자] 저장된 용어 사전 전체 목록 조회 및 검색",
+          parameters: [
+            { name: "search", in: "query", required: false, schema: { type: "string" } },
+            { name: "category", in: "query", required: false, schema: { type: "string" } },
+            { name: "source", in: "query", required: false, schema: { type: "string", enum: ["seed", "ai", "admin", "extracted"] } },
+            { name: "status", in: "query", required: false, schema: { type: "string", enum: ["ready", "term_only", "all"] } },
+            { name: "hasDescription", in: "query", required: false, schema: { type: "boolean" } },
+            { name: "limit", in: "query", required: false, schema: { type: "integer", default: 50 } },
+            { name: "offset", in: "query", required: false, schema: { type: "integer", default: 0 } },
+          ],
           responses: {
-            200: { description: "용어 사전 목록 조회 성공" },
+            200: { description: "용어 사전 목록 및 상태 통계(stats) 조회 성공" },
             401: { description: "관리자 인증 실패", content: { "application/json": { schema: { $ref: "#/components/schemas/ErrorResponse" } } } },
           },
         },
         post: {
           tags: ["Admin"],
           operationId: "adminUpsertGlossaryTerm",
-          summary: "[관리자] 용어 사전 항목 수동 등록/덮어쓰기",
+          summary: "[관리자] 용어 사전 항목 수동 등록/덮어쓰기 또는 용어명만 일괄 선등록",
+          description:
+            "전체 설명(`term`, `summary`, `meaning`)을 등록·수정하거나, `termOnly: true` 또는 `terms: [...]` 배열을 전달해 설명 없이 용어명만 먼저 등록할 수 있습니다.",
           requestBody: {
             required: true,
             content: {
               "application/json": {
                 schema: {
                   type: "object",
-                  required: ["term", "summary", "meaning"],
                   properties: {
                     term: { type: "string" },
+                    terms: { type: "array", items: { type: "string" }, description: "설명 없이 용어명만 일괄 선등록할 배열" },
+                    termOnly: { type: "boolean", default: false, description: "true 시 summary/meaning 없이 용어명만 선등록" },
                     category: { type: "string" },
                     summary: { type: "string" },
                     meaning: { type: "string" },
@@ -2488,8 +2525,37 @@ export function getOpenApiSpec(serverOrigin = "") {
             },
           },
           responses: {
-            201: { description: "용어 사전 항목 저장 성공" },
+            201: { description: "용어 사전 항목 저장 또는 용어명 선등록 성공" },
             400: { description: "필수 필드 누락", content: { "application/json": { schema: { $ref: "#/components/schemas/ErrorResponse" } } } },
+            401: { description: "관리자 인증 실패", content: { "application/json": { schema: { $ref: "#/components/schemas/ErrorResponse" } } } },
+          },
+        },
+      },
+      "/api/admin/glossary/extract-from-questions": {
+        post: {
+          tags: ["Admin"],
+          operationId: "adminExtractGlossaryTermsFromQuestions",
+          summary: "[관리자] 기존 등록된 문제·학습 설명에서 용어 일괄 추출 및 용어명만 선등록",
+          description:
+            "기존 D1 `questions` 테이블의 주제, 본문, 보기, 해설, 학습 정보(`study_info`)를 스캔해 핵심 경매·법률 용어를 추출하고 설명 없는 상태(`term_only`)로 `glossary_terms`에 일괄 선등록합니다. 이미 설명이 있는 용어는 덮어쓰지 않습니다.",
+          requestBody: {
+            required: false,
+            content: {
+              "application/json": {
+                schema: {
+                  type: "object",
+                  properties: {
+                    questionIds: { type: "array", items: { type: "string" }, description: "특정 문항 ID만 스캔할 경우 지정" },
+                    limit: { type: "integer", default: 500, minimum: 1, maximum: 2000 },
+                    offset: { type: "integer", default: 0, minimum: 0 },
+                    dryRun: { type: "boolean", default: false, description: "true 시 DB에 저장하지 않고 추출된 용어 목록만 미리보기" },
+                  },
+                },
+              },
+            },
+          },
+          responses: {
+            200: { description: "기존 문항 용어 추출 및 선등록 완료" },
             401: { description: "관리자 인증 실패", content: { "application/json": { schema: { $ref: "#/components/schemas/ErrorResponse" } } } },
           },
         },

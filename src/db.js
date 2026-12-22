@@ -273,6 +273,428 @@ export const GLOSSARY_TERMS_INDEX_SQL = `
 CREATE INDEX IF NOT EXISTS idx_glossary_terms_term
 ON glossary_terms (term_normalized)`;
 
+const AUCTION_TERM_CATALOG = [
+  { term: "소유권이전청구권가등기", category: "등기·물권" },
+  { term: "공유자우선매수청구권", category: "경매절차" },
+  { term: "관습법상법정지상권", category: "권리분석" },
+  { term: "소유권이전등기청구권", category: "등기·물권" },
+  { term: "점유이전금지가처분", category: "경매절차" },
+  { term: "상가건물임대차보호법", category: "임대차" },
+  { term: "주택임대차보호법", category: "임대차" },
+  { term: "임차권등기명령", category: "임대차" },
+  { term: "임차인우선매수권", category: "임대차" },
+  { term: "농지취득자격증명", category: "경매절차" },
+  { term: "최선순위전세권", category: "권리분석" },
+  { term: "소유권이전등기", category: "등기·물권" },
+  { term: "소유권보존등기", category: "등기·물권" },
+  { term: "임의경매개시결정", category: "경매절차" },
+  { term: "강제경매개시결정", category: "경매절차" },
+  { term: "경매개시결정", category: "경매절차" },
+  { term: "공유물분할경매", category: "경매절차" },
+  { term: "매각물건명세서", category: "경매절차" },
+  { term: "최고가매수신고인", category: "경매절차" },
+  { term: "차순위매수신고인", category: "경매절차" },
+  { term: "차순위매수신고", category: "경매절차" },
+  { term: "매수신청보증금", category: "경매절차" },
+  { term: "계약갱신청구권", category: "임대차" },
+  { term: "최우선변제권", category: "임대차" },
+  { term: "우선변제권", category: "임대차" },
+  { term: "말소기준권리", category: "권리분석" },
+  { term: "선순위임차인", category: "권리분석" },
+  { term: "후순위임차인", category: "임대차" },
+  { term: "선순위전세권", category: "권리분석" },
+  { term: "후순위전세권", category: "등기·물권" },
+  { term: "선순위가처분", category: "권리분석" },
+  { term: "선순위가등기", category: "권리분석" },
+  { term: "선순위권리", category: "권리분석" },
+  { term: "후순위권리", category: "권리분석" },
+  { term: "법정지상권", category: "권리분석" },
+  { term: "분묘기지권", category: "권리분석" },
+  { term: "배당요구종기", category: "경매절차" },
+  { term: "배당요구철회", category: "경매절차" },
+  { term: "배당요구", category: "경매절차" },
+  { term: "임차권등기", category: "임대차" },
+  { term: "소액임차인", category: "임대차" },
+  { term: "대항요건", category: "임대차" },
+  { term: "대항력", category: "임대차" },
+  { term: "전입신고", category: "임대차" },
+  { term: "확정일자", category: "임대차" },
+  { term: "묵시적갱신", category: "임대차" },
+  { term: "임대차계약", category: "임대차" },
+  { term: "전대차", category: "임대차" },
+  { term: "전차인", category: "임대차" },
+  { term: "주택인도", category: "임대차" },
+  { term: "담보가등기", category: "등기·물권" },
+  { term: "근저당권", category: "등기·물권" },
+  { term: "저당권", category: "등기·물권" },
+  { term: "공동저당", category: "등기·물권" },
+  { term: "전세권", category: "등기·물권" },
+  { term: "지상권", category: "등기·물권" },
+  { term: "지역권", category: "등기·물권" },
+  { term: "유치권", category: "권리분석" },
+  { term: "질권", category: "등기·물권" },
+  { term: "가압류", category: "등기·물권" },
+  { term: "가처분", category: "등기·물권" },
+  { term: "가등기", category: "등기·물권" },
+  { term: "본등기", category: "등기·물권" },
+  { term: "기입등기", category: "등기·물권" },
+  { term: "예고등기", category: "등기·물권" },
+  { term: "신탁등기", category: "등기·물권" },
+  { term: "토지별도등기", category: "등기·물권" },
+  { term: "대지권미등기", category: "등기·물권" },
+  { term: "대지권", category: "등기·물권" },
+  { term: "등기촉탁", category: "경매절차" },
+  { term: "말소촉탁", category: "경매절차" },
+  { term: "환매특약", category: "등기·물권" },
+  { term: "인수주의", category: "권리분석" },
+  { term: "소멸주의", category: "권리분석" },
+  { term: "잉여주의", category: "경매절차" },
+  { term: "무잉여", category: "경매절차" },
+  { term: "강제경매", category: "경매절차" },
+  { term: "임의경매", category: "경매절차" },
+  { term: "형식적경매", category: "경매절차" },
+  { term: "중복경매", category: "경매절차" },
+  { term: "지분경매", category: "경매절차" },
+  { term: "일괄매각", category: "경매절차" },
+  { term: "개별매각", category: "경매절차" },
+  { term: "특별매각조건", category: "경매절차" },
+  { term: "현황조사서", category: "경매절차" },
+  { term: "감정평가서", category: "경매절차" },
+  { term: "매각결정기일", category: "경매절차" },
+  { term: "매각허가결정", category: "경매절차" },
+  { term: "매각불허가", category: "경매절차" },
+  { term: "매각기일", category: "경매절차" },
+  { term: "매각대금", category: "경매절차" },
+  { term: "잔금납부", category: "경매절차" },
+  { term: "최저매각가격", category: "경매절차" },
+  { term: "입찰보증금", category: "경매절차" },
+  { term: "재매각", category: "경매절차" },
+  { term: "새매각", category: "경매절차" },
+  { term: "유찰", category: "경매절차" },
+  { term: "인도명령", category: "경매절차" },
+  { term: "명도소송", category: "경매절차" },
+  { term: "명도", category: "경매절차" },
+  { term: "강제집행", category: "경매절차" },
+  { term: "대위변제", category: "권리분석" },
+  { term: "변제자대위", category: "일반 법률" },
+  { term: "물상대위", category: "등기·물권" },
+  { term: "물상보증인", category: "일반 법률" },
+  { term: "상계신청", category: "경매절차" },
+  { term: "채권최고액", category: "등기·물권" },
+  { term: "피담보채권", category: "등기·물권" },
+  { term: "채권계산서", category: "경매절차" },
+  { term: "배당순위", category: "세금·배당" },
+  { term: "배당표", category: "세금·배당" },
+  { term: "배당이의", category: "세금·배당" },
+  { term: "당해세", category: "세금·배당" },
+  { term: "교부청구", category: "세금·배당" },
+  { term: "조세채권", category: "세금·배당" },
+  { term: "법정기일", category: "세금·배당" },
+  { term: "제시외건물", category: "권리분석" },
+  { term: "부합물", category: "등기·물권" },
+  { term: "종물", category: "등기·물권" },
+  { term: "위반건축물", category: "권리분석" },
+  { term: "이행강제금", category: "일반 법률" },
+  { term: "체납관리비", category: "권리분석" },
+  { term: "공용부분", category: "등기·물권" },
+  { term: "전유부분", category: "등기·물권" },
+  { term: "하자담보책임", category: "일반 법률" },
+  { term: "토지거래허가", category: "경매절차" },
+  { term: "변제공탁", category: "일반 법률" },
+  { term: "해방공탁", category: "경매절차" },
+  { term: "즉시항고", category: "경매절차" },
+  { term: "경매취하", category: "경매절차" },
+  { term: "민사집행법", category: "일반 법률" },
+  { term: "집합건물법", category: "일반 법률" },
+  { term: "압류", category: "등기·물권" },
+  { term: "공탁", category: "일반 법률" },
+  { term: "공매", category: "경매절차" },
+  { term: "수탁자", category: "등기·물권" },
+  { term: "위탁자", category: "등기·물권" },
+  { term: "우선수익자", category: "등기·물권" },
+  { term: "부당이득", category: "일반 법률" },
+  { term: "연대보증", category: "일반 법률" },
+  { term: "채권양도", category: "일반 법률" },
+  { term: "갑구", category: "등기·물권" },
+  { term: "을구", category: "등기·물권" },
+];
+
+const AUCTION_TERM_CATEGORY_MAP = new Map(
+  AUCTION_TERM_CATALOG.map((item) => [item.term.replace(/\s+/g, "").toLowerCase(), item.category])
+);
+
+const AUCTION_TERM_REGEX = new RegExp(
+  [...AUCTION_TERM_CATALOG]
+    .sort((a, b) => b.term.length - a.term.length)
+    .map((item) =>
+      item.term
+        .split("")
+        .map((ch) => ch.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"))
+        .join("\\s*")
+    )
+    .join("|"),
+  "g"
+);
+
+const KOREAN_TERM_PARTICLE_REGEX =
+  /(으로부터|로부터|에서는|에서의|으로는|만으로|까지도|보다는|이라도|에게서|한테서|으로써|로써|으로서|로서|에서|에게|한테|으로|까지|부터|보다|처럼|이나|이며|하고|하는|되는|은|는|이|가|을|를|의|에|로|과|와|도|만|나|며)$/;
+
+const COMPOUND_LEGAL_TERM_REGEX =
+  /[가-힣]{2,18}(?:권리|청구권|지상권|저당권|전세권|임차권|지역권|유치권|질권|가압류|가처분|가등기|본등기|등기명령|명세서|개시결정|대항력|변제권|배당요구|임차인|보증금|당해세|교부청구|인수주의|소멸주의|경매|공탁|항고|촉탁|명령|특약)/g;
+
+const TERM_STOPWORDS = new Set([
+  "권리",
+  "등기",
+  "경매",
+  "배당",
+  "소송",
+  "명령",
+  "처분",
+  "청구",
+  "보증",
+  "보증금",
+  "임차인",
+  "물권",
+  "채권",
+  "항고",
+  "특약",
+  "기본",
+  "심화",
+  "실전",
+  "종합",
+  "유형",
+  "문제",
+  "정답",
+  "해설",
+  "기준",
+  "상황",
+  "경우",
+  "해당권리",
+  "기존권리",
+  "다른권리",
+  "모든권리",
+  "다음권리",
+  "어떤권리",
+  "해당경매",
+  "기존등기",
+  "이전등기",
+  "설정등기",
+]);
+
+const TERM_BAD_PREFIX_REGEX =
+  /^(해당|기존|다른|모든|다음|어떤|각종|관련|특정|일반|주요|핵심|이러한|그러한|새로운|일부|전체|원래|단순|실제|본인|타인|자기)/;
+
+export function normalizeGlossaryTermKey(rawTerm) {
+  return String(rawTerm ?? "")
+    .trim()
+    .replace(/\s+/g, "")
+    .toLowerCase();
+}
+
+export function validateGlossaryTermInput(rawTerm) {
+  const cleaned = String(rawTerm ?? "").trim().replace(/\s+/g, " ");
+  if (!cleaned) {
+    const err = new Error("조회할 용어(term)를 입력해 주세요.");
+    err.status = 400;
+    throw err;
+  }
+  if (/[\u0000-\u001F\u007F]/.test(cleaned)) {
+    const err = new Error("용어에 허용되지 않는 제어 문자가 포함되어 있습니다.");
+    err.status = 400;
+    throw err;
+  }
+  if (cleaned.length > 80) {
+    const err = new Error("용어는 80자 이하로 입력해 주세요.");
+    err.status = 400;
+    throw err;
+  }
+  const normalized = normalizeGlossaryTermKey(cleaned);
+  if (!normalized) {
+    const err = new Error("조회할 용어(term)를 입력해 주세요.");
+    err.status = 400;
+    throw err;
+  }
+  return { term: cleaned, normalized };
+}
+
+function cleanCandidateTermText(raw, { stripParticles = false } = {}) {
+  let cleaned = String(raw ?? "")
+    .trim()
+    .replace(/^[("'\[「『<·\-•\s]+/, "")
+    .replace(/[)"'\]」』>,.!?;:·\s]+$/, "")
+    .replace(/\s+/g, " ");
+  if (!cleaned) return "";
+
+  const parts = cleaned.split(" ");
+  if (parts.length > 4) return "";
+  const preStripCompact = cleaned.replace(/\s+/g, "").toLowerCase();
+  if (stripParticles && !AUCTION_TERM_CATEGORY_MAP.has(preStripCompact)) {
+    const last = parts[parts.length - 1].replace(KOREAN_TERM_PARTICLE_REGEX, "");
+    parts[parts.length - 1] = last;
+    cleaned = parts.join(" ").trim();
+  }
+
+  const compact = cleaned.replace(/\s+/g, "");
+  if (compact.length < 2 || compact.length > 24) return "";
+  if (/^\d+$/.test(compact)) return "";
+  if (TERM_STOPWORDS.has(compact) || TERM_BAD_PREFIX_REGEX.test(compact)) return "";
+  if (/(했다|한다|된다|이다|입니다|합니다|하는|되는|있으며|없는|있는)$/.test(compact)) return "";
+  return cleaned;
+}
+
+export function extractGlossaryTermsFromText(text, options = {}) {
+  const sourceText = String(text ?? "").trim();
+  const maxTerms = Math.min(Math.max(Number(options.maxTerms ?? 30) || 30, 1), 60);
+  const foundMap = new Map();
+
+  const pushTerm = (rawTerm, explicitCategory = "", stripParticles = false) => {
+    if (foundMap.size >= maxTerms) return;
+    const cleaned = cleanCandidateTermText(rawTerm, { stripParticles });
+    if (!cleaned) return;
+    const normalized = normalizeGlossaryTermKey(cleaned);
+    if (!normalized || foundMap.has(normalized)) return;
+
+    const mappedCategory =
+      explicitCategory ||
+      AUCTION_TERM_CATEGORY_MAP.get(normalized) ||
+      "부동산 경매";
+    foundMap.set(normalized, {
+      term: cleaned,
+      normalizedTerm: normalized,
+      category: mappedCategory,
+    });
+  };
+
+  if (Array.isArray(options.explicitTerms)) {
+    for (const item of options.explicitTerms) {
+      if (typeof item === "string") {
+        pushTerm(item, "", false);
+      } else if (item && typeof item === "object") {
+        pushTerm(item.term ?? item.name ?? "", item.category || "", false);
+      }
+    }
+  }
+
+  if (options.topic) {
+    const topicParts = String(options.topic)
+      .split(/[·/|;,>]+/)
+      .map((part) => part.trim())
+      .filter(Boolean);
+    for (const part of topicParts) {
+      pushTerm(part, "", true);
+    }
+  }
+
+  if (sourceText) {
+    const maskedChars = sourceText.split("");
+    AUCTION_TERM_REGEX.lastIndex = 0;
+    let match;
+    while ((match = AUCTION_TERM_REGEX.exec(sourceText)) !== null) {
+      const matchedText = match[0];
+      const canonical = matchedText.replace(/\s+/g, "");
+      pushTerm(canonical, AUCTION_TERM_CATEGORY_MAP.get(canonical.toLowerCase()) || "", false);
+      for (let i = match.index; i < match.index + matchedText.length; i++) {
+        maskedChars[i] = " ";
+      }
+    }
+
+    const remainingText = maskedChars.join("");
+    COMPOUND_LEGAL_TERM_REGEX.lastIndex = 0;
+    while ((match = COMPOUND_LEGAL_TERM_REGEX.exec(remainingText)) !== null) {
+      pushTerm(match[0], "", false);
+    }
+  }
+
+  return Array.from(foundMap.values());
+}
+
+export function extractGlossaryTermsFromQuestion(questionLike = {}, options = {}) {
+  const combinedParts = [
+    questionLike.topic || "",
+    questionLike.q || "",
+    Array.isArray(questionLike.options) ? questionLike.options.join(" ") : "",
+    questionLike.explain || "",
+    questionLike.studyInfo ?? questionLike.study_info ?? "",
+  ]
+    .map((part) => String(part ?? "").trim())
+    .filter(Boolean);
+
+  const explicitTerms = [
+    ...(Array.isArray(questionLike.terms) ? questionLike.terms : []),
+    ...(Array.isArray(questionLike.glossaryTerms) ? questionLike.glossaryTerms : []),
+    ...(Array.isArray(options.explicitTerms) ? options.explicitTerms : []),
+  ];
+
+  return extractGlossaryTermsFromText(combinedParts.join("\n"), {
+    topic: questionLike.topic || "",
+    explicitTerms,
+    maxTerms: options.maxTerms ?? 30,
+  });
+}
+
+export async function registerGlossaryTermNamesInDb(
+  db,
+  terms,
+  { defaultCategory = "부동산 경매", source = "extracted" } = {}
+) {
+  await ensureQuestionsSchema(db);
+  const items = Array.isArray(terms) ? terms : [];
+  if (items.length === 0) {
+    return { totalProcessed: 0, insertedCount: 0, terms: [] };
+  }
+
+  const deduped = new Map();
+  for (const item of items) {
+    const rawTerm = typeof item === "string" ? item : item?.term;
+    const rawCategory =
+      typeof item === "object" && item?.category ? String(item.category).trim() : defaultCategory;
+    try {
+      const { term, normalized } = validateGlossaryTermInput(rawTerm);
+      if (normalized.length < 2 || normalized.length > 40 || /^\d+$/.test(normalized)) continue;
+      if (!deduped.has(normalized)) {
+        deduped.set(normalized, {
+          term,
+          normalized,
+          category: (rawCategory || defaultCategory).slice(0, 60) || "부동산 경매",
+        });
+      }
+    } catch {
+      // skip invalid candidate term
+    }
+  }
+
+  const entries = Array.from(deduped.values());
+  if (entries.length === 0) {
+    return { totalProcessed: 0, insertedCount: 0, terms: [] };
+  }
+
+  const insertSql = `
+    INSERT OR IGNORE INTO glossary_terms (
+      term, term_normalized, category, summary, meaning, easy_explanation,
+      auction_point, example, related_terms, source, model, lookup_count, created_at, updated_at
+    ) VALUES (?1, ?2, ?3, '', '', '', '', '', '[]', ?4, NULL, 0, datetime('now'), datetime('now'))
+  `;
+
+  const statements = entries.map((entry) =>
+    db.prepare(insertSql).bind(entry.term, entry.normalized, entry.category, source)
+  );
+
+  let insertedCount = 0;
+  const BATCH_SIZE = 50;
+  for (let i = 0; i < statements.length; i += BATCH_SIZE) {
+    const results = await db.batch(statements.slice(i, i + BATCH_SIZE));
+    for (const res of results || []) {
+      insertedCount += Number(res?.meta?.changes ?? 0);
+    }
+  }
+
+  return {
+    totalProcessed: entries.length,
+    insertedCount,
+    terms: entries.map((entry) => entry.term),
+  };
+}
+
 let schemaInitPromise = null;
 
 async function migrateUserDailyProgressColumnsIfNeeded(db) {
@@ -450,6 +872,21 @@ export async function seedQuestionsToDb(db, questions) {
 
   if (statements.length > 0) {
     await db.batch(statements);
+  }
+
+  try {
+    const allTerms = [];
+    for (const item of questions) {
+      const extracted = extractGlossaryTermsFromQuestion(item);
+      for (const t of extracted) {
+        allTerms.push(t);
+      }
+    }
+    if (allTerms.length > 0) {
+      await registerGlossaryTermNamesInDb(db, allTerms, { source: "extracted" });
+    }
+  } catch (err) {
+    console.warn("seedQuestions glossary term extraction warning:", err);
   }
 
   return statements.length;
@@ -715,6 +1152,7 @@ export async function updateQuestionStudyInfoBatchInDb(db, entries) {
     .map((entry) => ({
       id: String(entry?.id ?? "").trim(),
       studyInfo: String(entry?.studyInfo ?? "").trim(),
+      terms: Array.isArray(entry?.terms) ? entry.terms : [],
     }))
     .filter((entry) => entry.id && entry.studyInfo);
 
@@ -729,6 +1167,23 @@ export async function updateQuestionStudyInfoBatchInDb(db, entries) {
   const BATCH_SIZE = 50;
   for (let i = 0; i < statements.length; i += BATCH_SIZE) {
     await db.batch(statements.slice(i, i + BATCH_SIZE));
+  }
+
+  try {
+    const extractedTerms = [];
+    for (const entry of validEntries) {
+      const terms = extractGlossaryTermsFromText(entry.studyInfo, {
+        explicitTerms: entry.terms,
+      });
+      for (const t of terms) {
+        extractedTerms.push(t);
+      }
+    }
+    if (extractedTerms.length > 0) {
+      await registerGlossaryTermNamesInDb(db, extractedTerms, { source: "extracted" });
+    }
+  } catch (err) {
+    console.warn("updateQuestionStudyInfoBatch glossary term extraction warning:", err);
   }
 
   return validEntries.length;
@@ -794,8 +1249,30 @@ export async function insertQuestionToDb(db, input) {
 
   const countRow = await db.prepare("SELECT COUNT(*) AS count FROM questions").first();
 
+  let registeredGlossaryTerms = [];
+  let newlyRegisteredGlossaryCount = 0;
+  try {
+    const extracted = extractGlossaryTermsFromQuestion({
+      topic: input.topic,
+      q: input.q,
+      options: input.options,
+      explain: input.explain,
+      studyInfo,
+      terms: input.terms ?? input.glossaryTerms,
+    });
+    if (extracted.length > 0) {
+      const reg = await registerGlossaryTermNamesInDb(db, extracted, { source: "extracted" });
+      registeredGlossaryTerms = reg.terms;
+      newlyRegisteredGlossaryCount = reg.insertedCount;
+    }
+  } catch (err) {
+    console.warn("insertQuestion glossary term extraction warning:", err);
+  }
+
   return {
     total: Number(countRow?.count ?? 0),
+    registeredTerms: registeredGlossaryTerms,
+    newlyRegisteredTermsCount: newlyRegisteredGlossaryCount,
     question: {
       id: nextId,
       no: nextNo,
@@ -895,6 +1372,22 @@ export async function updateQuestionInDb(db, id, patch) {
       id
     )
     .run();
+
+  try {
+    const extracted = extractGlossaryTermsFromQuestion({
+      topic: nextTopic,
+      q: nextQ,
+      options: nextOptions,
+      explain: nextExplain,
+      studyInfo: nextStudyInfo,
+      terms: patch.terms ?? patch.glossaryTerms,
+    });
+    if (extracted.length > 0) {
+      await registerGlossaryTermNamesInDb(db, extracted, { source: "extracted" });
+    }
+  } catch (err) {
+    console.warn("updateQuestion glossary term extraction warning:", err);
+  }
 
   return {
     id,
@@ -4206,38 +4699,7 @@ export async function deleteUserFcmTokensFromDb(
   };
 }
 
-export function normalizeGlossaryTermKey(rawTerm) {
-  return String(rawTerm ?? "")
-    .trim()
-    .replace(/\s+/g, "")
-    .toLowerCase();
-}
-
-export function validateGlossaryTermInput(rawTerm) {
-  const cleaned = String(rawTerm ?? "").trim().replace(/\s+/g, " ");
-  if (!cleaned) {
-    const err = new Error("조회할 용어(term)를 입력해 주세요.");
-    err.status = 400;
-    throw err;
-  }
-  if (/[\u0000-\u001F\u007F]/.test(cleaned)) {
-    const err = new Error("용어에 허용되지 않는 제어 문자가 포함되어 있습니다.");
-    err.status = 400;
-    throw err;
-  }
-  if (cleaned.length > 80) {
-    const err = new Error("용어는 80자 이하로 입력해 주세요.");
-    err.status = 400;
-    throw err;
-  }
-  const normalized = normalizeGlossaryTermKey(cleaned);
-  if (!normalized) {
-    const err = new Error("조회할 용어(term)를 입력해 주세요.");
-    err.status = 400;
-    throw err;
-  }
-  return { term: cleaned, normalized };
-}
+// (Glossary normalization & validation helpers moved earlier for question ingestion hooks)
 
 export const SEED_GLOSSARY_TERMS = [
   {
@@ -4455,17 +4917,22 @@ function formatGlossaryRow(row) {
       relatedTerms = [];
     }
   }
+  const summary = String(row.summary || "");
+  const meaning = String(row.meaning || "");
+  const hasDescription = Boolean(summary.trim() && meaning.trim());
   return {
     id: Number(row.id),
     term: String(row.term || ""),
     normalizedTerm: String(row.term_normalized || ""),
     category: String(row.category || "부동산 경매"),
-    summary: String(row.summary || ""),
-    meaning: String(row.meaning || ""),
+    summary,
+    meaning,
     easyExplanation: String(row.easy_explanation || ""),
     auctionPoint: String(row.auction_point || ""),
     example: String(row.example || ""),
     relatedTerms,
+    hasDescription,
+    status: hasDescription ? "ready" : "term_only",
     source: String(row.source || "seed"),
     model: row.model ? String(row.model) : null,
     lookupCount: Number(row.lookup_count ?? 0),
@@ -4510,6 +4977,19 @@ export async function seedGlossaryTermsIfEmpty(db) {
   return statements.length;
 }
 
+export async function incrementGlossaryLookupCountInDb(db, id) {
+  await ensureQuestionsSchema(db);
+  if (!id) return;
+  try {
+    await db
+      .prepare("UPDATE glossary_terms SET lookup_count = lookup_count + 1 WHERE id = ?1")
+      .bind(id)
+      .run();
+  } catch {
+    // ignore lookup counter increment error
+  }
+}
+
 export async function getGlossaryTermFromDb(db, rawTerm, { incrementLookup = false } = {}) {
   await ensureQuestionsSchema(db);
   const { normalized } = validateGlossaryTermInput(rawTerm);
@@ -4530,15 +5010,8 @@ export async function getGlossaryTermFromDb(db, rawTerm, { incrementLookup = fal
   }
 
   if (incrementLookup) {
-    try {
-      await db
-        .prepare("UPDATE glossary_terms SET lookup_count = lookup_count + 1 WHERE id = ?1")
-        .bind(row.id)
-        .run();
-      row.lookup_count = Number(row.lookup_count ?? 0) + 1;
-    } catch {
-      // ignore lookup counter increment error
-    }
+    await incrementGlossaryLookupCountInDb(db, row.id);
+    row.lookup_count = Number(row.lookup_count ?? 0) + 1;
   }
 
   return formatGlossaryRow(row);
@@ -4546,7 +5019,7 @@ export async function getGlossaryTermFromDb(db, rawTerm, { incrementLookup = fal
 
 export async function listGlossaryTermsFromDb(
   db,
-  { search = "", category = "", source = "", limit = 50, offset = 0 } = {}
+  { search = "", category = "", source = "", status = "", hasDescription = null, limit = 50, offset = 0 } = {}
 ) {
   await ensureQuestionsSchema(db);
   const safeLimit = Math.min(200, Math.max(1, Math.trunc(Number(limit) || 50)));
@@ -4580,11 +5053,38 @@ export async function listGlossaryTermsFromDb(
     conditions.push(`LOWER(source) = LOWER(?${bindings.length})`);
   }
 
+  const normalizedStatus = String(status ?? "").trim().toLowerCase();
+  const resolvedHasDesc =
+    hasDescription === true || normalizedStatus === "ready"
+      ? true
+      : hasDescription === false ||
+          normalizedStatus === "term_only" ||
+          normalizedStatus === "pending" ||
+          normalizedStatus === "pending_description"
+        ? false
+        : null;
+
+  if (resolvedHasDesc === true) {
+    conditions.push("(TRIM(summary) != '' AND TRIM(meaning) != '')");
+  } else if (resolvedHasDesc === false) {
+    conditions.push("(TRIM(summary) = '' OR TRIM(meaning) = '')");
+  }
+
   const whereClause = conditions.length > 0 ? `WHERE ${conditions.join(" AND ")}` : "";
 
-  const countRow = await (bindings.length > 0
-    ? db.prepare(`SELECT COUNT(*) AS cnt FROM glossary_terms ${whereClause}`).bind(...bindings).first()
-    : db.prepare(`SELECT COUNT(*) AS cnt FROM glossary_terms ${whereClause}`).first());
+  const [countRow, statsRow] = await Promise.all([
+    bindings.length > 0
+      ? db.prepare(`SELECT COUNT(*) AS cnt FROM glossary_terms ${whereClause}`).bind(...bindings).first()
+      : db.prepare(`SELECT COUNT(*) AS cnt FROM glossary_terms ${whereClause}`).first(),
+    db
+      .prepare(
+        `SELECT COUNT(*) AS totalCount,
+                SUM(CASE WHEN TRIM(summary) != '' AND TRIM(meaning) != '' THEN 1 ELSE 0 END) AS readyCount,
+                SUM(CASE WHEN TRIM(summary) = '' OR TRIM(meaning) = '' THEN 1 ELSE 0 END) AS termOnlyCount
+         FROM glossary_terms`
+      )
+      .first(),
+  ]);
   const total = Number(countRow?.cnt ?? 0);
 
   const listBindings = [...bindings, safeLimit, safeOffset];
@@ -4597,7 +5097,7 @@ export async function listGlossaryTermsFromDb(
               auction_point, example, related_terms, source, model, lookup_count, created_at, updated_at
        FROM glossary_terms
        ${whereClause}
-       ORDER BY lookup_count DESC, id ASC
+       ORDER BY lookup_count DESC, (CASE WHEN TRIM(summary) != '' AND TRIM(meaning) != '' THEN 0 ELSE 1 END) ASC, id ASC
        LIMIT ${limitParam} OFFSET ${offsetParam}`
     )
     .bind(...listBindings)
@@ -4607,6 +5107,11 @@ export async function listGlossaryTermsFromDb(
     total,
     limit: safeLimit,
     offset: safeOffset,
+    stats: {
+      total: Number(statsRow?.totalCount ?? 0),
+      readyCount: Number(statsRow?.readyCount ?? 0),
+      termOnlyCount: Number(statsRow?.termOnlyCount ?? 0),
+    },
     items: (listRes?.results || []).map(formatGlossaryRow),
   };
 }
@@ -4621,7 +5126,9 @@ export async function upsertGlossaryTermToDb(db, data) {
   const easyExplanation = String(data?.easyExplanation ?? data?.easy_explanation ?? "").trim();
   const auctionPoint = String(data?.auctionPoint ?? data?.auction_point ?? "").trim();
   const example = String(data?.example ?? "").trim();
-  const source = String(data?.source ?? "ai").trim().toLowerCase() || "ai";
+  const termOnly = Boolean(data?.termOnly === true || data?.allowEmptyDescription === true);
+  const source =
+    String(data?.source ?? (termOnly ? "extracted" : "ai")).trim().toLowerCase() || "ai";
   const model = data?.model ? String(data.model).trim().slice(0, 100) : null;
   const relatedTerms = Array.isArray(data?.relatedTerms ?? data?.related_terms)
     ? (data.relatedTerms ?? data.related_terms)
@@ -4631,10 +5138,23 @@ export async function upsertGlossaryTermToDb(db, data) {
     : [];
   const incrementLookup = data?.incrementLookup !== false;
 
-  if (!summary || !meaning) {
-    const err = new Error("용어 요약(summary)과 의미(meaning)가 필요합니다.");
+  if (!termOnly && (!summary || !meaning)) {
+    const err = new Error("용어 요약(summary)과 의미(meaning)가 필요합니다. (용어만 선등록하려면 termOnly: true를 전달하세요)");
     err.status = 400;
     throw err;
+  }
+
+  if (termOnly && (!summary || !meaning)) {
+    await db
+      .prepare(
+        `INSERT OR IGNORE INTO glossary_terms (
+           term, term_normalized, category, summary, meaning, easy_explanation,
+           auction_point, example, related_terms, source, model, lookup_count, created_at, updated_at
+         ) VALUES (?1, ?2, ?3, '', '', '', '', '', '[]', ?4, NULL, 0, datetime('now'), datetime('now'))`
+      )
+      .bind(term, normalized, category, source)
+      .run();
+    return getGlossaryTermFromDb(db, term, { incrementLookup: false });
   }
 
   await db
@@ -4678,6 +5198,79 @@ export async function upsertGlossaryTermToDb(db, data) {
     .run();
 
   return getGlossaryTermFromDb(db, term, { incrementLookup: false });
+}
+
+export async function extractAndRegisterGlossaryTermsFromAllQuestionsInDb(
+  db,
+  { questionIds = [], limit = 500, offset = 0, dryRun = false } = {}
+) {
+  await ensureQuestionsSchema(db);
+  const safeLimit = Math.min(2000, Math.max(1, Math.trunc(Number(limit) || 500)));
+  const safeOffset = Math.max(0, Math.trunc(Number(offset) || 0));
+
+  let rows = [];
+  if (Array.isArray(questionIds) && questionIds.length > 0) {
+    const uniqueIds = [...new Set(questionIds.map((id) => String(id ?? "").trim()).filter(Boolean))].slice(0, 200);
+    if (uniqueIds.length > 0) {
+      const placeholders = uniqueIds.map((_, idx) => `?${idx + 1}`).join(", ");
+      const res = await db
+        .prepare(
+          `SELECT id, topic, q, options, explain, study_info FROM questions WHERE id IN (${placeholders})`
+        )
+        .bind(...uniqueIds)
+        .all();
+      rows = res?.results || [];
+    }
+  } else {
+    const res = await db
+      .prepare(
+        `SELECT id, topic, q, options, explain, study_info
+         FROM questions
+         ORDER BY no ASC
+         LIMIT ?1 OFFSET ?2`
+      )
+      .bind(safeLimit, safeOffset)
+      .all();
+    rows = res?.results || [];
+  }
+
+  const uniqueMap = new Map();
+  for (const row of rows) {
+    let parsedOptions = [];
+    try {
+      const parsed = JSON.parse(row.options || "[]");
+      parsedOptions = Array.isArray(parsed) ? parsed : [];
+    } catch {
+      parsedOptions = [];
+    }
+    const extracted = extractGlossaryTermsFromQuestion({
+      topic: row.topic,
+      q: row.q,
+      options: parsedOptions,
+      explain: row.explain,
+      studyInfo: row.study_info,
+    });
+    for (const item of extracted) {
+      if (!uniqueMap.has(item.normalizedTerm)) {
+        uniqueMap.set(item.normalizedTerm, item);
+      }
+    }
+  }
+
+  const uniqueTerms = Array.from(uniqueMap.values());
+  let newlyRegisteredCount = 0;
+  if (!dryRun && uniqueTerms.length > 0) {
+    const regRes = await registerGlossaryTermNamesInDb(db, uniqueTerms, { source: "extracted" });
+    newlyRegisteredCount = regRes.insertedCount;
+  }
+
+  return {
+    scannedQuestions: rows.length,
+    totalUniqueTermsFound: uniqueTerms.length,
+    newlyRegisteredCount,
+    dryRun: Boolean(dryRun),
+    terms: uniqueTerms.map((item) => item.term),
+  };
 }
 
 export async function deleteGlossaryTermFromDb(db, rawTerm) {
