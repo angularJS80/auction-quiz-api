@@ -4,9 +4,19 @@
  * so both `/openapi.json` and `/docs` stay in sync for frontend developers.
  */
 
-export const API_VERSION = "1.34.0";
+export const API_VERSION = "1.35.0";
 
 export const API_CHANGELOG = [
+  {
+    version: "1.35.0",
+    date: "2026-12-22",
+    summary: "FCM 메시지 토픽 코드 조회 API(GET /api/fcm/topics) 추가",
+    changes: [
+      "FCM 토픽 명세 단일 소스(FCM_TOPICS) 정의: comment(의견·답변 알림), today_question(오늘의 문제 알림)",
+      "GET /api/fcm/topics 엔드포인트 추가 (프론트엔드 알림 동의·구독 설정 화면용 코드성 조회 API, activeOnly·category 필터 지원)",
+      "GET /api/fcm/topics/{code} 단건 조회 엔드포인트 추가",
+    ],
+  },
   {
     version: "1.34.0",
     date: "2026-12-22",
@@ -1372,6 +1382,113 @@ export function getOpenApiSpec(serverOrigin = "") {
                   schema: { $ref: "#/components/schemas/ErrorResponse" },
                 },
               },
+            },
+          },
+        },
+      },
+      "/api/fcm/topics": {
+        get: {
+          tags: ["User"],
+          operationId: "getFcmTopics",
+          summary: "FCM 메시지 토픽 코드 목록 조회",
+          description:
+            "프론트엔드 알림 동의·구독 설정 화면과 백엔드 발송 로직이 공통으로 참조하는 FCM 메시지 토픽 코드 명세를 조회합니다. 현재 등록된 기본 토픽은 `comment`(의견·답변 알림), `today_question`(오늘의 문제 알림)이며, FCM 토픽 규칙상 공백 없이 영문·숫자·밑줄(_) 등을 사용합니다.",
+          parameters: [
+            {
+              name: "activeOnly",
+              in: "query",
+              required: false,
+              description: "활성화된 토픽만 조회할지 여부 (기본값 true)",
+              schema: { type: "boolean", default: true, example: true },
+            },
+            {
+              name: "category",
+              in: "query",
+              required: false,
+              description: "토픽 분류 필터 (예: community, quiz)",
+              schema: { type: "string", example: "community" },
+            },
+          ],
+          responses: {
+            200: {
+              description: "FCM 토픽 코드 목록 조회 성공",
+              content: {
+                "application/json": {
+                  example: {
+                    ok: true,
+                    topicRule: "FCM 토픽명은 공백 없이 영문·숫자·밑줄(_)·하이픈(-) 등([a-zA-Z0-9-_.~%]+)만 사용합니다.",
+                    total: 2,
+                    topics: [
+                      {
+                        code: "comment",
+                        fcmTopic: "comment",
+                        label: "의견·답변 알림",
+                        description: "문항에 새로운 의견·답변이 등록되었을 때 알림을 받습니다.",
+                        category: "community",
+                        defaultEnabled: true,
+                        consentRequired: true,
+                        active: true,
+                        sortOrder: 1,
+                      },
+                      {
+                        code: "today_question",
+                        fcmTopic: "today_question",
+                        label: "오늘의 문제 알림",
+                        description: "새로운 오늘의 문제가 도착했을 때 알림을 받습니다. (FCM 토픽 규칙상 공백 없이 today_question 사용)",
+                        category: "quiz",
+                        defaultEnabled: true,
+                        consentRequired: true,
+                        active: true,
+                        sortOrder: 2,
+                      },
+                    ],
+                  },
+                },
+              },
+            },
+          },
+        },
+      },
+      "/api/fcm/topics/{code}": {
+        get: {
+          tags: ["User"],
+          operationId: "getFcmTopicByCode",
+          summary: "FCM 메시지 토픽 단건 조회",
+          description: "지정된 토픽 코드(`comment`, `today_question` 등)의 명세 정보를 단건 조회합니다.",
+          parameters: [
+            {
+              name: "code",
+              in: "path",
+              required: true,
+              description: "FCM 토픽 코드 (예: comment, today_question)",
+              schema: { type: "string", example: "comment" },
+            },
+          ],
+          responses: {
+            200: {
+              description: "FCM 토픽 단건 조회 성공",
+              content: {
+                "application/json": {
+                  example: {
+                    ok: true,
+                    topic: {
+                      code: "comment",
+                      fcmTopic: "comment",
+                      label: "의견·답변 알림",
+                      description: "문항에 새로운 의견·답변이 등록되었을 때 알림을 받습니다.",
+                      category: "community",
+                      defaultEnabled: true,
+                      consentRequired: true,
+                      active: true,
+                      sortOrder: 1,
+                    },
+                  },
+                },
+              },
+            },
+            404: {
+              description: "존재하지 않는 FCM 토픽 코드",
+              content: { "application/json": { schema: { $ref: "#/components/schemas/ErrorResponse" } } },
             },
           },
         },

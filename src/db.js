@@ -3678,3 +3678,43 @@ export const SUPPORTED_AI_MODELS = [
   },
 ];
 
+export const FCM_TOPIC_NAME_REGEX = /^[a-zA-Z0-9-_.~%]+$/;
+
+export const FCM_TOPICS = [
+  {
+    code: "comment",
+    fcmTopic: "comment",
+    label: "의견·답변 알림",
+    description: "문항에 새로운 의견·답변이 등록되었을 때 알림을 받습니다.",
+    category: "community",
+    defaultEnabled: true,
+    consentRequired: true,
+    active: true,
+    sortOrder: 1,
+  },
+  {
+    code: "today_question",
+    fcmTopic: "today_question",
+    label: "오늘의 문제 알림",
+    description: "새로운 오늘의 문제가 도착했을 때 알림을 받습니다. (FCM 토픽 규칙상 공백 없이 today_question 사용)",
+    category: "quiz",
+    defaultEnabled: true,
+    consentRequired: true,
+    active: true,
+    sortOrder: 2,
+  },
+];
+
+export function getFcmTopicByCode(code) {
+  const normalized = String(code ?? "").trim().toLowerCase();
+  if (!normalized) return null;
+  return (
+    FCM_TOPICS.find(
+      (item) =>
+        item.code.toLowerCase() === normalized ||
+        item.fcmTopic.toLowerCase() === normalized
+    ) || null
+  );
+}
+
+

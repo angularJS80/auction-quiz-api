@@ -32,6 +32,7 @@ import {
   updateAiAutoConfigInDb,
   updateQuestionStudyInfoBatchInDb,
   updateStudyInfoAutoConfigInDb,
+  FCM_TOPICS,
   RANK_RULES,
   RANK_TIERS,
   SUPPORTED_AI_MODELS,
@@ -39,6 +40,7 @@ import {
   checkNicknameAvailabilityInDb,
   deleteCommentFromDb,
   deleteWrongSubmissionsForQuestionsFromDb,
+  getFcmTopicByCode,
   getRankLeaderboardFromDb,
   getUserFavoritesFromDb,
   getUserRankFromDb,
@@ -1729,6 +1731,43 @@ export default {
           status
         );
       }
+    }
+
+    if (url.pathname === "/api/fcm/topics" && request.method === "GET") {
+      const activeOnlyParam = (url.searchParams.get("activeOnly") ?? "").trim().toLowerCase();
+      const activeOnly = activeOnlyParam !== "false" && activeOnlyParam !== "0";
+      const categoryFilter = (url.searchParams.get("category") ?? "").trim().toLowerCase();
+
+      const topics = FCM_TOPICS.filter((topic) => {
+        if (activeOnly && !topic.active) return false;
+        if (categoryFilter && topic.category.toLowerCase() !== categoryFilter) return false;
+        return true;
+      }).sort((a, b) => a.sortOrder - b.sortOrder);
+
+      return jsonResponse({
+        ok: true,
+        topicRule: "FCM 토픽명은 공백 없이 영문·숫자·밑줄(_)·하이픈(-) 등([a-zA-Z0-9-_.~%]+)만 사용합니다.",
+        total: topics.length,
+        topics,
+      });
+    }
+
+    const fcmTopicMatch = url.pathname.match(/^\/api\/fcm\/topics\/([^/]+)$/);
+    if (fcmTopicMatch && request.method === "GET") {
+      let code;
+      try {
+        code = decodeURIComponent(fcmTopicMatch[1]).trim();
+      } catch {
+        return jsonResponse({ ok: false, error: "유효하지 않은 토픽 코드입니다." }, 400);
+      }
+      const topic = getFcmTopicByCode(code);
+      if (!topic) {
+        return jsonResponse({ ok: false, error: "존재하지 않는 FCM 토픽 코드입니다." }, 404);
+      }
+      return jsonResponse({
+        ok: true,
+        topic,
+      });
     }
 
     if (url.pathname === "/api/rank/tiers" && request.method === "GET") {
