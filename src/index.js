@@ -1114,7 +1114,7 @@ async function generateGlossaryDescriptionsBatchWithGemini(db, env, missingTermR
 
   const items = (Array.isArray(missingTermRows) ? missingTermRows : [])
     .filter((item) => item && String(item.term || "").trim())
-    .slice(0, 20);
+    .slice(0, 50);
 
   const explicitModel = String(model || "").trim();
   let targetModel = explicitModel ? normalizeAiModel(explicitModel, DEFAULT_AI_MODEL) : "";
@@ -1128,11 +1128,21 @@ async function generateGlossaryDescriptionsBatchWithGemini(db, env, missingTermR
     return { generatedCount: 0, items: [], model: targetModel };
   }
 
-  const termsBlock = items
-    .map((item, idx) => `${idx + 1}. ${item.term}${item.category ? ` (분류 힌트: ${item.category})` : ""}`)
-    .join("\n");
+  const ai = new GoogleGenAI({
+    apiKey,
+    httpOptions: { headers: { "User-Agent": "aistudio-build" } },
+  });
 
-  const prompt = `아래의 부동산 경매·법률 용어 목록에 대해, 초보자도 쉽고 정확하게 이해할 수 있는 학습용 용어 사전 해설을 각각 작성해 주세요.
+  const CHUNK_SIZE = 10;
+  const savedItems = [];
+
+  for (let start = 0; start < items.length; start += CHUNK_SIZE) {
+    const chunk = items.slice(start, start + CHUNK_SIZE);
+    const termsBlock = chunk
+      .map((item, idx) => `${idx + 1}. ${item.term}${item.category ? ` (분류 힌트: ${item.category})` : ""}`)
+      .join("\n");
+
+    const prompt = `아래의 부동산 경매·법률 용어 목록에 대해, 초보자도 쉽고 정확하게 이해할 수 있는 학습용 용어 사전 해설을 각각 작성해 주세요.
 
 대상 용어 목록:
 ${termsBlock}
@@ -1147,134 +1157,129 @@ ${termsBlock}
 7. example: 실제 경매 상황에서 어떻게 적용되는지 구체적인 짧은 사례 (80~180자)
 8. relatedTerms: 함께 공부하면 좋은 연관 경매·법률 용어 2~4개 배열`;
 
-  const ai = new GoogleGenAI({
-    apiKey,
-    httpOptions: { headers: { "User-Agent": "aistudio-build" } },
-  });
-
-  let interaction;
-  try {
-    interaction = await callGeminiWithRetryAndFallback(
-      async (modelToUse) => {
-        return await ai.interactions.create({
-          model: modelToUse,
-          input: prompt,
-          system_instruction:
-            "당신은 대한민국 부동산 경매 및 권리분석 전문 강사입니다. 요청된 모든 용어에 대해 정확한 한국어 용어 해설을 지정된 JSON 배열 스키마로만 응답하세요.",
-          store: false,
-          response_format: {
-            type: "text",
-            mime_type: "application/json",
-            schema: {
-              type: "array",
-              items: {
-                type: "object",
-                properties: {
-                  term: { type: "string", description: "원본 용어명" },
-                  category: { type: "string", description: "용어 분류" },
-                  summary: { type: "string", description: "한 줄 핵심 요약" },
-                  meaning: { type: "string", description: "정확한 개념 설명" },
-                  easyExplanation: { type: "string", description: "초보자용 쉬운 풀이 및 비유" },
-                  auctionPoint: { type: "string", description: "경매 실전 핵심 체크포인트" },
-                  example: { type: "string", description: "구체적인 실전 사례" },
-                  relatedTerms: {
-                    type: "array",
-                    items: { type: "string" },
-                    description: "연관 용어 목록 (2~4개)",
+    let interaction;
+    try {
+      interaction = await callGeminiWithRetryAndFallback(
+        async (modelToUse) => {
+          return await ai.interactions.create({
+            model: modelToUse,
+            input: prompt,
+            system_instruction:
+              "당신은 대한민국 부동산 경매 및 권리분석 전문 강사입니다. 요청된 모든 용어에 대해 정확한 한국어 용어 해설을 지정된 JSON 배열 스키마로만 응답하세요.",
+            store: false,
+            response_format: {
+              type: "text",
+              mime_type: "application/json",
+              schema: {
+                type: "array",
+                items: {
+                  type: "object",
+                  properties: {
+                    term: { type: "string", description: "원본 용어명" },
+                    category: { type: "string", description: "용어 분류" },
+                    summary: { type: "string", description: "한 줄 핵심 요약" },
+                    meaning: { type: "string", description: "정확한 개념 설명" },
+                    easyExplanation: { type: "string", description: "초보자용 쉬운 풀이 및 비유" },
+                    auctionPoint: { type: "string", description: "경매 실전 핵심 체크포인트" },
+                    example: { type: "string", description: "구체적인 실전 사례" },
+                    relatedTerms: {
+                      type: "array",
+                      items: { type: "string" },
+                      description: "연관 용어 목록 (2~4개)",
+                    },
                   },
+                  required: [
+                    "term",
+                    "category",
+                    "summary",
+                    "meaning",
+                    "easyExplanation",
+                    "auctionPoint",
+                    "example",
+                    "relatedTerms",
+                  ],
                 },
-                required: [
-                  "term",
-                  "category",
-                  "summary",
-                  "meaning",
-                  "easyExplanation",
-                  "auctionPoint",
-                  "example",
-                  "relatedTerms",
-                ],
               },
             },
-          },
-        });
-      },
-      targetModel,
-      DEFAULT_AI_MODEL
-    );
-  } catch (apiErr) {
-    const err = new Error(
-      `Gemini API 호출 실패: ${apiErr instanceof Error ? apiErr.message : String(apiErr)}`
-    );
-    if (apiErr && typeof apiErr === "object" && typeof apiErr.status === "number") {
-      err.status = apiErr.status;
+          });
+        },
+        targetModel,
+        DEFAULT_AI_MODEL
+      );
+    } catch (apiErr) {
+      const err = new Error(
+        `Gemini API 호출 실패: ${apiErr instanceof Error ? apiErr.message : String(apiErr)}`
+      );
+      if (apiErr && typeof apiErr === "object" && typeof apiErr.status === "number") {
+        err.status = apiErr.status;
+      }
+      throw err;
     }
-    throw err;
-  }
 
-  const textContent = interaction?.output_text;
-  if (!textContent) {
-    throw new Error("Gemini API에서 용어 사전 일괄 생성 응답 텍스트를 받지 못했습니다.");
-  }
-
-  let cleaned = textContent.trim();
-  if (cleaned.startsWith("```json")) {
-    cleaned = cleaned.slice(7);
-  } else if (cleaned.startsWith("```")) {
-    cleaned = cleaned.slice(3);
-  }
-  if (cleaned.endsWith("```")) {
-    cleaned = cleaned.slice(0, -3);
-  }
-  cleaned = cleaned.trim();
-
-  let parsed;
-  try {
-    parsed = JSON.parse(cleaned);
-  } catch (parseErr) {
-    throw new Error(`Gemini 용어 사전 일괄 응답 JSON 파싱 실패: ${parseErr.message}`);
-  }
-
-  if (!Array.isArray(parsed)) {
-    if (parsed && typeof parsed === "object" && parsed.term) {
-      parsed = [parsed];
-    } else {
-      throw new Error("Gemini 용어 사전 일괄 응답이 JSON 배열 형식이 아닙니다.");
+    const textContent = interaction?.output_text;
+    if (!textContent) {
+      throw new Error("Gemini API에서 용어 사전 일괄 생성 응답 텍스트를 받지 못했습니다.");
     }
-  }
 
-  const itemByNormalized = new Map(
-    items.map((item) => [normalizeGlossaryTermKey(item.term), item])
-  );
-  const savedItems = [];
+    let cleaned = textContent.trim();
+    if (cleaned.startsWith("```json")) {
+      cleaned = cleaned.slice(7);
+    } else if (cleaned.startsWith("```")) {
+      cleaned = cleaned.slice(3);
+    }
+    if (cleaned.endsWith("```")) {
+      cleaned = cleaned.slice(0, -3);
+    }
+    cleaned = cleaned.trim();
 
-  for (let i = 0; i < parsed.length; i++) {
-    const row = parsed[i];
-    if (!row || typeof row !== "object") continue;
-    const rawTerm = String(row.term ?? "").trim();
-    const matchedOriginal =
-      itemByNormalized.get(normalizeGlossaryTermKey(rawTerm)) ||
-      (items.length === 1 && i === 0 ? items[0] : null);
-    if (!matchedOriginal) continue;
+    let parsed;
+    try {
+      parsed = JSON.parse(cleaned);
+    } catch (parseErr) {
+      throw new Error(`Gemini 용어 사전 일괄 응답 JSON 파싱 실패: ${parseErr.message}`);
+    }
 
-    const summary = String(row.summary ?? "").trim();
-    const meaning = String(row.meaning ?? "").trim();
-    if (!summary || !meaning) continue;
+    if (!Array.isArray(parsed)) {
+      if (parsed && typeof parsed === "object" && parsed.term) {
+        parsed = [parsed];
+      } else {
+        throw new Error("Gemini 용어 사전 일괄 응답이 JSON 배열 형식이 아닙니다.");
+      }
+    }
 
-    const saved = await upsertGlossaryTermToDb(db, {
-      term: matchedOriginal.term,
-      category: row.category || matchedOriginal.category || "부동산 경매",
-      summary,
-      meaning,
-      easyExplanation: row.easyExplanation || row.easy_explanation || "",
-      auctionPoint: row.auctionPoint || row.auction_point || "",
-      example: row.example || "",
-      relatedTerms: Array.isArray(row.relatedTerms) ? row.relatedTerms : [],
-      source: "ai",
-      model: targetModel,
-      incrementLookup: false,
-    });
-    if (saved) {
-      savedItems.push(saved);
+    const itemByNormalized = new Map(
+      chunk.map((item) => [normalizeGlossaryTermKey(item.term), item])
+    );
+
+    for (let i = 0; i < parsed.length; i++) {
+      const row = parsed[i];
+      if (!row || typeof row !== "object") continue;
+      const rawTerm = String(row.term ?? "").trim();
+      const matchedOriginal =
+        itemByNormalized.get(normalizeGlossaryTermKey(rawTerm)) ||
+        (chunk.length === 1 && i === 0 ? chunk[0] : null);
+      if (!matchedOriginal) continue;
+
+      const summary = String(row.summary ?? "").trim();
+      const meaning = String(row.meaning ?? "").trim();
+      if (!summary || !meaning) continue;
+
+      const saved = await upsertGlossaryTermToDb(db, {
+        term: matchedOriginal.term,
+        category: row.category || matchedOriginal.category || "부동산 경매",
+        summary,
+        meaning,
+        easyExplanation: row.easyExplanation || row.easy_explanation || "",
+        auctionPoint: row.auctionPoint || row.auction_point || "",
+        example: row.example || "",
+        relatedTerms: Array.isArray(row.relatedTerms) ? row.relatedTerms : [],
+        source: "ai",
+        model: targetModel,
+        incrementLookup: false,
+      });
+      if (saved) {
+        savedItems.push(saved);
+      }
     }
   }
 
@@ -3871,7 +3876,7 @@ export default {
           : undefined;
       const runBatchSize =
         rawBatch !== undefined
-          ? Math.min(Math.max(Number(rawBatch) || config.batchSize, 1), 20)
+          ? Math.min(Math.max(Number(rawBatch) || config.batchSize, 1), 50)
           : config.batchSize;
       const runExtractFromQuestions =
         body && typeof body === "object" && body.extractFromQuestions !== undefined

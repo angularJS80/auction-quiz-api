@@ -4,9 +4,18 @@
  * so both `/openapi.json` and `/docs` stay in sync for frontend developers.
  */
 
-export const API_VERSION = "1.39.0";
+export const API_VERSION = "1.40.0";
 
 export const API_CHANGELOG = [
+  {
+    version: "1.40.0",
+    date: "2026-12-22",
+    summary: "용어 수집·해설 자동화(/api/admin/glossary/auto-config) 회당 처리 한도를 최대 50건으로 증설",
+    changes: [
+      "GET / PUT / PATCH / POST /api/admin/glossary/auto-config 및 /run-now의 batchSize/count 허용 범위를 1~20에서 1~50으로 증설",
+      "대량(최대 50건) 용어 해설 생성 시 타임아웃·토큰 잘림 방지를 위해 내부적으로 10건 단위 청크로 분할 호출 및 순차 저장하도록 개선",
+    ],
+  },
   {
     version: "1.39.0",
     date: "2026-12-22",
@@ -3210,7 +3219,7 @@ export function getOpenApiSpec(serverOrigin = "") {
           operationId: "updateGlossaryAutoConfig",
           summary: "[관리자] 용어 수집·해설 AI 자동화 스케줄러 설정 변경",
           description:
-            "용어 수집 자동화 ON/OFF(`enabled`), 실행 주기(`intervalMinutes` 1~10080분 또는 `intervalHours` 1~168시간), 회당 처리 용어 수(`batchSize` 또는 `count`, 1~20), 문항 용어 추출 병행 여부(`extractFromQuestions`), AI 모델(`model`)을 저장합니다. `PATCH` 또는 `POST`도 동일하게 지원하며, `runImmediately: true`를 전달하면 저장과 동시에 즉시 1회 실행합니다.",
+            "용어 수집 자동화 ON/OFF(`enabled`), 실행 주기(`intervalMinutes` 1~10080분 또는 `intervalHours` 1~168시간), 회당 처리 용어 수(`batchSize` 또는 `count`, 1~50), 문항 용어 추출 병행 여부(`extractFromQuestions`), AI 모델(`model`)을 저장합니다. `PATCH` 또는 `POST`도 동일하게 지원하며, `runImmediately: true`를 전달하면 저장과 동시에 즉시 1회 실행합니다.",
           requestBody: {
             required: true,
             content: {
@@ -3222,8 +3231,8 @@ export function getOpenApiSpec(serverOrigin = "") {
                     model: { type: "string", default: "gemini-3.5-flash-lite", description: "사용할 Gemini AI 모델", example: "gemini-3.5-flash-lite" },
                     intervalMinutes: { type: "integer", minimum: 1, maximum: 10080, description: "실행 주기 (분 단위, 1~10080)", example: 15 },
                     intervalHours: { type: "integer", minimum: 1, maximum: 168, description: "실행 주기 (시간 단위, 선택적 호환)", example: 1 },
-                    batchSize: { type: "integer", minimum: 1, maximum: 20, default: 5, description: "회당 AI 해설을 생성할 누락 용어 수 (1~20)", example: 5 },
-                    count: { type: "integer", minimum: 1, maximum: 20, description: "batchSize 별칭", example: 5 },
+                    batchSize: { type: "integer", minimum: 1, maximum: 50, default: 5, description: "회당 AI 해설을 생성할 누락 용어 수 (1~50)", example: 50 },
+                    count: { type: "integer", minimum: 1, maximum: 50, description: "batchSize 별칭", example: 50 },
                     extractFromQuestions: { type: "boolean", default: true, description: "실행 시 등록된 문항에서 신규 용어명 추출 선등록 병행 여부" },
                     runImmediately: { type: "boolean", default: false, description: "true 전달 시 저장과 동시에 즉시 1회 실행" },
                   },
@@ -3268,8 +3277,8 @@ export function getOpenApiSpec(serverOrigin = "") {
                   type: "object",
                   properties: {
                     model: { type: "string", description: "이번 실행에만 1회 적용할 Gemini AI 모델", example: "gemini-3.5-flash-lite" },
-                    batchSize: { type: "integer", minimum: 1, maximum: 20, description: "이번 실행에만 1회 적용할 용어 수 (1~20)", example: 5 },
-                    count: { type: "integer", minimum: 1, maximum: 20, description: "batchSize 별칭", example: 5 },
+                    batchSize: { type: "integer", minimum: 1, maximum: 50, description: "이번 실행에만 1회 적용할 용어 수 (1~50)", example: 50 },
+                    count: { type: "integer", minimum: 1, maximum: 50, description: "batchSize 별칭", example: 50 },
                     extractFromQuestions: { type: "boolean", description: "이번 실행에서 문항 용어 추출 병행 여부" },
                   },
                 },

@@ -2488,8 +2488,8 @@ export async function updateGlossaryAutoConfigInDb(db, patch, updatedBy = "admin
         : undefined;
   if (rawBatch !== undefined) {
     const parsedBatch = Number(rawBatch);
-    if (!Number.isInteger(parsedBatch) || parsedBatch < 1 || parsedBatch > 20) {
-      const err = new Error("batchSize(또는 count)는 1 이상 20 이하의 정수여야 합니다.");
+    if (!Number.isInteger(parsedBatch) || parsedBatch < 1 || parsedBatch > 50) {
+      const err = new Error("batchSize(또는 count)는 1 이상 50 이하의 정수여야 합니다.");
       err.status = 400;
       throw err;
     }
@@ -2638,7 +2638,7 @@ export async function recordGlossaryAutoRunResultInDb(db, result) {
 
 export async function getGlossaryTermsMissingDescriptionFromDb(db, limit = 5) {
   await ensureQuestionsSchema(db);
-  const safeLimit = Math.min(20, Math.max(1, Math.trunc(Number(limit) || 5)));
+  const safeLimit = Math.min(50, Math.max(1, Math.trunc(Number(limit) || 5)));
   const res = await db
     .prepare(
       `SELECT id, term, term_normalized, category, summary, meaning, easy_explanation,
