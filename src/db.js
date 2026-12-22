@@ -198,6 +198,32 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_user_profiles_nickname_unique
 ON user_profiles (nickname_normalized)
 WHERE nickname_normalized IS NOT NULL`;
 
+export const USER_NOTIFICATION_SETTINGS_TABLE_SQL = `
+CREATE TABLE IF NOT EXISTS user_notification_settings (
+  user_key TEXT PRIMARY KEY,
+  notifications_enabled INTEGER NOT NULL DEFAULT 0,
+  topics_json TEXT NOT NULL DEFAULT '{}',
+  permission_status TEXT NOT NULL DEFAULT 'default',
+  updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+)`;
+
+export const USER_FCM_TOKENS_TABLE_SQL = `
+CREATE TABLE IF NOT EXISTS user_fcm_tokens (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  user_key TEXT NOT NULL,
+  fcm_token TEXT NOT NULL UNIQUE,
+  platform TEXT NOT NULL DEFAULT 'web',
+  device_label TEXT,
+  is_active INTEGER NOT NULL DEFAULT 1,
+  last_seen_at TEXT NOT NULL DEFAULT (datetime('now')),
+  created_at TEXT NOT NULL DEFAULT (datetime('now')),
+  updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+)`;
+
+export const USER_FCM_TOKENS_USER_INDEX_SQL = `
+CREATE INDEX IF NOT EXISTS idx_user_fcm_tokens_user_key
+ON user_fcm_tokens (user_key, is_active, updated_at DESC)`;
+
 let schemaInitPromise = null;
 
 async function migrateUserDailyProgressColumnsIfNeeded(db) {
@@ -291,6 +317,9 @@ export async function ensureQuestionsSchema(db, options = {}) {
         db.prepare(USER_DAILY_PROGRESS_TABLE_SQL),
         db.prepare(USER_PROFILES_TABLE_SQL),
         db.prepare(USER_PROFILES_NICKNAME_UNIQUE_INDEX_SQL),
+        db.prepare(USER_NOTIFICATION_SETTINGS_TABLE_SQL),
+        db.prepare(USER_FCM_TOKENS_TABLE_SQL),
+        db.prepare(USER_FCM_TOKENS_USER_INDEX_SQL),
       ]);
       await migrateQuestionsColumnsIfNeeded(db);
       await migrateSubmissionsColumnsIfNeeded(db);
@@ -3716,5 +3745,403 @@ export function getFcmTopicByCode(code) {
     ) || null
   );
 }
+
+const VALID_NOTIFICATION_PERMISSIONS = new Set(["granted", "denied", "default"]);
+
+export function validateFcmTokenValue(rawToken) {
+  const token = String(rawToken ?? "").trim();
+  if (!token) {
+    const err = new Error("fcmToken 값이 필요합니다.");
+    err.status = 400;
+    throw err;
+  }
+  if (token.length < 8 || token.length > 4096 || /[\s\u0000-\u001F\u007F]/.test(token)) {
+    const err = new Error("유효한 FCM 토큰 형식이 아닙니다.");
+    err.status = 400;
+    throw err;
+  }
+  return token;
+}
+
+function maskFcmToken(token) {
+  const raw = String(token ?? "");
+  if (raw.length <= 14) {
+    return `${raw.slice(0, 4)}...${raw.slice(-4)}`;
+  }
+  return `${raw.slice(0, 8)}...${raw.slice(-6)}`;
+}
+
+function normalizeFcmPlatform(rawPlatform) {
+  const cleaned = String(rawPlatform ?? "web").trim().toLowerCase();
+  if (!cleaned) return "web";
+  if (cleaned === "web" || cleaned === "android" || cleaned === "ios" || cleaned === "pwa") {
+    return cleaned;
+  }
+  return cleaned.slice(0, 32);
+}
+
+function parseStrictBoolean(val, fieldName) {
+  if (typeof val === "boolean") return val;
+  if (val === 1 || val === "1" || val === "true") return true;
+  if (val === 0 || val === "0" || val === "false") return false;
+  const err = new Error(`${fieldName} 값은 boolean(true 또는 false)이어야 합니다.`);
+  err.status = 400;
+  throw err;
+}
+
+function buildDefaultFcmTopicsMap() {
+  const map = {};
+  for (const topic of FCM_TOPICS) {
+    if (topic.active) {
+      map[topic.code] = Boolean(topic.defaultEnabled);
+    }
+  }
+  return map;
+}
+
+function normalizeFcmTopicsConsentMap(rawTopics, currentTopics = null) {
+  const defaults = buildDefaultFcmTopicsMap();
+  const base = { ...defaults, ...(currentTopics || {}) };
+
+  if (rawTopics === undefined || rawTopics === null) {
+    return base;
+  }
+
+  if (Array.isArray(rawTopics)) {
+    const next = {};
+    for (const topic of FCM_TOPICS) {
+      if (topic.active) next[topic.code] = false;
+    }
+    for (const rawCode of rawTopics) {
+      const topic = getFcmTopicByCode(rawCode);
+      if (!topic || !topic.active) {
+        const err = new Error(
+          `지원하지 않는 FCM 토픽 코드입니다: ${String(rawCode ?? "")}. (${FCM_TOPICS.map((t) => t.code).join(", ")})`
+        );
+        err.status = 400;
+        throw err;
+      }
+      next[topic.code] = true;
+    }
+    return next;
+  }
+
+  if (typeof rawTopics === "object") {
+    const next = { ...base };
+    for (const [rawCode, rawVal] of Object.entries(rawTopics)) {
+      const topic = getFcmTopicByCode(rawCode);
+      if (!topic || !topic.active) {
+        const err = new Error(
+          `지원하지 않는 FCM 토픽 코드입니다: ${rawCode}. (${FCM_TOPICS.map((t) => t.code).join(", ")})`
+        );
+        err.status = 400;
+        throw err;
+      }
+      next[topic.code] = parseStrictBoolean(rawVal, `topics.${topic.code}`);
+    }
+    return next;
+  }
+
+  const err = new Error(
+    "topics는 객체({ comment: true, today_question: true }) 또는 토픽 코드 배열(['comment']) 형식이어야 합니다."
+  );
+  err.status = 400;
+  throw err;
+}
+
+function formatFcmTokenRow(row) {
+  const token = String(row.fcm_token ?? "");
+  return {
+    id: Number(row.id),
+    fcmToken: token,
+    tokenPreview: maskFcmToken(token),
+    platform: String(row.platform || "web"),
+    deviceLabel: row.device_label ? String(row.device_label) : null,
+    isActive: Boolean(row.is_active),
+    lastSeenAt: row.last_seen_at || null,
+    createdAt: row.created_at || null,
+    updatedAt: row.updated_at || null,
+  };
+}
+
+export async function getUserNotificationSettingsFromDb(db, userKey) {
+  await ensureQuestionsSchema(db);
+  const trimmedUser = String(userKey ?? "").trim();
+  if (!trimmedUser) {
+    const err = new Error("사용자 인증 정보(userKey)가 필요합니다.");
+    err.status = 401;
+    throw err;
+  }
+
+  const [settingsRow, tokensRes] = await Promise.all([
+    db
+      .prepare(
+        `SELECT user_key, notifications_enabled, topics_json, permission_status, updated_at
+         FROM user_notification_settings
+         WHERE user_key = ?1
+         LIMIT 1`
+      )
+      .bind(trimmedUser)
+      .first(),
+    db
+      .prepare(
+        `SELECT id, user_key, fcm_token, platform, device_label, is_active, last_seen_at, created_at, updated_at
+         FROM user_fcm_tokens
+         WHERE user_key = ?1
+         ORDER BY is_active DESC, updated_at DESC, id DESC`
+      )
+      .bind(trimmedUser)
+      .all(),
+  ]);
+
+  let parsedSavedTopics = null;
+  if (settingsRow?.topics_json) {
+    try {
+      const obj = JSON.parse(settingsRow.topics_json);
+      if (obj && typeof obj === "object" && !Array.isArray(obj)) {
+        parsedSavedTopics = obj;
+      }
+    } catch {
+      parsedSavedTopics = null;
+    }
+  }
+
+  const topics = normalizeFcmTopicsConsentMap(undefined, parsedSavedTopics);
+  const topicDetails = FCM_TOPICS.filter((t) => t.active)
+    .sort((a, b) => a.sortOrder - b.sortOrder)
+    .map((t) => ({
+      code: t.code,
+      fcmTopic: t.fcmTopic,
+      label: t.label,
+      description: t.description,
+      category: t.category,
+      defaultEnabled: t.defaultEnabled,
+      consentRequired: t.consentRequired,
+      enabled: Boolean(topics[t.code]),
+    }));
+
+  const tokens = (tokensRes?.results || []).map(formatFcmTokenRow);
+  const activeTokens = tokens.filter((t) => t.isActive);
+
+  return {
+    userKey: trimmedUser,
+    enabled: Boolean(settingsRow?.notifications_enabled),
+    permissionStatus: settingsRow?.permission_status || "default",
+    topics,
+    topicDetails,
+    tokenCount: activeTokens.length,
+    totalTokenCount: tokens.length,
+    tokens,
+    updatedAt: settingsRow?.updated_at || null,
+  };
+}
+
+export async function upsertUserNotificationSettingsAndTokenInDb(
+  db,
+  {
+    userKey,
+    fcmToken = null,
+    hasFcmToken = false,
+    platform = "web",
+    deviceLabel = null,
+    enabled = undefined,
+    hasEnabled = false,
+    permissionStatus = undefined,
+    topics = undefined,
+    hasTopics = false,
+    deactivateTokenOnDisable = true,
+    revokeAllTokens = false,
+  }
+) {
+  await ensureQuestionsSchema(db);
+  const trimmedUser = String(userKey ?? "").trim();
+  if (!trimmedUser) {
+    const err = new Error("사용자 인증 정보(userKey)가 필요합니다.");
+    err.status = 401;
+    throw err;
+  }
+
+  const validatedToken = hasFcmToken ? validateFcmTokenValue(fcmToken) : null;
+
+  let normalizedPermission = undefined;
+  if (permissionStatus !== undefined && permissionStatus !== null && String(permissionStatus).trim() !== "") {
+    const p = String(permissionStatus).trim().toLowerCase();
+    if (!VALID_NOTIFICATION_PERMISSIONS.has(p)) {
+      const err = new Error("permissionStatus는 granted, denied 또는 default 중 하나여야 합니다.");
+      err.status = 400;
+      throw err;
+    }
+    normalizedPermission = p;
+  }
+
+  const existingRow = await db
+    .prepare(
+      `SELECT notifications_enabled, topics_json, permission_status
+       FROM user_notification_settings
+       WHERE user_key = ?1
+       LIMIT 1`
+    )
+    .bind(trimmedUser)
+    .first();
+
+  let existingTopics = null;
+  if (existingRow?.topics_json) {
+    try {
+      const obj = JSON.parse(existingRow.topics_json);
+      if (obj && typeof obj === "object" && !Array.isArray(obj)) {
+        existingTopics = obj;
+      }
+    } catch {
+      existingTopics = null;
+    }
+  }
+
+  const nextTopics = normalizeFcmTopicsConsentMap(hasTopics ? topics : undefined, existingTopics);
+
+  let nextEnabled;
+  if (hasEnabled) {
+    nextEnabled = parseStrictBoolean(enabled, "enabled");
+  } else if (normalizedPermission === "denied") {
+    nextEnabled = false;
+  } else if (hasFcmToken) {
+    nextEnabled = true;
+  } else if (existingRow) {
+    nextEnabled = Boolean(existingRow.notifications_enabled);
+  } else if (hasTopics) {
+    nextEnabled = true;
+  } else {
+    nextEnabled = false;
+  }
+
+  let nextPermissionStatus = existingRow?.permission_status || "default";
+  if (normalizedPermission) {
+    nextPermissionStatus = normalizedPermission;
+  } else if (nextEnabled) {
+    nextPermissionStatus = "granted";
+  } else if (hasEnabled && !nextEnabled && nextPermissionStatus === "granted") {
+    nextPermissionStatus = "default";
+  }
+
+  await db
+    .prepare(
+      `INSERT INTO user_notification_settings (
+         user_key, notifications_enabled, topics_json, permission_status, updated_at
+       ) VALUES (?1, ?2, ?3, ?4, datetime('now'))
+       ON CONFLICT(user_key) DO UPDATE SET
+         notifications_enabled = excluded.notifications_enabled,
+         topics_json = excluded.topics_json,
+         permission_status = excluded.permission_status,
+         updated_at = datetime('now')`
+    )
+    .bind(trimmedUser, nextEnabled ? 1 : 0, JSON.stringify(nextTopics), nextPermissionStatus)
+    .run();
+
+  let savedToken = null;
+  if (validatedToken) {
+    const cleanPlatform = normalizeFcmPlatform(platform);
+    const cleanDeviceLabel = deviceLabel ? String(deviceLabel).trim().slice(0, 160) : null;
+    const tokenIsActive = nextEnabled || !deactivateTokenOnDisable ? 1 : 0;
+
+    await db
+      .prepare(
+        `INSERT INTO user_fcm_tokens (
+           user_key, fcm_token, platform, device_label, is_active, last_seen_at, created_at, updated_at
+         ) VALUES (?1, ?2, ?3, ?4, ?5, datetime('now'), datetime('now'), datetime('now'))
+         ON CONFLICT(fcm_token) DO UPDATE SET
+           user_key = excluded.user_key,
+           platform = excluded.platform,
+           device_label = COALESCE(excluded.device_label, user_fcm_tokens.device_label),
+           is_active = excluded.is_active,
+           last_seen_at = datetime('now'),
+           updated_at = datetime('now')`
+      )
+      .bind(trimmedUser, validatedToken, cleanPlatform, cleanDeviceLabel, tokenIsActive)
+      .run();
+
+    const savedRow = await db
+      .prepare(
+        `SELECT id, user_key, fcm_token, platform, device_label, is_active, last_seen_at, created_at, updated_at
+         FROM user_fcm_tokens
+         WHERE fcm_token = ?1
+         LIMIT 1`
+      )
+      .bind(validatedToken)
+      .first();
+    savedToken = savedRow ? formatFcmTokenRow(savedRow) : null;
+  }
+
+  if (!nextEnabled && revokeAllTokens) {
+    await db
+      .prepare(
+        `UPDATE user_fcm_tokens
+         SET is_active = 0, updated_at = datetime('now')
+         WHERE user_key = ?1`
+      )
+      .bind(trimmedUser)
+      .run();
+  }
+
+  const latest = await getUserNotificationSettingsFromDb(db, trimmedUser);
+  return {
+    ...latest,
+    tokenSaved: Boolean(savedToken),
+    ...(savedToken ? { savedToken } : {}),
+  };
+}
+
+export async function deleteUserFcmTokensFromDb(
+  db,
+  userKey,
+  { fcmToken = null, deleteAll = false, disableNotifications = false } = {}
+) {
+  await ensureQuestionsSchema(db);
+  const trimmedUser = String(userKey ?? "").trim();
+  if (!trimmedUser) {
+    const err = new Error("사용자 인증 정보(userKey)가 필요합니다.");
+    err.status = 401;
+    throw err;
+  }
+
+  let deletedCount = 0;
+  if (deleteAll) {
+    const res = await db
+      .prepare("DELETE FROM user_fcm_tokens WHERE user_key = ?1")
+      .bind(trimmedUser)
+      .run();
+    deletedCount = Number(res?.meta?.changes ?? 0);
+  } else {
+    const validatedToken = validateFcmTokenValue(fcmToken);
+    const res = await db
+      .prepare("DELETE FROM user_fcm_tokens WHERE user_key = ?1 AND fcm_token = ?2")
+      .bind(trimmedUser, validatedToken)
+      .run();
+    deletedCount = Number(res?.meta?.changes ?? 0);
+  }
+
+  if (disableNotifications) {
+    await db
+      .prepare(
+        `INSERT INTO user_notification_settings (
+           user_key, notifications_enabled, topics_json, permission_status, updated_at
+         ) VALUES (?1, 0, ?2, 'default', datetime('now'))
+         ON CONFLICT(user_key) DO UPDATE SET
+           notifications_enabled = 0,
+           permission_status = CASE
+             WHEN user_notification_settings.permission_status = 'granted' THEN 'default'
+             ELSE user_notification_settings.permission_status
+           END,
+           updated_at = datetime('now')`
+      )
+      .bind(trimmedUser, JSON.stringify(buildDefaultFcmTopicsMap()))
+      .run();
+  }
+
+  const settings = await getUserNotificationSettingsFromDb(db, trimmedUser);
+  return {
+    deletedCount,
+    ...settings,
+  };
+}
+
 
 

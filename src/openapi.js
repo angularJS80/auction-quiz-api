@@ -4,9 +4,20 @@
  * so both `/openapi.json` and `/docs` stay in sync for frontend developers.
  */
 
-export const API_VERSION = "1.35.0";
+export const API_VERSION = "1.36.0";
 
 export const API_CHANGELOG = [
+  {
+    version: "1.36.0",
+    date: "2026-12-22",
+    summary: "사용자 알림 설정 및 FCM 토큰 저장·조회·삭제 API(/api/fcm/settings, /api/fcm/tokens) 추가",
+    changes: [
+      "D1 user_notification_settings 및 user_fcm_tokens 테이블 자동 생성 지원",
+      "PUT/POST/PATCH /api/fcm/settings (별칭 /api/notifications/settings) 엔드포인트 추가: 웹/앱에서 알림 허용 시 전달된 fcmToken 저장과 토픽별 수신 동의(comment, today_question)·전체 알림 활성화 상태를 동시에 업데이트",
+      "GET /api/fcm/settings 엔드포인트 추가: 현재 로그인 사용자의 전체 알림 상태, 토픽별 동의 내역(topicDetails), 등록된 FCM 토큰 목록 조회",
+      "POST/DELETE /api/fcm/tokens (별칭 /api/notifications/tokens) 엔드포인트 추가: FCM 토큰 단독 등록/갱신 및 로그아웃·권한 철회 시 토큰 삭제",
+    ],
+  },
   {
     version: "1.35.0",
     date: "2026-12-22",
@@ -1488,6 +1499,249 @@ export function getOpenApiSpec(serverOrigin = "") {
             },
             404: {
               description: "존재하지 않는 FCM 토픽 코드",
+              content: { "application/json": { schema: { $ref: "#/components/schemas/ErrorResponse" } } },
+            },
+          },
+        },
+      },
+      "/api/fcm/settings": {
+        get: {
+          tags: ["User"],
+          operationId: "getUserFcmSettings",
+          summary: "로그인 사용자의 알림 설정 및 등록된 FCM 토큰 목록 조회",
+          description:
+            "`Authorization: Bearer <Supabase JWT>` 인증된 사용자의 전체 알림 활성화 상태(`enabled`), 권한 상태(`permissionStatus`), 토픽별 수신 동의(`topics`, `topicDetails`), 그리고 등록된 기기별 FCM 토큰 목록(`tokens`)을 조회합니다. (`/api/notifications/settings` 경로도 동일하게 동작)",
+          responses: {
+            200: {
+              description: "알림 설정 및 FCM 토큰 조회 성공",
+              content: {
+                "application/json": {
+                  example: {
+                    ok: true,
+                    userKey: "ee449ea3-1621-440e-b9df-05f8a213ef02",
+                    enabled: true,
+                    permissionStatus: "granted",
+                    topics: { comment: true, today_question: true },
+                    topicDetails: [
+                      {
+                        code: "comment",
+                        fcmTopic: "comment",
+                        label: "의견·답변 알림",
+                        description: "문항에 새로운 의견·답변이 등록되었을 때 알림을 받습니다.",
+                        category: "community",
+                        defaultEnabled: true,
+                        consentRequired: true,
+                        enabled: true,
+                      },
+                      {
+                        code: "today_question",
+                        fcmTopic: "today_question",
+                        label: "오늘의 문제 알림",
+                        description: "새로운 오늘의 문제가 도착했을 때 알림을 받습니다. (FCM 토픽 규칙상 공백 없이 today_question 사용)",
+                        category: "quiz",
+                        defaultEnabled: true,
+                        consentRequired: true,
+                        enabled: true,
+                      },
+                    ],
+                    tokenCount: 1,
+                    totalTokenCount: 1,
+                    tokens: [
+                      {
+                        id: 1,
+                        fcmToken: "dA1b2C3d4E5f_sample_token_value",
+                        tokenPreview: "dA1b2C3d..._value",
+                        platform: "web",
+                        deviceLabel: "Chrome / macOS",
+                        isActive: true,
+                        lastSeenAt: "2026-12-22 11:20:00",
+                        createdAt: "2026-12-22 11:20:00",
+                        updatedAt: "2026-12-22 11:20:00",
+                      },
+                    ],
+                    updatedAt: "2026-12-22 11:20:00",
+                  },
+                },
+              },
+            },
+            401: {
+              description: "로그인 인증 필요",
+              content: { "application/json": { schema: { $ref: "#/components/schemas/ErrorResponse" } } },
+            },
+          },
+        },
+        put: {
+          tags: ["User"],
+          operationId: "updateUserFcmSettings",
+          summary: "알림 허용·토픽 설정 업데이트 및 FCM 토큰 동시 저장",
+          description:
+            "사용자가 웹/앱에서 알림을 허용하거나 토픽별 수신 동의를 변경할 때 호출합니다. `fcmToken`(별칭: `token`, `fcm_token`)을 함께 전달하면 `user_fcm_tokens` 테이블에 해당 사용자의 기기 토큰을 저장/갱신함과 동시에 `user_notification_settings` 테이블의 알림 활성화(`enabled`) 및 토픽별 수신 동의(`topics`)를 한 번에 업데이트합니다. (`POST`, `PATCH` 메서드 및 `/api/notifications/settings` 경로도 동일 지원)",
+          requestBody: {
+            required: true,
+            content: {
+              "application/json": {
+                schema: {
+                  type: "object",
+                  properties: {
+                    fcmToken: {
+                      type: "string",
+                      description: "웹/앱에서 발급받은 Firebase Cloud Messaging 기기 토큰 (별칭: fcm_token, token). 전달 시 알림 허용 상태로 간주하여 함께 저장",
+                      example: "dA1b2C3d4E5f_sample_web_fcm_token_xyz",
+                    },
+                    platform: {
+                      type: "string",
+                      enum: ["web", "android", "ios", "pwa"],
+                      default: "web",
+                      description: "토큰 발급 클라이언트 플랫폼",
+                      example: "web",
+                    },
+                    deviceLabel: {
+                      type: "string",
+                      description: "기기/브라우저 식별용 라벨 (선택, 생략 시 User-Agent 자동 기록)",
+                      example: "Chrome on Windows",
+                    },
+                    enabled: {
+                      type: "boolean",
+                      description: "전체 알림 활성화 여부 (fcmToken 전달 시 생략하면 자동으로 true)",
+                      example: true,
+                    },
+                    permissionStatus: {
+                      type: "string",
+                      enum: ["granted", "denied", "default"],
+                      description: "브라우저/OS 알림 권한 상태",
+                      example: "granted",
+                    },
+                    topics: {
+                      description: "수신 동의 토픽 맵({ comment: true, today_question: false }) 또는 동의한 토픽 코드 배열(['comment', 'today_question'])",
+                      example: { comment: true, today_question: true },
+                    },
+                  },
+                },
+              },
+            },
+          },
+          responses: {
+            200: {
+              description: "알림 설정 및 FCM 토큰 저장 성공",
+              content: {
+                "application/json": {
+                  example: {
+                    ok: true,
+                    userKey: "ee449ea3-1621-440e-b9df-05f8a213ef02",
+                    enabled: true,
+                    permissionStatus: "granted",
+                    topics: { comment: true, today_question: true },
+                    tokenSaved: true,
+                    tokenCount: 1,
+                    message: "알림 설정과 FCM 토큰이 저장되었습니다.",
+                  },
+                },
+              },
+            },
+            400: {
+              description: "잘못된 FCM 토큰 형식 또는 지원하지 않는 토픽 코드",
+              content: { "application/json": { schema: { $ref: "#/components/schemas/ErrorResponse" } } },
+            },
+            401: {
+              description: "로그인 인증 필요",
+              content: { "application/json": { schema: { $ref: "#/components/schemas/ErrorResponse" } } },
+            },
+          },
+        },
+      },
+      "/api/fcm/tokens": {
+        post: {
+          tags: ["User"],
+          operationId: "registerUserFcmToken",
+          summary: "FCM 토큰 등록 및 알림 허용 상태 반영",
+          description:
+            "로그인 사용자의 `fcmToken`을 필수 인자로 받아 백엔드에 저장(동일 토큰 재등록 시 현재 사용자로 소유권 갱신)하고, 알림 설정도 허용 상태로 업데이트합니다. (`/api/notifications/tokens` 경로도 동일 지원)",
+          requestBody: {
+            required: true,
+            content: {
+              "application/json": {
+                schema: {
+                  type: "object",
+                  required: ["fcmToken"],
+                  properties: {
+                    fcmToken: { type: "string", example: "dA1b2C3d4E5f_sample_web_fcm_token_xyz" },
+                    platform: { type: "string", default: "web", example: "web" },
+                    deviceLabel: { type: "string", example: "Chrome on macOS" },
+                    topics: { example: { comment: true, today_question: true } },
+                  },
+                },
+              },
+            },
+          },
+          responses: {
+            200: {
+              description: "FCM 토큰 등록 및 알림 설정 저장 성공",
+              content: {
+                "application/json": {
+                  example: {
+                    ok: true,
+                    userKey: "ee449ea3-1621-440e-b9df-05f8a213ef02",
+                    enabled: true,
+                    permissionStatus: "granted",
+                    tokenSaved: true,
+                    tokenCount: 1,
+                    message: "FCM 토큰과 알림 설정이 저장되었습니다.",
+                  },
+                },
+              },
+            },
+            400: {
+              description: "fcmToken 누락 또는 형식 오류",
+              content: { "application/json": { schema: { $ref: "#/components/schemas/ErrorResponse" } } },
+            },
+            401: {
+              description: "로그인 인증 필요",
+              content: { "application/json": { schema: { $ref: "#/components/schemas/ErrorResponse" } } },
+            },
+          },
+        },
+        delete: {
+          tags: ["User"],
+          operationId: "deleteUserFcmToken",
+          summary: "등록된 FCM 토큰 삭제 (로그아웃·알림 해제 시)",
+          description:
+            "본인 계정에 등록된 특정 `fcmToken` 또는 전체 토큰(`all: true`)을 삭제합니다. `disableNotifications: true`를 함께 전달하면 알림 설정도 비활성화로 업데이트합니다. (`/api/notifications/tokens` 경로도 동일 지원)",
+          parameters: [
+            {
+              name: "fcmToken",
+              in: "query",
+              required: false,
+              description: "삭제할 FCM 토큰 (본문 JSON으로 전달 가능)",
+              schema: { type: "string" },
+            },
+            {
+              name: "all",
+              in: "query",
+              required: false,
+              description: "true이면 해당 사용자의 모든 FCM 토큰 삭제",
+              schema: { type: "boolean", default: false },
+            },
+          ],
+          responses: {
+            200: {
+              description: "FCM 토큰 삭제 성공",
+              content: {
+                "application/json": {
+                  example: {
+                    ok: true,
+                    deletedCount: 1,
+                    tokenCount: 0,
+                    message: "FCM 토큰이 삭제되었습니다.",
+                  },
+                },
+              },
+            },
+            400: {
+              description: "삭제할 fcmToken 누락 (all=true가 아닌 경우)",
+              content: { "application/json": { schema: { $ref: "#/components/schemas/ErrorResponse" } } },
+            },
+            401: {
+              description: "로그인 인증 필요",
               content: { "application/json": { schema: { $ref: "#/components/schemas/ErrorResponse" } } },
             },
           },

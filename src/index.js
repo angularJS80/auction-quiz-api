@@ -39,10 +39,12 @@ import {
   addCommentToDb,
   checkNicknameAvailabilityInDb,
   deleteCommentFromDb,
+  deleteUserFcmTokensFromDb,
   deleteWrongSubmissionsForQuestionsFromDb,
   getFcmTopicByCode,
   getRankLeaderboardFromDb,
   getUserFavoritesFromDb,
+  getUserNotificationSettingsFromDb,
   getUserRankFromDb,
   getUserSolvedMapFromDb,
   getUserLatestSelectionsFromDb,
@@ -55,6 +57,7 @@ import {
   syncUserProfileAndResolveNicknameInDb,
   updateQuestionInDb,
   updateUserNicknameInDb,
+  upsertUserNotificationSettingsAndTokenInDb,
 } from "./db.js";
 
 const CORS_HEADERS = {
@@ -1768,6 +1771,321 @@ export default {
         ok: true,
         topic,
       });
+    }
+
+    if (
+      (url.pathname === "/api/fcm/settings" || url.pathname === "/api/notifications/settings") &&
+      request.method === "GET"
+    ) {
+      if (!env.DB) {
+        return jsonResponse(
+          { ok: false, error: "D1 바인딩(DB)이 연결되어 있지 않습니다." },
+          500
+        );
+      }
+      try {
+        const auth = await resolveRequestAuth(request, env);
+        if (!auth.authenticated || (!auth.sub && !auth.userKey)) {
+          return jsonResponse(
+            {
+              ok: false,
+              error:
+                auth.error ||
+                "알림 설정 조회를 위해서는 로그인이 필요합니다. Authorization: Bearer <Supabase JWT> 헤더를 전달해 주세요.",
+            },
+            401
+          );
+        }
+        const targetUserKey = auth.sub || auth.userKey;
+        const settings = await getUserNotificationSettingsFromDb(env.DB, targetUserKey);
+        return jsonResponse({
+          ok: true,
+          ...settings,
+        });
+      } catch (err) {
+        const status =
+          err && typeof err === "object" && typeof err.status === "number" ? err.status : 500;
+        return jsonResponse(
+          {
+            ok: false,
+            error: status !== 500 ? err.message : "알림 설정 조회 중 오류가 발생했습니다.",
+            ...(status === 500
+              ? { detail: err instanceof Error ? err.message : String(err) }
+              : {}),
+          },
+          status
+        );
+      }
+    }
+
+    if (
+      (url.pathname === "/api/fcm/settings" || url.pathname === "/api/notifications/settings") &&
+      (request.method === "PUT" || request.method === "POST" || request.method === "PATCH")
+    ) {
+      if (!env.DB) {
+        return jsonResponse(
+          { ok: false, error: "D1 바인딩(DB)이 연결되어 있지 않습니다." },
+          500
+        );
+      }
+      try {
+        const auth = await resolveRequestAuth(request, env);
+        if (!auth.authenticated || (!auth.sub && !auth.userKey)) {
+          return jsonResponse(
+            {
+              ok: false,
+              error:
+                auth.error ||
+                "알림 설정 및 FCM 토큰 저장을 위해서는 로그인이 필요합니다. Authorization: Bearer <Supabase JWT> 헤더를 전달해 주세요.",
+            },
+            401
+          );
+        }
+
+        const body = await request.json().catch(() => null);
+        if (!body || typeof body !== "object" || Array.isArray(body)) {
+          return jsonResponse({ ok: false, error: "JSON 객체 형식의 요청 본문이 필요합니다." }, 400);
+        }
+
+        const targetUserKey = auth.sub || auth.userKey;
+        const rawTokenValue = body.fcmToken ?? body.fcm_token ?? body.token;
+        const hasFcmToken =
+          rawTokenValue !== undefined &&
+          rawTokenValue !== null &&
+          rawTokenValue !== "";
+
+        const rawEnabled =
+          body.enabled ??
+          body.notificationsEnabled ??
+          body.notifications_enabled ??
+          body.allowNotifications ??
+          body.allowed;
+        const hasEnabled = rawEnabled !== undefined && rawEnabled !== null;
+
+        let resolvedTopics = body.topics ?? body.enabledTopics ?? body.enabled_topics;
+        if (
+          resolvedTopics === undefined &&
+          body.topic !== undefined &&
+          body.topic !== null &&
+          String(body.topic).trim() !== ""
+        ) {
+          const singleTopicEnabled =
+            body.topicEnabled ?? body.topic_enabled ?? (hasEnabled ? rawEnabled : true);
+          resolvedTopics = { [String(body.topic).trim()]: singleTopicEnabled };
+        }
+        const hasTopics = resolvedTopics !== undefined && resolvedTopics !== null;
+
+        const permissionStatus =
+          body.permissionStatus ?? body.permission_status ?? body.permission;
+        const platform = body.platform ?? "web";
+        const deviceLabel =
+          body.deviceLabel ??
+          body.device_label ??
+          body.deviceName ??
+          request.headers.get("User-Agent") ??
+          null;
+        const deactivateTokenOnDisable = body.deactivateTokenOnDisable !== false;
+        const revokeAllTokens = body.revokeAllTokens === true;
+
+        const result = await upsertUserNotificationSettingsAndTokenInDb(env.DB, {
+          userKey: targetUserKey,
+          fcmToken: rawTokenValue,
+          hasFcmToken,
+          platform,
+          deviceLabel,
+          enabled: rawEnabled,
+          hasEnabled,
+          permissionStatus,
+          topics: resolvedTopics,
+          hasTopics,
+          deactivateTokenOnDisable,
+          revokeAllTokens,
+        });
+
+        return jsonResponse({
+          ok: true,
+          ...result,
+          message: result.tokenSaved
+            ? "알림 설정과 FCM 토큰이 저장되었습니다."
+            : "알림 설정이 업데이트되었습니다.",
+        });
+      } catch (err) {
+        const status =
+          err && typeof err === "object" && typeof err.status === "number" ? err.status : 500;
+        return jsonResponse(
+          {
+            ok: false,
+            error: status !== 500 ? err.message : "알림 설정 저장 중 오류가 발생했습니다.",
+            ...(status === 500
+              ? { detail: err instanceof Error ? err.message : String(err) }
+              : {}),
+          },
+          status
+        );
+      }
+    }
+
+    if (
+      (url.pathname === "/api/fcm/tokens" || url.pathname === "/api/notifications/tokens") &&
+      request.method === "POST"
+    ) {
+      if (!env.DB) {
+        return jsonResponse(
+          { ok: false, error: "D1 바인딩(DB)이 연결되어 있지 않습니다." },
+          500
+        );
+      }
+      try {
+        const auth = await resolveRequestAuth(request, env);
+        if (!auth.authenticated || (!auth.sub && !auth.userKey)) {
+          return jsonResponse(
+            {
+              ok: false,
+              error:
+                auth.error ||
+                "FCM 토큰 등록을 위해서는 로그인이 필요합니다. Authorization: Bearer <Supabase JWT> 헤더를 전달해 주세요.",
+            },
+            401
+          );
+        }
+
+        const body = await request.json().catch(() => null);
+        if (!body || typeof body !== "object" || Array.isArray(body)) {
+          return jsonResponse({ ok: false, error: "JSON 객체 형식의 요청 본문이 필요합니다." }, 400);
+        }
+
+        const targetUserKey = auth.sub || auth.userKey;
+        const rawTokenValue = body.fcmToken ?? body.fcm_token ?? body.token ?? "";
+        const rawEnabled =
+          body.enabled ??
+          body.notificationsEnabled ??
+          body.notifications_enabled ??
+          body.allowNotifications ??
+          body.allowed;
+        const hasEnabled = rawEnabled !== undefined && rawEnabled !== null;
+        const resolvedTopics = body.topics ?? body.enabledTopics ?? body.enabled_topics;
+        const hasTopics = resolvedTopics !== undefined && resolvedTopics !== null;
+        const permissionStatus =
+          body.permissionStatus ?? body.permission_status ?? body.permission ?? "granted";
+        const platform = body.platform ?? "web";
+        const deviceLabel =
+          body.deviceLabel ??
+          body.device_label ??
+          body.deviceName ??
+          request.headers.get("User-Agent") ??
+          null;
+
+        const result = await upsertUserNotificationSettingsAndTokenInDb(env.DB, {
+          userKey: targetUserKey,
+          fcmToken: rawTokenValue,
+          hasFcmToken: true,
+          platform,
+          deviceLabel,
+          enabled: rawEnabled,
+          hasEnabled,
+          permissionStatus,
+          topics: resolvedTopics,
+          hasTopics,
+        });
+
+        return jsonResponse({
+          ok: true,
+          ...result,
+          message: "FCM 토큰과 알림 설정이 저장되었습니다.",
+        });
+      } catch (err) {
+        const status =
+          err && typeof err === "object" && typeof err.status === "number" ? err.status : 500;
+        return jsonResponse(
+          {
+            ok: false,
+            error: status !== 500 ? err.message : "FCM 토큰 저장 중 오류가 발생했습니다.",
+            ...(status === 500
+              ? { detail: err instanceof Error ? err.message : String(err) }
+              : {}),
+          },
+          status
+        );
+      }
+    }
+
+    if (
+      (url.pathname === "/api/fcm/tokens" || url.pathname === "/api/notifications/tokens") &&
+      request.method === "DELETE"
+    ) {
+      if (!env.DB) {
+        return jsonResponse(
+          { ok: false, error: "D1 바인딩(DB)이 연결되어 있지 않습니다." },
+          500
+        );
+      }
+      try {
+        const auth = await resolveRequestAuth(request, env);
+        if (!auth.authenticated || (!auth.sub && !auth.userKey)) {
+          return jsonResponse(
+            {
+              ok: false,
+              error:
+                auth.error ||
+                "FCM 토큰 삭제를 위해서는 로그인이 필요합니다. Authorization: Bearer <Supabase JWT> 헤더를 전달해 주세요.",
+            },
+            401
+          );
+        }
+
+        let body = {};
+        const rawText = await request.text();
+        if (rawText.trim()) {
+          try {
+            const parsed = JSON.parse(rawText);
+            if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+              return jsonResponse({ ok: false, error: "JSON 객체 형식의 요청 본문이 필요합니다." }, 400);
+            }
+            body = parsed;
+          } catch {
+            return jsonResponse({ ok: false, error: "요청 본문이 올바른 JSON 형식이 아닙니다." }, 400);
+          }
+        }
+
+        const queryToken = (
+          url.searchParams.get("fcmToken") ??
+          url.searchParams.get("fcm_token") ??
+          url.searchParams.get("token") ??
+          ""
+        ).trim();
+        const queryAll = (url.searchParams.get("all") ?? "").trim().toLowerCase();
+        const deleteAll = body.all === true || queryAll === "true" || queryAll === "1";
+        const fcmToken = body.fcmToken ?? body.fcm_token ?? body.token ?? queryToken;
+        const disableNotifications =
+          body.disableNotifications === true ||
+          (url.searchParams.get("disableNotifications") ?? "").trim().toLowerCase() === "true";
+
+        const targetUserKey = auth.sub || auth.userKey;
+        const result = await deleteUserFcmTokensFromDb(env.DB, targetUserKey, {
+          fcmToken,
+          deleteAll,
+          disableNotifications,
+        });
+
+        return jsonResponse({
+          ok: true,
+          ...result,
+          message: "FCM 토큰이 삭제되었습니다.",
+        });
+      } catch (err) {
+        const status =
+          err && typeof err === "object" && typeof err.status === "number" ? err.status : 500;
+        return jsonResponse(
+          {
+            ok: false,
+            error: status !== 500 ? err.message : "FCM 토큰 삭제 중 오류가 발생했습니다.",
+            ...(status === 500
+              ? { detail: err instanceof Error ? err.message : String(err) }
+              : {}),
+          },
+          status
+        );
+      }
     }
 
     if (url.pathname === "/api/rank/tiers" && request.method === "GET") {
