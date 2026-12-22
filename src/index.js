@@ -3,6 +3,7 @@ import { getOpenApiSpec } from "./openapi.js";
 import { renderDocsHtml } from "./docsPage.js";
 import { resolveRequestAuth } from "./auth.js";
 import {
+  DEFAULT_AI_MODEL,
   deleteQuestionFromDb,
   ensureQuestionsSchema,
   ensureUserStartDayInDb,
@@ -19,6 +20,7 @@ import {
   getStudyInfoStatsFromDb,
   gradeQuizSetInDb,
   insertQuestionToDb,
+  normalizeAiModel,
   normalizeCategoryValue,
   recordAiAutoRunResultInDb,
   recordStudyInfoAutoRunResultInDb,
@@ -480,7 +482,7 @@ async function generateAiQuestionsWithGemini(
   optionalTopic,
   optionalLevel,
   count = 5,
-  model = "gemini-2.5-flash"
+  model = DEFAULT_AI_MODEL
 ) {
   const apiKey = env.GEMINI_API_KEY || env.GOOGLE_API_KEY;
   if (!apiKey) {
@@ -519,7 +521,7 @@ ${optionalLevel ? `요청된 난이도: ${optionalLevel}` : ""}
     httpOptions: { headers: { "User-Agent": "aistudio-build" } },
   });
 
-  const targetModel = String(model || "").trim() || "gemini-2.5-flash";
+  const targetModel = normalizeAiModel(model, DEFAULT_AI_MODEL);
 
   let interaction;
   try {
@@ -602,7 +604,7 @@ async function generateAndInsertAiQuestions(db, env, options = {}) {
     optionalTopic = "",
     optionalLevel = "",
     category = "essential",
-    model = "gemini-2.5-flash",
+    model = DEFAULT_AI_MODEL,
     defaultAuthorKey = "ai-admin",
     request = null,
     auth = null,
@@ -610,7 +612,7 @@ async function generateAndInsertAiQuestions(db, env, options = {}) {
 
   const normalizedCount = Math.min(Math.max(Number(count ?? 5) || 5, 1), 10);
   const normalizedCategory = category === "anyone" ? "anyone" : "essential";
-  const targetModel = String(model || "").trim() || "gemini-2.5-flash";
+  const targetModel = normalizeAiModel(model, DEFAULT_AI_MODEL);
 
   const generatedList = await generateAiQuestionsWithGemini(
     db,
@@ -695,11 +697,17 @@ async function generateStudyInfoWithGemini(db, env, questionsMissingStudyInfo, m
     .filter((item) => item && String(item.id || "").trim() && String(item.q || "").trim())
     .slice(0, 20);
 
-  let targetModel = String(model || "").trim();
+  const explicitModel = String(model || "").trim();
+  let targetModel = explicitModel ? normalizeAiModel(explicitModel, DEFAULT_AI_MODEL) : "";
+  if (!targetModel) {
+    const studyConfig = await getStudyInfoAutoConfigFromDb(db).catch(() => null);
+    targetModel = normalizeAiModel(studyConfig?.model, "");
+  }
   if (!targetModel) {
     const autoConfig = await getAiAutoConfigFromDb(db).catch(() => null);
-    targetModel = String(autoConfig?.model || "").trim() || "gemini-2.5-flash";
+    targetModel = normalizeAiModel(autoConfig?.model, DEFAULT_AI_MODEL);
   }
+  targetModel = normalizeAiModel(targetModel, DEFAULT_AI_MODEL);
 
   if (items.length === 0) {
     return { generatedCount: 0, entries: [], model: targetModel };
@@ -877,7 +885,7 @@ async function generateGlossaryTermWithGemini(db, env, rawTerm, { context = "", 
 
   const { term } = validateGlossaryTermInput(rawTerm);
   const cleanContext = String(context ?? "").trim().slice(0, 500);
-  const targetModel = String(model || "").trim() || "gemini-helium";
+  const targetModel = normalizeAiModel(model, "gemini-helium");
 
   const prompt = `사용자가 부동산 경매·권리분석 학습 중 아래 용어의 의미가 어려워 용어 사전을 요청했습니다.
 초보자도 정확하고 쉽게 이해하고 학습할 수 있도록 용어 해설 데이터를 작성해 주세요.
@@ -1033,7 +1041,7 @@ async function lookupOrGenerateGlossaryTerm(
     found: true,
     cached: false,
     generated: true,
-    model: generated?.model || model || "gemini-helium",
+    model: generated?.model || normalizeAiModel(model, "gemini-helium"),
     glossary: generated,
   };
 }
@@ -2961,7 +2969,7 @@ export default {
     if (url.pathname === "/api/admin/questions/ai-models" && request.method === "GET") {
       return jsonResponse({
         ok: true,
-        defaultModel: "gemini-2.5-flash",
+        defaultModel: DEFAULT_AI_MODEL,
         models: SUPPORTED_AI_MODELS,
       });
     }
@@ -3069,7 +3077,10 @@ export default {
         : null;
 
       const body = await request.json().catch(() => ({}));
-      const runModel = body && typeof body === "object" && body.model ? String(body.model).trim() : config.model;
+      const runModel =
+        body && typeof body === "object" && body.model
+          ? normalizeAiModel(body.model, config.model)
+          : normalizeAiModel(config.model, DEFAULT_AI_MODEL);
 
       try {
         const result = await generateAndInsertAiQuestions(env.DB, env, {
@@ -3237,7 +3248,9 @@ export default {
 
       const body = await request.json().catch(() => ({}));
       const runModel =
-        body && typeof body === "object" && body.model ? String(body.model).trim() : config.model;
+        body && typeof body === "object" && body.model
+          ? normalizeAiModel(body.model, config.model)
+          : normalizeAiModel(config.model, DEFAULT_AI_MODEL);
       const rawBatch =
         body && typeof body === "object"
           ? (body.batchSize !== undefined ? body.batchSize : body.count)
@@ -3329,7 +3342,7 @@ export default {
         const requestedCategory = String(body.category ?? "essential").trim();
         const category = requestedCategory === "anyone" ? "anyone" : "essential";
 
-        const requestedModel = String(body.model ?? "gemini-2.5-flash").trim() || "gemini-2.5-flash";
+        const requestedModel = normalizeAiModel(body?.model, DEFAULT_AI_MODEL);
 
         const result = await generateAndInsertAiQuestions(env.DB, env, {
           count,
@@ -3369,7 +3382,7 @@ export default {
         const body = await request.json().catch(() => ({}));
         const limit = Math.min(Math.max(Number(body?.limit ?? 10) || 10, 1), 20);
         const force = Boolean(body?.force === true);
-        const requestedModel = body?.model ? String(body.model).trim() : null;
+        const requestedModel = body?.model ? normalizeAiModel(body.model, DEFAULT_AI_MODEL) : null;
 
         let targets = [];
         if (Array.isArray(body?.questionIds) && body.questionIds.length > 0) {

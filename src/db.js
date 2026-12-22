@@ -82,6 +82,32 @@ CREATE TABLE IF NOT EXISTS question_reactions (
 export const QUESTION_REACTIONS_INDEX_SQL = `
 CREATE INDEX IF NOT EXISTS idx_question_reactions_qid ON question_reactions (question_id)`;
 
+export const DEFAULT_AI_MODEL = "gemini-3.5-flash-lite";
+
+const DEPRECATED_AI_MODELS = new Set([
+  "gemini-2.5-flash",
+  "gemini-2.5-pro",
+  "gemini-2.5-flash-lite",
+  "gemini-2.0-flash",
+  "gemini-2.0-pro",
+  "gemini-2.0-flash-thinking",
+  "gemini-1.5-flash",
+  "gemini-1.5-pro",
+  "gemini-pro",
+  "gemini-flash-latest",
+  "gemini-pro-latest",
+]);
+
+export function normalizeAiModel(rawModel, fallback = DEFAULT_AI_MODEL) {
+  const cleaned = String(rawModel ?? "").trim();
+  if (!cleaned) return fallback;
+  const bare = cleaned.replace(/^models\//i, "").trim();
+  if (!bare || DEPRECATED_AI_MODELS.has(bare.toLowerCase())) {
+    return fallback;
+  }
+  return bare;
+}
+
 export const AI_AUTO_CONFIG_TABLE_SQL = `
 CREATE TABLE IF NOT EXISTS ai_auto_config (
   id INTEGER PRIMARY KEY CHECK (id = 1),
@@ -92,7 +118,7 @@ CREATE TABLE IF NOT EXISTS ai_auto_config (
   category TEXT NOT NULL DEFAULT 'essential',
   topic TEXT NOT NULL DEFAULT '',
   level TEXT NOT NULL DEFAULT '',
-  model TEXT NOT NULL DEFAULT 'gemini-2.5-flash',
+  model TEXT NOT NULL DEFAULT 'gemini-3.5-flash-lite',
   last_run_at TEXT,
   next_run_at TEXT,
   last_status TEXT NOT NULL DEFAULT 'idle',
@@ -109,7 +135,7 @@ CREATE TABLE IF NOT EXISTS study_info_auto_config (
   interval_hours INTEGER NOT NULL DEFAULT 6,
   interval_minutes INTEGER NOT NULL DEFAULT 360,
   batch_size INTEGER NOT NULL DEFAULT 5,
-  model TEXT NOT NULL DEFAULT 'gemini-2.5-flash',
+  model TEXT NOT NULL DEFAULT 'gemini-3.5-flash-lite',
   last_run_at TEXT,
   next_run_at TEXT,
   last_status TEXT NOT NULL DEFAULT 'idle',
@@ -350,6 +376,7 @@ export async function ensureQuestionsSchema(db, options = {}) {
       await migrateSubmissionsColumnsIfNeeded(db);
       await migrateUserDailyProgressColumnsIfNeeded(db);
       await migrateUserRanksColumnsIfNeeded(db);
+      await migrateAutoConfigModelsIfNeeded(db);
       await seedGlossaryTermsIfEmpty(db);
     })().catch((err) => {
       schemaInitPromise = null;
@@ -358,6 +385,26 @@ export async function ensureQuestionsSchema(db, options = {}) {
   }
 
   await schemaInitPromise;
+}
+
+async function migrateAutoConfigModelsIfNeeded(db) {
+  const retiredList = Array.from(DEPRECATED_AI_MODELS)
+    .map((m) => `'${m}'`)
+    .join(", ");
+  for (const table of ["ai_auto_config", "study_info_auto_config"]) {
+    try {
+      await db
+        .prepare(
+          `UPDATE ${table}
+           SET model = ?1
+           WHERE model IS NULL OR TRIM(model) = '' OR LOWER(TRIM(model)) IN (${retiredList})`
+        )
+        .bind(DEFAULT_AI_MODEL)
+        .run();
+    } catch {
+      // ignore if table lacks model column yet
+    }
+  }
 }
 
 export async function seedQuestionsToDb(db, questions) {
@@ -1361,7 +1408,7 @@ export async function shuffleQuestionsAnswersInDb(db, config = {}) {
 function formatAiAutoConfigRow(row) {
   const category = row?.category === "anyone" ? "anyone" : "essential";
   const intervalMinutes = Number(row?.interval_minutes ?? (Number(row?.interval_hours ?? 6) * 60));
-  const model = String(row?.model || "gemini-2.5-flash").trim() || "gemini-2.5-flash";
+  const model = normalizeAiModel(row?.model, DEFAULT_AI_MODEL);
   return {
     enabled: Boolean(row?.enabled),
     intervalMinutes,
@@ -1395,7 +1442,7 @@ export async function getAiAutoConfigFromDb(db) {
       await db.prepare("UPDATE ai_auto_config SET interval_minutes = interval_hours * 60 WHERE interval_minutes IS NULL OR interval_minutes = 360").run();
     }
     if (!cols.has("model")) {
-      await db.prepare("ALTER TABLE ai_auto_config ADD COLUMN model TEXT NOT NULL DEFAULT 'gemini-2.5-flash'").run();
+      await db.prepare("ALTER TABLE ai_auto_config ADD COLUMN model TEXT NOT NULL DEFAULT 'gemini-3.5-flash-lite'").run();
     }
   } catch {
     // ignore
@@ -1477,7 +1524,7 @@ export async function updateAiAutoConfigInDb(db, patch, updatedBy = "admin") {
   const nextLevel =
     patch.level !== undefined ? String(patch.level ?? "").trim() : current.level;
 
-  let nextModel = current.model;
+  let nextModel = normalizeAiModel(current.model, DEFAULT_AI_MODEL);
   if (patch.model !== undefined) {
     const rawModel = String(patch.model ?? "").trim();
     if (!rawModel) {
@@ -1485,7 +1532,7 @@ export async function updateAiAutoConfigInDb(db, patch, updatedBy = "admin") {
       err.status = 400;
       throw err;
     }
-    nextModel = rawModel;
+    nextModel = normalizeAiModel(rawModel, DEFAULT_AI_MODEL);
   }
 
   const nowMs = Date.now();
@@ -1598,7 +1645,7 @@ export async function recordAiAutoRunResultInDb(db, result) {
 function formatStudyInfoAutoConfigRow(row) {
   const intervalMinutes = Number(row?.interval_minutes ?? (Number(row?.interval_hours ?? 6) * 60));
   const batchSize = Number(row?.batch_size ?? 5);
-  const model = String(row?.model || "gemini-2.5-flash").trim() || "gemini-2.5-flash";
+  const model = normalizeAiModel(row?.model, DEFAULT_AI_MODEL);
   return {
     enabled: Boolean(row?.enabled),
     intervalMinutes,
@@ -1704,7 +1751,7 @@ export async function updateStudyInfoAutoConfigInDb(db, patch, updatedBy = "admi
     nextBatchSize = parsedBatch;
   }
 
-  let nextModel = current.model;
+  let nextModel = normalizeAiModel(current.model, DEFAULT_AI_MODEL);
   if (patch.model !== undefined) {
     const rawModel = String(patch.model ?? "").trim();
     if (!rawModel) {
@@ -1712,7 +1759,7 @@ export async function updateStudyInfoAutoConfigInDb(db, patch, updatedBy = "admi
       err.status = 400;
       throw err;
     }
-    nextModel = rawModel;
+    nextModel = normalizeAiModel(rawModel, DEFAULT_AI_MODEL);
   }
 
   const nowMs = Date.now();
@@ -3703,33 +3750,23 @@ export const SUPPORTED_AI_MODELS = [
   {
     id: "gemini-3.5-flash-lite",
     name: "Gemini 3.5 Flash-Lite",
-    description: "빠른 응답 속도와 경제적인 비용, 4지선다 경매 퀴즈 출제 최적화 (기본 권장)",
+    description: "빠른 응답 속도와 경제적인 비용, 4지선다 경매 퀴즈 및 학습 정보 생성 최적화 (기본 권장)",
     isDefault: true,
   },
   {
-    id: "gemini-3.8-flash",
-    name: "Gemini 3.8 Flash",
-    description: "복합 권리분석 및 심화 법리 문제에 뛰어난 무료 티어 모델",
+    id: "gemini-helium",
+    name: "Gemini Helium",
+    description: "일반 텍스트·용어 사전·학습 요약에 최적화된 균형형 Flash 모델",
   },
   {
     id: "gemini-4-hydrogen",
     name: "Gemini 4 Hydrogen",
-    description: "무료 티어로 제공되는 경량 고속 출제 모델",
+    description: "경량 고속 추론 및 출제 모델",
   },
   {
-    id: "gemini-3.1-flash-lite",
-    name: "Gemini 3.1 Flash-Lite",
-    description: "초경량 백업용 모델 (한도 초과 시 폴백)",
-  },
-  {
-    id: "gemini-3.6-flash",
-    name: "Gemini 3.6 Flash",
-    description: "안정적인 이전 Flash 세대 모델",
-  },
-  {
-    id: "gemma-4-31b-it",
-    name: "Gemma 4 31B",
-    description: "무료 전용 오픈 웨이트 모델",
+    id: "gemini-3.8-flash",
+    name: "Gemini 3.8 Flash",
+    description: "복합 권리분석 및 심화 법리 문제에 뛰어난 모델",
   },
 ];
 

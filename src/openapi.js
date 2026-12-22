@@ -4,9 +4,18 @@
  * so both `/openapi.json` and `/docs` stay in sync for frontend developers.
  */
 
-export const API_VERSION = "1.37.0";
+export const API_VERSION = "1.37.1";
 
 export const API_CHANGELOG = [
+  {
+    version: "1.37.1",
+    date: "2026-12-22",
+    summary: "지원 종료된 Gemini 2.5 모델 참조 제거 및 gemini-3.5-flash-lite 기본 모델 자동 마이그레이션 적용",
+    changes: [
+      "학습 정보 자동 업데이트(study_info_auto_config) 및 AI 자동 출제(ai_auto_config) 기본 모델을 gemini-3.5-flash-lite로 통일",
+      "DB에 이미 저장된 구형 모델(gemini-2.5-flash 등)을 스키마 초기화·조회·실행 시 gemini-3.5-flash-lite로 자동 보정 및 마이그레이션",
+    ],
+  },
   {
     version: "1.37.0",
     date: "2026-12-22",
@@ -2173,7 +2182,7 @@ export function getOpenApiSpec(serverOrigin = "") {
                     model: {
                       type: "string",
                       description: "생성에 사용할 Gemini AI 모델 (선택, 미지정 시 서버 설정 모델 사용)",
-                      example: "gemini-2.5-flash",
+                      example: "gemini-3.5-flash-lite",
                     },
                     force: {
                       type: "boolean",
@@ -2197,7 +2206,7 @@ export function getOpenApiSpec(serverOrigin = "") {
                     studyInfo: "말소기준권리(저당권·근저당권·압류·가압류 등)보다 뒤에 등기된 권리는 경매 낙찰로 소멸합니다.",
                     generated: true,
                     cached: false,
-                    model: "gemini-2.5-flash",
+                    model: "gemini-3.5-flash-lite",
                   },
                 },
               },
@@ -2541,7 +2550,7 @@ export function getOpenApiSpec(serverOrigin = "") {
                     model: {
                       type: "string",
                       description: "생성에 사용할 Gemini AI 모델 (선택)",
-                      example: "gemini-2.5-flash",
+                      example: "gemini-3.5-flash-lite",
                     },
                   },
                 },
@@ -2556,7 +2565,7 @@ export function getOpenApiSpec(serverOrigin = "") {
                   example: {
                     ok: true,
                     dataSource: "db",
-                    model: "gemini-2.5-flash",
+                    model: "gemini-3.5-flash-lite",
                     generatedCount: 5,
                     items: [
                       {
@@ -2603,9 +2612,9 @@ export function getOpenApiSpec(serverOrigin = "") {
                   properties: {
                     model: {
                       type: "string",
-                      default: "gemini-2.5-flash",
-                      description: "생성에 사용할 Gemini AI 모델 (예: gemini-2.5-flash, gemini-2.5-pro, gemini-flash-latest 등)",
-                      example: "gemini-2.5-flash",
+                      default: "gemini-3.5-flash-lite",
+                      description: "생성에 사용할 Gemini AI 모델 (예: gemini-3.5-flash-lite, gemini-helium, gemini-4-hydrogen, gemini-3.8-flash 등)",
+                      example: "gemini-3.5-flash-lite",
                     },
                     count: {
                       type: "integer",
@@ -2724,15 +2733,14 @@ export function getOpenApiSpec(serverOrigin = "") {
                     dataSource: "db",
                     cronSchedule: "* * * * *",
                     availableModels: [
-                      { id: "gemini-2.5-flash", name: "Gemini 2.5 Flash (권장)", description: "가장 빠르고 경제적이며 대다수의 퀴즈 생성에 최적화된 최신 경량 모델", recommended: true },
-                      { id: "gemini-2.5-pro", name: "Gemini 2.5 Pro", description: "심층 법리 및 정밀한 권리분석 추론 능력이 뛰어난 고성능 모델", recommended: false },
-                      { id: "gemini-flash-latest", name: "Gemini Flash Latest", description: "최신 Flash 모델 자동 배포 트랙", recommended: false },
-                      { id: "gemini-pro-latest", name: "Gemini Pro Latest", description: "최신 Pro 모델 자동 배포 트랙", recommended: false },
-                      { id: "gemini-helium", name: "Gemini Helium", description: "초저지연 경량 AI 모델", recommended: false },
+                      { id: "gemini-3.5-flash-lite", name: "Gemini 3.5 Flash-Lite", description: "빠른 응답 속도와 경제적인 비용, 4지선다 경매 퀴즈 및 학습 정보 생성 최적화 (기본 권장)", isDefault: true },
+                      { id: "gemini-helium", name: "Gemini Helium", description: "일반 텍스트·용어 사전·학습 요약에 최적화된 균형형 Flash 모델" },
+                      { id: "gemini-4-hydrogen", name: "Gemini 4 Hydrogen", description: "경량 고속 추론 및 출제 모델" },
+                      { id: "gemini-3.8-flash", name: "Gemini 3.8 Flash", description: "복합 권리분석 및 심화 법리 문제에 뛰어난 모델" },
                     ],
                     config: {
                       enabled: true,
-                      model: "gemini-2.5-flash",
+                      model: "gemini-3.5-flash-lite",
                       intervalMinutes: 360,
                       intervalHours: 6,
                       count: 5,
@@ -2782,9 +2790,9 @@ export function getOpenApiSpec(serverOrigin = "") {
                     },
                     model: {
                       type: "string",
-                      default: "gemini-2.5-flash",
-                      description: "자동 출제에 사용할 Gemini AI 모델 (예: gemini-2.5-flash, gemini-2.5-pro, gemini-flash-latest, gemini-pro-latest, gemini-helium 등)",
-                      example: "gemini-2.5-flash",
+                      default: "gemini-3.5-flash-lite",
+                      description: "자동 출제에 사용할 Gemini AI 모델 (예: gemini-3.5-flash-lite, gemini-helium, gemini-4-hydrogen, gemini-3.8-flash 등)",
+                      example: "gemini-3.5-flash-lite",
                     },
                     intervalMinutes: {
                       type: "integer",
@@ -2844,15 +2852,14 @@ export function getOpenApiSpec(serverOrigin = "") {
                     dataSource: "db",
                     cronSchedule: "* * * * *",
                     availableModels: [
-                      { id: "gemini-2.5-flash", name: "Gemini 2.5 Flash (권장)", description: "가장 빠르고 경제적이며 대다수의 퀴즈 생성에 최적화된 최신 경량 모델", recommended: true },
-                      { id: "gemini-2.5-pro", name: "Gemini 2.5 Pro", description: "심층 법리 및 정밀한 권리분석 추론 능력이 뛰어난 고성능 모델", recommended: false },
-                      { id: "gemini-flash-latest", name: "Gemini Flash Latest", description: "최신 Flash 모델 자동 배포 트랙", recommended: false },
-                      { id: "gemini-pro-latest", name: "Gemini Pro Latest", description: "최신 Pro 모델 자동 배포 트랙", recommended: false },
-                      { id: "gemini-helium", name: "Gemini Helium", description: "초저지연 경량 AI 모델", recommended: false },
+                      { id: "gemini-3.5-flash-lite", name: "Gemini 3.5 Flash-Lite", description: "빠른 응답 속도와 경제적인 비용, 4지선다 경매 퀴즈 및 학습 정보 생성 최적화 (기본 권장)", isDefault: true },
+                      { id: "gemini-helium", name: "Gemini Helium", description: "일반 텍스트·용어 사전·학습 요약에 최적화된 균형형 Flash 모델" },
+                      { id: "gemini-4-hydrogen", name: "Gemini 4 Hydrogen", description: "경량 고속 추론 및 출제 모델" },
+                      { id: "gemini-3.8-flash", name: "Gemini 3.8 Flash", description: "복합 권리분석 및 심화 법리 문제에 뛰어난 모델" },
                     ],
                     config: {
                       enabled: true,
-                      model: "gemini-2.5-flash",
+                      model: "gemini-3.5-flash-lite",
                       intervalMinutes: 360,
                       intervalHours: 6,
                       count: 5,
@@ -2917,7 +2924,7 @@ export function getOpenApiSpec(serverOrigin = "") {
                     model: {
                       type: "string",
                       description: "이번 실행에만 1회 임시 적용할 Gemini AI 모델 (미지정 시 저장된 config.model 사용)",
-                      example: "gemini-2.5-flash",
+                      example: "gemini-3.5-flash-lite",
                     },
                   },
                 },
@@ -2957,7 +2964,7 @@ export function getOpenApiSpec(serverOrigin = "") {
                     cronSchedule: "* * * * *",
                     config: {
                       enabled: true,
-                      model: "gemini-2.5-flash",
+                      model: "gemini-3.5-flash-lite",
                       intervalMinutes: 360,
                       intervalHours: 6,
                       batchSize: 5,
@@ -3003,7 +3010,7 @@ export function getOpenApiSpec(serverOrigin = "") {
                   type: "object",
                   properties: {
                     enabled: { type: "boolean", description: "자동 업데이트 ON(true) / OFF(false)", example: true },
-                    model: { type: "string", default: "gemini-2.5-flash", description: "사용할 Gemini AI 모델", example: "gemini-2.5-flash" },
+                    model: { type: "string", default: "gemini-3.5-flash-lite", description: "사용할 Gemini AI 모델", example: "gemini-3.5-flash-lite" },
                     intervalMinutes: { type: "integer", minimum: 1, maximum: 10080, description: "실행 주기 (분 단위, 1~10080)", example: 360 },
                     intervalHours: { type: "integer", minimum: 1, maximum: 168, description: "실행 주기 (시간 단위, 선택적 호환)", example: 6 },
                     batchSize: { type: "integer", minimum: 1, maximum: 20, default: 5, description: "회당 자동 업데이트할 누락 문항 수 (1~20)", example: 5 },
@@ -3050,7 +3057,7 @@ export function getOpenApiSpec(serverOrigin = "") {
                 schema: {
                   type: "object",
                   properties: {
-                    model: { type: "string", description: "이번 실행에만 1회 적용할 Gemini AI 모델", example: "gemini-2.5-flash" },
+                    model: { type: "string", description: "이번 실행에만 1회 적용할 Gemini AI 모델", example: "gemini-3.5-flash-lite" },
                     batchSize: { type: "integer", minimum: 1, maximum: 20, description: "이번 실행에만 1회 적용할 문항 수 (1~20)", example: 5 },
                     count: { type: "integer", minimum: 1, maximum: 20, description: "batchSize 별칭", example: 5 },
                   },
@@ -3077,7 +3084,7 @@ export function getOpenApiSpec(serverOrigin = "") {
           operationId: "getAiModels",
           summary: "[관리자] 자동 출제에 사용 가능한 Gemini AI 모델 목록 조회",
           description:
-            "관리자 화면에서 자동 문제 생성 및 즉시 생성 시 선택할 수 있는 지원 Gemini AI 모델 목록(gemini-2.5-flash, gemini-2.5-pro, gemini-flash-latest, gemini-pro-latest, gemini-helium 등)과 기본 권장 모델을 조회합니다. (관리자 인증 및 권한 필요)",
+            "관리자 화면에서 자동 문제 생성 및 즉시 생성 시 선택할 수 있는 지원 Gemini AI 모델 목록(gemini-3.5-flash-lite, gemini-helium, gemini-4-hydrogen, gemini-3.8-flash 등)과 기본 권장 모델을 조회합니다. (관리자 인증 및 권한 필요)",
           responses: {
             200: {
               description: "AI 모델 목록 조회 성공",
@@ -3085,37 +3092,28 @@ export function getOpenApiSpec(serverOrigin = "") {
                 "application/json": {
                   example: {
                     ok: true,
-                    defaultModel: "gemini-2.5-flash",
+                    defaultModel: "gemini-3.5-flash-lite",
                     models: [
                       {
-                        id: "gemini-2.5-flash",
-                        name: "Gemini 2.5 Flash (권장)",
-                        description: "가장 빠르고 경제적이며 대다수의 퀴즈 생성에 최적화된 최신 경량 모델",
-                        recommended: true,
-                      },
-                      {
-                        id: "gemini-2.5-pro",
-                        name: "Gemini 2.5 Pro",
-                        description: "심층 법리 및 정밀한 권리분석 추론 능력이 뛰어난 고성능 모델",
-                        recommended: false,
-                      },
-                      {
-                        id: "gemini-flash-latest",
-                        name: "Gemini Flash Latest",
-                        description: "최신 Flash 모델 자동 배포 트랙",
-                        recommended: false,
-                      },
-                      {
-                        id: "gemini-pro-latest",
-                        name: "Gemini Pro Latest",
-                        description: "최신 Pro 모델 자동 배포 트랙",
-                        recommended: false,
+                        id: "gemini-3.5-flash-lite",
+                        name: "Gemini 3.5 Flash-Lite",
+                        description: "빠른 응답 속도와 경제적인 비용, 4지선다 경매 퀴즈 및 학습 정보 생성 최적화 (기본 권장)",
+                        isDefault: true,
                       },
                       {
                         id: "gemini-helium",
                         name: "Gemini Helium",
-                        description: "초저지연 경량 AI 모델",
-                        recommended: false,
+                        description: "일반 텍스트·용어 사전·학습 요약에 최적화된 균형형 Flash 모델",
+                      },
+                      {
+                        id: "gemini-4-hydrogen",
+                        name: "Gemini 4 Hydrogen",
+                        description: "경량 고속 추론 및 출제 모델",
+                      },
+                      {
+                        id: "gemini-3.8-flash",
+                        name: "Gemini 3.8 Flash",
+                        description: "복합 권리분석 및 심화 법리 문제에 뛰어난 모델",
                       },
                     ],
                   },
