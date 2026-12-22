@@ -1920,7 +1920,7 @@ export async function shuffleQuestionsAnswersInDb(db, config = {}) {
 
 function formatAiAutoConfigRow(row) {
   const category = row?.category === "anyone" ? "anyone" : "essential";
-  const intervalMinutes = Number(row?.interval_minutes ?? (Number(row?.interval_hours ?? 6) * 60));
+  const intervalMinutes = Math.max(5, Number(row?.interval_minutes ?? (Number(row?.interval_hours ?? 6) * 60)));
   const model = normalizeAiModel(row?.model, DEFAULT_AI_MODEL);
   return {
     enabled: Boolean(row?.enabled),
@@ -1993,8 +1993,8 @@ export async function updateAiAutoConfigInDb(db, patch, updatedBy = "admin") {
   let nextIntervalMinutes = current.intervalMinutes;
   if (patch.intervalMinutes !== undefined) {
     const parsed = Number(patch.intervalMinutes);
-    if (!Number.isInteger(parsed) || parsed < 1 || parsed > 10080) {
-      const err = new Error("intervalMinutes는 1 이상 10080 이하의 정수(분 단위)여야 합니다.");
+    if (!Number.isInteger(parsed) || parsed < 5 || parsed > 10080) {
+      const err = new Error("intervalMinutes는 5 이상 10080 이하의 정수(분 단위)여야 합니다.");
       err.status = 400;
       throw err;
     }
@@ -2156,7 +2156,7 @@ export async function recordAiAutoRunResultInDb(db, result) {
 }
 
 function formatStudyInfoAutoConfigRow(row) {
-  const intervalMinutes = Number(row?.interval_minutes ?? (Number(row?.interval_hours ?? 6) * 60));
+  const intervalMinutes = Math.max(5, Number(row?.interval_minutes ?? (Number(row?.interval_hours ?? 6) * 60)));
   const batchSize = Number(row?.batch_size ?? 5);
   const model = normalizeAiModel(row?.model, DEFAULT_AI_MODEL);
   return {
@@ -2230,8 +2230,8 @@ export async function updateStudyInfoAutoConfigInDb(db, patch, updatedBy = "admi
   let nextIntervalMinutes = current.intervalMinutes;
   if (patch.intervalMinutes !== undefined) {
     const parsed = Number(patch.intervalMinutes);
-    if (!Number.isInteger(parsed) || parsed < 1 || parsed > 10080) {
-      const err = new Error("intervalMinutes는 1 이상 10080 이하의 정수(분 단위)여야 합니다.");
+    if (!Number.isInteger(parsed) || parsed < 5 || parsed > 10080) {
+      const err = new Error("intervalMinutes는 5 이상 10080 이하의 정수(분 단위)여야 합니다.");
       err.status = 400;
       throw err;
     }
@@ -2377,7 +2377,7 @@ export async function recordStudyInfoAutoRunResultInDb(db, result) {
 }
 
 function formatGlossaryAutoConfigRow(row) {
-  const intervalMinutes = Number(row?.interval_minutes ?? Number(row?.interval_hours ?? 6) * 60);
+  const intervalMinutes = Math.max(5, Number(row?.interval_minutes ?? Number(row?.interval_hours ?? 6) * 60));
   const batchSize = Number(row?.batch_size ?? 5);
   const model = normalizeAiModel(row?.model, DEFAULT_AI_MODEL);
   return {
@@ -2462,8 +2462,8 @@ export async function updateGlossaryAutoConfigInDb(db, patch, updatedBy = "admin
   let nextIntervalMinutes = current.intervalMinutes;
   if (patch.intervalMinutes !== undefined) {
     const parsed = Number(patch.intervalMinutes);
-    if (!Number.isInteger(parsed) || parsed < 1 || parsed > 10080) {
-      const err = new Error("intervalMinutes는 1 이상 10080 이하의 정수(분 단위)여야 합니다.");
+    if (!Number.isInteger(parsed) || parsed < 5 || parsed > 10080) {
+      const err = new Error("intervalMinutes는 5 이상 10080 이하의 정수(분 단위)여야 합니다.");
       err.status = 400;
       throw err;
     }

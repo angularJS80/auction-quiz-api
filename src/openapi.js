@@ -4,9 +4,18 @@
  * so both `/openapi.json` and `/docs` stay in sync for frontend developers.
  */
 
-export const API_VERSION = "1.40.0";
+export const API_VERSION = "1.41.0";
 
 export const API_CHANGELOG = [
+  {
+    version: "1.41.0",
+    date: "2026-12-22",
+    summary: "모든 자동화 설정 API의 최소 분 단위 주기(intervalMinutes)를 5분으로 상향",
+    changes: [
+      "ai-auto-config, study-info-auto-config, glossary/auto-config의 intervalMinutes 허용 범위를 1~10080분에서 5~10080분으로 변경",
+      "기존 DB에 5분 미만으로 저장된 설정값이 있을 경우 조회 시 최소 5분으로 자동 보정",
+    ],
+  },
   {
     version: "1.40.0",
     date: "2026-12-22",
@@ -2860,7 +2869,7 @@ export function getOpenApiSpec(serverOrigin = "") {
           operationId: "updateAiAutoGenerateConfig",
           summary: "[관리자] 서버 AI 자동 문제 생성 스케줄러 설정 변경 (ON/OFF, 주기 분/시간 등)",
           description:
-            "관리자가 프론트엔드에서 자동 등록 모드 ON/OFF(`enabled`), 실행 주기(`intervalMinutes`, 1~10080분, 선택적 호환 `intervalHours` 1~168시간), 1회 생성 수(`count`, 기본 5문제), 분류(`category`), 선택 주제(`topic`)·난이도(`level`)를 설정합니다. `PATCH` 또는 `POST`도 동일하게 지원하며, `runImmediately: true`를 함께 전달하면 저장과 동시에 1회 즉시 생성도 실행합니다.",
+            "관리자가 프론트엔드에서 자동 등록 모드 ON/OFF(`enabled`), 실행 주기(`intervalMinutes`, 5~10080분, 선택적 호환 `intervalHours` 1~168시간), 1회 생성 수(`count`, 기본 5문제), 분류(`category`), 선택 주제(`topic`)·난이도(`level`)를 설정합니다. `PATCH` 또는 `POST`도 동일하게 지원하며, `runImmediately: true`를 함께 전달하면 저장과 동시에 1회 즉시 생성도 실행합니다.",
           requestBody: {
             required: true,
             content: {
@@ -2881,9 +2890,9 @@ export function getOpenApiSpec(serverOrigin = "") {
                     },
                     intervalMinutes: {
                       type: "integer",
-                      minimum: 1,
+                      minimum: 5,
                       maximum: 10080,
-                      description: "실행 주기 (분 단위, 1~10080분, 예: 10이면 10분마다 실행)",
+                      description: "실행 주기 (분 단위, 5~10080분, 예: 10이면 10분마다 실행)",
                       example: 360,
                     },
                     intervalHours: {
@@ -3086,7 +3095,7 @@ export function getOpenApiSpec(serverOrigin = "") {
           operationId: "updateStudyInfoAutoConfig",
           summary: "[관리자] 학습 정보(studyInfo) AI 자동 업데이트 스케줄러 설정 변경",
           description:
-            "학습 정보 자동 업데이트 ON/OFF(`enabled`), 실행 주기(`intervalMinutes` 1~10080분 또는 `intervalHours` 1~168시간), 회당 처리 문항 수(`batchSize` 또는 `count`, 1~20), AI 모델(`model`)을 저장합니다. `PATCH` 또는 `POST`도 동일하게 지원하며, `runImmediately: true`를 전달하면 저장과 함께 즉시 1회 실행합니다.",
+            "학습 정보 자동 업데이트 ON/OFF(`enabled`), 실행 주기(`intervalMinutes` 5~10080분 또는 `intervalHours` 1~168시간), 회당 처리 문항 수(`batchSize` 또는 `count`, 1~20), AI 모델(`model`)을 저장합니다. `PATCH` 또는 `POST`도 동일하게 지원하며, `runImmediately: true`를 전달하면 저장과 함께 즉시 1회 실행합니다.",
           requestBody: {
             required: true,
             content: {
@@ -3096,7 +3105,7 @@ export function getOpenApiSpec(serverOrigin = "") {
                   properties: {
                     enabled: { type: "boolean", description: "자동 업데이트 ON(true) / OFF(false)", example: true },
                     model: { type: "string", default: "gemini-3.5-flash-lite", description: "사용할 Gemini AI 모델", example: "gemini-3.5-flash-lite" },
-                    intervalMinutes: { type: "integer", minimum: 1, maximum: 10080, description: "실행 주기 (분 단위, 1~10080)", example: 360 },
+                    intervalMinutes: { type: "integer", minimum: 5, maximum: 10080, description: "실행 주기 (분 단위, 5~10080)", example: 360 },
                     intervalHours: { type: "integer", minimum: 1, maximum: 168, description: "실행 주기 (시간 단위, 선택적 호환)", example: 6 },
                     batchSize: { type: "integer", minimum: 1, maximum: 20, default: 5, description: "회당 자동 업데이트할 누락 문항 수 (1~20)", example: 5 },
                     count: { type: "integer", minimum: 1, maximum: 20, description: "batchSize 별칭 (ai-auto-config 호환)", example: 5 },
@@ -3219,7 +3228,7 @@ export function getOpenApiSpec(serverOrigin = "") {
           operationId: "updateGlossaryAutoConfig",
           summary: "[관리자] 용어 수집·해설 AI 자동화 스케줄러 설정 변경",
           description:
-            "용어 수집 자동화 ON/OFF(`enabled`), 실행 주기(`intervalMinutes` 1~10080분 또는 `intervalHours` 1~168시간), 회당 처리 용어 수(`batchSize` 또는 `count`, 1~50), 문항 용어 추출 병행 여부(`extractFromQuestions`), AI 모델(`model`)을 저장합니다. `PATCH` 또는 `POST`도 동일하게 지원하며, `runImmediately: true`를 전달하면 저장과 동시에 즉시 1회 실행합니다.",
+            "용어 수집 자동화 ON/OFF(`enabled`), 실행 주기(`intervalMinutes` 5~10080분 또는 `intervalHours` 1~168시간), 회당 처리 용어 수(`batchSize` 또는 `count`, 1~50), 문항 용어 추출 병행 여부(`extractFromQuestions`), AI 모델(`model`)을 저장합니다. `PATCH` 또는 `POST`도 동일하게 지원하며, `runImmediately: true`를 전달하면 저장과 동시에 즉시 1회 실행합니다.",
           requestBody: {
             required: true,
             content: {
@@ -3229,7 +3238,7 @@ export function getOpenApiSpec(serverOrigin = "") {
                   properties: {
                     enabled: { type: "boolean", description: "자동화 ON(true) / OFF(false)", example: true },
                     model: { type: "string", default: "gemini-3.5-flash-lite", description: "사용할 Gemini AI 모델", example: "gemini-3.5-flash-lite" },
-                    intervalMinutes: { type: "integer", minimum: 1, maximum: 10080, description: "실행 주기 (분 단위, 1~10080)", example: 15 },
+                    intervalMinutes: { type: "integer", minimum: 5, maximum: 10080, description: "실행 주기 (분 단위, 5~10080)", example: 15 },
                     intervalHours: { type: "integer", minimum: 1, maximum: 168, description: "실행 주기 (시간 단위, 선택적 호환)", example: 1 },
                     batchSize: { type: "integer", minimum: 1, maximum: 50, default: 5, description: "회당 AI 해설을 생성할 누락 용어 수 (1~50)", example: 50 },
                     count: { type: "integer", minimum: 1, maximum: 50, description: "batchSize 별칭", example: 50 },
