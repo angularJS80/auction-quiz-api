@@ -39,9 +39,11 @@ import {
   addCommentToDb,
   checkNicknameAvailabilityInDb,
   deleteCommentFromDb,
+  deleteGlossaryTermFromDb,
   deleteUserFcmTokensFromDb,
   deleteWrongSubmissionsForQuestionsFromDb,
   getFcmTopicByCode,
+  getGlossaryTermFromDb,
   getRankLeaderboardFromDb,
   getUserFavoritesFromDb,
   getUserNotificationSettingsFromDb,
@@ -49,6 +51,7 @@ import {
   getUserSolvedMapFromDb,
   getUserLatestSelectionsFromDb,
   getUserSelectionsForDayFromDb,
+  listGlossaryTermsFromDb,
   recordCommentRankPointsInDb,
   recordRankActivityInDb,
   resetUserActivityInDb,
@@ -57,7 +60,9 @@ import {
   syncUserProfileAndResolveNicknameInDb,
   updateQuestionInDb,
   updateUserNicknameInDb,
+  upsertGlossaryTermToDb,
   upsertUserNotificationSettingsAndTokenInDb,
+  validateGlossaryTermInput,
 } from "./db.js";
 
 const CORS_HEADERS = {
@@ -860,6 +865,177 @@ async function enrichQuestionsWithStudyInfo(db, env, questions, options = {}) {
     console.warn("Auto studyInfo generation warning:", err);
     return questions;
   }
+}
+
+async function generateGlossaryTermWithGemini(db, env, rawTerm, { context = "", model = null } = {}) {
+  const apiKey = env.GEMINI_API_KEY || env.GOOGLE_API_KEY;
+  if (!apiKey) {
+    const err = new Error("GEMINI_API_KEY 또는 GOOGLE_API_KEY 환경 변수가 설정되어 있지 않습니다.");
+    err.status = 500;
+    throw err;
+  }
+
+  const { term } = validateGlossaryTermInput(rawTerm);
+  const cleanContext = String(context ?? "").trim().slice(0, 500);
+  const targetModel = String(model || "").trim() || "gemini-helium";
+
+  const prompt = `사용자가 부동산 경매·권리분석 학습 중 아래 용어의 의미가 어려워 용어 사전을 요청했습니다.
+초보자도 정확하고 쉽게 이해하고 학습할 수 있도록 용어 해설 데이터를 작성해 주세요.
+
+요청 용어: ${term}
+${cleanContext ? `함께 전달된 문맥/문제: ${cleanContext}` : ""}
+
+작성 규칙:
+1. 대한민국 부동산 경매, 민사집행법, 주택·상가건물 임대차보호법, 민법 등 현행 법리에 부합하는 정확한 내용만 작성하세요.
+2. category는 "권리분석", "임대차", "경매절차", "등기·물권", "세금·배당", "일반 법률" 중 가장 알맞은 하나를 선택하세요.
+3. summary: 한 문장(50~90자)의 명확한 핵심 정의
+4. meaning: 정확한 법률적·실무적 개념 설명 (120~240자)
+5. easyExplanation: 비유나 쉬운 표현을 활용해 초보자가 한 번에 이해할 수 있는 쉬운 풀이 (120~240자)
+6. auctionPoint: 경매 입찰·권리분석 실전에서 꼭 체크해야 할 핵심 포인트 (100~200자)
+7. example: 실제 경매 상황에서 어떻게 적용되는지 구체적인 짧은 사례 (80~180자)
+8. relatedTerms: 함께 공부하면 좋은 연관 경매·법률 용어 2~4개 배열`;
+
+  const ai = new GoogleGenAI({
+    apiKey,
+    httpOptions: { headers: { "User-Agent": "aistudio-build" } },
+  });
+
+  let interaction;
+  try {
+    interaction = await ai.interactions.create({
+      model: targetModel,
+      input: prompt,
+      system_instruction:
+        "당신은 대한민국 부동산 경매 및 권리분석 전문 강사입니다. 학습자가 어려운 법률·경매 용어를 직관적으로 이해할 수 있도록 정확한 한국어 용어 해설을 지정된 JSON 객체 스키마로만 응답하세요.",
+      store: false,
+      response_format: {
+        type: "text",
+        mime_type: "application/json",
+        schema: {
+          type: "object",
+          properties: {
+            term: { type: "string", description: "정식 용어명" },
+            category: { type: "string", description: "용어 분류" },
+            summary: { type: "string", description: "한 줄 핵심 요약" },
+            meaning: { type: "string", description: "정확한 개념 설명" },
+            easyExplanation: { type: "string", description: "초보자용 쉬운 풀이 및 비유" },
+            auctionPoint: { type: "string", description: "경매 실전 핵심 체크포인트" },
+            example: { type: "string", description: "구체적인 실전 사례" },
+            relatedTerms: {
+              type: "array",
+              items: { type: "string" },
+              description: "연관 용어 목록 (2~4개)",
+            },
+          },
+          required: [
+            "term",
+            "category",
+            "summary",
+            "meaning",
+            "easyExplanation",
+            "auctionPoint",
+            "example",
+            "relatedTerms",
+          ],
+        },
+      },
+    });
+  } catch (apiErr) {
+    const err = new Error(
+      `Gemini API 호출 실패: ${apiErr instanceof Error ? apiErr.message : String(apiErr)}`
+    );
+    if (apiErr && typeof apiErr === "object" && typeof apiErr.status === "number") {
+      err.status = apiErr.status;
+    }
+    throw err;
+  }
+
+  const textContent = interaction?.output_text;
+  if (!textContent) {
+    throw new Error("Gemini API에서 용어 사전 응답 텍스트를 받지 못했습니다.");
+  }
+
+  let cleaned = textContent.trim();
+  if (cleaned.startsWith("```json")) {
+    cleaned = cleaned.slice(7);
+  } else if (cleaned.startsWith("```")) {
+    cleaned = cleaned.slice(3);
+  }
+  if (cleaned.endsWith("```")) {
+    cleaned = cleaned.slice(0, -3);
+  }
+  cleaned = cleaned.trim();
+
+  let parsed;
+  try {
+    parsed = JSON.parse(cleaned);
+  } catch (parseErr) {
+    throw new Error(`Gemini 용어 사전 응답 JSON 파싱 실패: ${parseErr.message}`);
+  }
+
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    throw new Error("Gemini 용어 사전 응답이 JSON 객체 형식이 아닙니다.");
+  }
+
+  const saved = await upsertGlossaryTermToDb(db, {
+    term,
+    category: parsed.category || "부동산 경매",
+    summary: parsed.summary || "",
+    meaning: parsed.meaning || "",
+    easyExplanation: parsed.easyExplanation || parsed.easy_explanation || "",
+    auctionPoint: parsed.auctionPoint || parsed.auction_point || "",
+    example: parsed.example || "",
+    relatedTerms: Array.isArray(parsed.relatedTerms) ? parsed.relatedTerms : [],
+    source: "ai",
+    model: targetModel,
+    incrementLookup: true,
+  });
+
+  return saved;
+}
+
+async function lookupOrGenerateGlossaryTerm(
+  db,
+  env,
+  { term, context = "", model = null, autoGenerate = true, forceRefresh = false, isAdmin = false }
+) {
+  const validated = validateGlossaryTermInput(term);
+  const shouldForce = Boolean(forceRefresh && isAdmin);
+
+  if (!shouldForce) {
+    const existing = await getGlossaryTermFromDb(db, validated.term, { incrementLookup: true });
+    if (existing) {
+      return {
+        found: true,
+        cached: true,
+        generated: false,
+        glossary: existing,
+      };
+    }
+  }
+
+  if (!autoGenerate) {
+    return {
+      found: false,
+      cached: false,
+      generated: false,
+      glossary: null,
+      term: validated.term,
+    };
+  }
+
+  const generated = await generateGlossaryTermWithGemini(db, env, validated.term, {
+    context,
+    model,
+  });
+
+  return {
+    found: true,
+    cached: false,
+    generated: true,
+    model: generated?.model || model || "gemini-helium",
+    glossary: generated,
+  };
 }
 
 export default {
@@ -2404,6 +2580,378 @@ export default {
             ok: false,
             error: status !== 500 ? err.message : "AI 학습 정보 생성 중 오류가 발생했습니다.",
             detail: err instanceof Error ? err.message : String(err),
+          },
+          status
+        );
+      }
+    }
+
+    if (url.pathname === "/api/glossary" && request.method === "GET") {
+      if (!env.DB) {
+        return jsonResponse(
+          { ok: false, error: "D1 바인딩(DB)이 연결되어 있지 않습니다." },
+          500
+        );
+      }
+      try {
+        const auth = await resolveRequestAuth(request, env);
+        if (auth.error) {
+          return jsonResponse({ ok: false, error: auth.error }, 401);
+        }
+
+        const directTerm = (
+          url.searchParams.get("term") ??
+          url.searchParams.get("word") ??
+          ""
+        ).trim();
+
+        if (directTerm) {
+          const autoGenParam = (url.searchParams.get("autoGenerate") ?? "").trim().toLowerCase();
+          const autoGenerate = autoGenParam !== "false" && autoGenParam !== "0";
+          const forceRefresh = (url.searchParams.get("force") ?? "").trim().toLowerCase() === "true";
+          const context = (url.searchParams.get("context") ?? "").trim();
+          const requestedModel = (url.searchParams.get("model") ?? "").trim() || null;
+
+          const result = await lookupOrGenerateGlossaryTerm(env.DB, env, {
+            term: directTerm,
+            context,
+            model: requestedModel,
+            autoGenerate,
+            forceRefresh,
+            isAdmin: Boolean(auth.isAdmin),
+          });
+
+          if (!result.found) {
+            return jsonResponse(
+              {
+                ok: false,
+                found: false,
+                term: result.term,
+                error: "용어 사전에 등록되지 않은 용어입니다.",
+              },
+              404
+            );
+          }
+
+          return jsonResponse({
+            ok: true,
+            cached: result.cached,
+            generated: result.generated,
+            ...(result.model ? { model: result.model } : {}),
+            glossary: result.glossary,
+          });
+        }
+
+        const search = (
+          url.searchParams.get("search") ??
+          url.searchParams.get("q") ??
+          url.searchParams.get("keyword") ??
+          ""
+        ).trim();
+        const category = (url.searchParams.get("category") ?? "").trim();
+        const source = (url.searchParams.get("source") ?? "").trim();
+        const limit = Number(url.searchParams.get("limit") || 50);
+        const offset = Number(url.searchParams.get("offset") || 0);
+
+        const list = await listGlossaryTermsFromDb(env.DB, {
+          search,
+          category,
+          source,
+          limit,
+          offset,
+        });
+
+        return jsonResponse({
+          ok: true,
+          ...list,
+        });
+      } catch (err) {
+        const status =
+          err && typeof err === "object" && typeof err.status === "number" ? err.status : 500;
+        return jsonResponse(
+          {
+            ok: false,
+            error: status !== 500 ? err.message : "용어 사전 조회 중 오류가 발생했습니다.",
+            ...(status === 500
+              ? { detail: err instanceof Error ? err.message : String(err) }
+              : {}),
+          },
+          status
+        );
+      }
+    }
+
+    if (url.pathname === "/api/glossary/lookup" && request.method === "POST") {
+      if (!env.DB) {
+        return jsonResponse(
+          { ok: false, error: "D1 바인딩(DB)이 연결되어 있지 않습니다." },
+          500
+        );
+      }
+      try {
+        const auth = await resolveRequestAuth(request, env);
+        if (auth.error) {
+          return jsonResponse({ ok: false, error: auth.error }, 401);
+        }
+
+        const body = await request.json().catch(() => null);
+        if (!body || typeof body !== "object" || Array.isArray(body)) {
+          return jsonResponse({ ok: false, error: "JSON 객체 형식의 요청 본문이 필요합니다." }, 400);
+        }
+
+        const rawTerm = body.term ?? body.word ?? body.keyword ?? "";
+        const context = body.context ?? "";
+        const requestedModel = body.model ? String(body.model).trim() : null;
+        const autoGenerate = body.autoGenerate !== false;
+        const forceRefresh = body.force === true;
+
+        const result = await lookupOrGenerateGlossaryTerm(env.DB, env, {
+          term: rawTerm,
+          context,
+          model: requestedModel,
+          autoGenerate,
+          forceRefresh,
+          isAdmin: Boolean(auth.isAdmin),
+        });
+
+        if (!result.found) {
+          return jsonResponse(
+            {
+              ok: false,
+              found: false,
+              term: result.term,
+              error: "용어 사전에 등록되지 않은 용어입니다.",
+            },
+            404
+          );
+        }
+
+        return jsonResponse({
+          ok: true,
+          cached: result.cached,
+          generated: result.generated,
+          ...(result.model ? { model: result.model } : {}),
+          glossary: result.glossary,
+        });
+      } catch (err) {
+        const status =
+          err && typeof err === "object" && typeof err.status === "number" ? err.status : 500;
+        return jsonResponse(
+          {
+            ok: false,
+            error: status !== 500 ? err.message : "용어 사전 조회·생성 중 오류가 발생했습니다.",
+            ...(status === 500
+              ? { detail: err instanceof Error ? err.message : String(err) }
+              : {}),
+          },
+          status
+        );
+      }
+    }
+
+    const glossaryTermMatch = url.pathname.match(/^\/api\/glossary\/([^/]+)$/);
+    if (glossaryTermMatch && request.method === "GET") {
+      if (!env.DB) {
+        return jsonResponse(
+          { ok: false, error: "D1 바인딩(DB)이 연결되어 있지 않습니다." },
+          500
+        );
+      }
+      try {
+        const auth = await resolveRequestAuth(request, env);
+        if (auth.error) {
+          return jsonResponse({ ok: false, error: auth.error }, 401);
+        }
+
+        let decodedTerm;
+        try {
+          decodedTerm = decodeURIComponent(glossaryTermMatch[1]).trim();
+        } catch {
+          return jsonResponse({ ok: false, error: "잘못된 용어 인코딩입니다." }, 400);
+        }
+
+        const autoGenParam = (url.searchParams.get("autoGenerate") ?? "").trim().toLowerCase();
+        const autoGenerate = autoGenParam !== "false" && autoGenParam !== "0";
+        const forceRefresh = (url.searchParams.get("force") ?? "").trim().toLowerCase() === "true";
+        const context = (url.searchParams.get("context") ?? "").trim();
+        const requestedModel = (url.searchParams.get("model") ?? "").trim() || null;
+
+        const result = await lookupOrGenerateGlossaryTerm(env.DB, env, {
+          term: decodedTerm,
+          context,
+          model: requestedModel,
+          autoGenerate,
+          forceRefresh,
+          isAdmin: Boolean(auth.isAdmin),
+        });
+
+        if (!result.found) {
+          return jsonResponse(
+            {
+              ok: false,
+              found: false,
+              term: result.term,
+              error: "용어 사전에 등록되지 않은 용어입니다.",
+            },
+            404
+          );
+        }
+
+        return jsonResponse({
+          ok: true,
+          cached: result.cached,
+          generated: result.generated,
+          ...(result.model ? { model: result.model } : {}),
+          glossary: result.glossary,
+        });
+      } catch (err) {
+        const status =
+          err && typeof err === "object" && typeof err.status === "number" ? err.status : 500;
+        return jsonResponse(
+          {
+            ok: false,
+            error: status !== 500 ? err.message : "용어 사전 조회·생성 중 오류가 발생했습니다.",
+            ...(status === 500
+              ? { detail: err instanceof Error ? err.message : String(err) }
+              : {}),
+          },
+          status
+        );
+      }
+    }
+
+    if (url.pathname === "/api/admin/glossary" && request.method === "GET") {
+      try {
+        const search = (
+          url.searchParams.get("search") ??
+          url.searchParams.get("q") ??
+          url.searchParams.get("keyword") ??
+          ""
+        ).trim();
+        const category = (url.searchParams.get("category") ?? "").trim();
+        const source = (url.searchParams.get("source") ?? "").trim();
+        const limit = Number(url.searchParams.get("limit") || 50);
+        const offset = Number(url.searchParams.get("offset") || 0);
+
+        const list = await listGlossaryTermsFromDb(env.DB, {
+          search,
+          category,
+          source,
+          limit,
+          offset,
+        });
+        return jsonResponse({ ok: true, ...list });
+      } catch (err) {
+        return jsonResponse(
+          {
+            ok: false,
+            error: "관리자 용어 사전 목록 조회 중 오류가 발생했습니다.",
+            detail: err instanceof Error ? err.message : String(err),
+          },
+          500
+        );
+      }
+    }
+
+    if (url.pathname === "/api/admin/glossary" && request.method === "POST") {
+      try {
+        const body = await request.json().catch(() => null);
+        if (!body || typeof body !== "object" || Array.isArray(body)) {
+          return jsonResponse({ ok: false, error: "JSON 객체 형식의 요청 본문이 필요합니다." }, 400);
+        }
+
+        const saved = await upsertGlossaryTermToDb(env.DB, {
+          term: body.term,
+          category: body.category || "부동산 경매",
+          summary: body.summary,
+          meaning: body.meaning,
+          easyExplanation: body.easyExplanation ?? body.easy_explanation ?? "",
+          auctionPoint: body.auctionPoint ?? body.auction_point ?? "",
+          example: body.example ?? "",
+          relatedTerms: body.relatedTerms ?? body.related_terms ?? [],
+          source: "admin",
+          model: null,
+          incrementLookup: false,
+        });
+
+        return jsonResponse(
+          {
+            ok: true,
+            glossary: saved,
+            message: "용어 사전 항목이 저장되었습니다.",
+          },
+          201
+        );
+      } catch (err) {
+        const status =
+          err && typeof err === "object" && typeof err.status === "number" ? err.status : 500;
+        return jsonResponse(
+          {
+            ok: false,
+            error: status !== 500 ? err.message : "용어 사전 항목 저장 중 오류가 발생했습니다.",
+            ...(status === 500
+              ? { detail: err instanceof Error ? err.message : String(err) }
+              : {}),
+          },
+          status
+        );
+      }
+    }
+
+    const adminGlossaryMatch = url.pathname.match(/^\/api\/admin\/glossary\/([^/]+)$/);
+    if (
+      adminGlossaryMatch &&
+      (request.method === "PUT" || request.method === "PATCH" || request.method === "DELETE")
+    ) {
+      let decodedTerm;
+      try {
+        decodedTerm = decodeURIComponent(adminGlossaryMatch[1]).trim();
+      } catch {
+        return jsonResponse({ ok: false, error: "잘못된 용어 인코딩입니다." }, 400);
+      }
+
+      try {
+        if (request.method === "DELETE") {
+          const deleted = await deleteGlossaryTermFromDb(env.DB, decodedTerm);
+          return jsonResponse({ ok: true, ...deleted });
+        }
+
+        const body = await request.json().catch(() => null);
+        if (!body || typeof body !== "object" || Array.isArray(body)) {
+          return jsonResponse({ ok: false, error: "JSON 객체 형식의 요청 본문이 필요합니다." }, 400);
+        }
+
+        const existing = await getGlossaryTermFromDb(env.DB, decodedTerm, { incrementLookup: false });
+        const saved = await upsertGlossaryTermToDb(env.DB, {
+          term: body.term ?? decodedTerm,
+          category: body.category ?? existing?.category ?? "부동산 경매",
+          summary: body.summary ?? existing?.summary ?? "",
+          meaning: body.meaning ?? existing?.meaning ?? "",
+          easyExplanation:
+            body.easyExplanation ?? body.easy_explanation ?? existing?.easyExplanation ?? "",
+          auctionPoint: body.auctionPoint ?? body.auction_point ?? existing?.auctionPoint ?? "",
+          example: body.example ?? existing?.example ?? "",
+          relatedTerms: body.relatedTerms ?? body.related_terms ?? existing?.relatedTerms ?? [],
+          source: "admin",
+          model: null,
+          incrementLookup: false,
+        });
+
+        return jsonResponse({
+          ok: true,
+          glossary: saved,
+          message: "용어 사전 항목이 수정되었습니다.",
+        });
+      } catch (err) {
+        const status =
+          err && typeof err === "object" && typeof err.status === "number" ? err.status : 500;
+        return jsonResponse(
+          {
+            ok: false,
+            error: status !== 500 ? err.message : "용어 사전 항목 처리 중 오류가 발생했습니다.",
+            ...(status === 500
+              ? { detail: err instanceof Error ? err.message : String(err) }
+              : {}),
           },
           status
         );

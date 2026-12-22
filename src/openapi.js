@@ -4,9 +4,19 @@
  * so both `/openapi.json` and `/docs` stay in sync for frontend developers.
  */
 
-export const API_VERSION = "1.36.0";
+export const API_VERSION = "1.37.0";
 
 export const API_CHANGELOG = [
+  {
+    version: "1.37.0",
+    date: "2026-12-22",
+    summary: "경매·법률 용어 사전 조회 및 미등록 용어 AI 자동 생성·DB 캐싱 API(/api/glossary) 추가",
+    changes: [
+      "D1 glossary_terms 테이블 및 기본 필수 경매 용어 20종 시드 데이터(말소기준권리, 대항력, 우선변제권, 유치권, 법정지상권 등) 자동 구축",
+      "GET /api/glossary, GET /api/glossary/{term}, POST /api/glossary/lookup 추가: 저장된 용어는 DB에서 즉시 반환(cached: true), 미보유 용어는 Gemini AI로 학습용 해설(쉬운 풀이·실전 포인트·사례·연관 용어)을 생성해 DB 저장 후 즉시 반환(generated: true)하고 이후 동일 용어 요청 시 저장된 결과 재사용",
+      "GET/POST /api/admin/glossary 및 PUT/PATCH/DELETE /api/admin/glossary/{term} 관리자용 용어 관리 API 추가",
+    ],
+  },
   {
     version: "1.36.0",
     date: "2026-12-22",
@@ -2216,6 +2226,284 @@ export function getOpenApiSpec(serverOrigin = "") {
                 },
               },
             },
+          },
+        },
+      },
+      "/api/glossary": {
+        get: {
+          tags: ["User"],
+          operationId: "listOrLookupGlossary",
+          summary: "경매·법률 용어 사전 목록 조회 또는 용어 단건 검색(미등록 시 AI 자동 생성·저장)",
+          description:
+            "쿼리 파라미터 `term`을 전달하면 해당 용어를 DB에서 조회하고, 저장된 설명이 없으면 즉시 Gemini AI로 학습용 해설(핵심 요약, 개념 설명, 쉬운 풀이, 경매 실전 포인트, 사례, 연관 용어)을 생성해 D1 `glossary_terms` 테이블에 저장한 뒤 반환합니다. `term` 없이 호출하면 저장된 전체 용어 사전 목록을 검색(`search`, `category`, `source`, `limit`, `offset`)합니다.",
+          parameters: [
+            {
+              name: "term",
+              in: "query",
+              required: false,
+              description: "단건 조회/생성할 용어명 (예: 대위변제, 말소기준권리). word 별칭 지원",
+              schema: { type: "string", example: "말소기준권리" },
+            },
+            {
+              name: "context",
+              in: "query",
+              required: false,
+              description: "용어가 등장한 문제 본문 등 추가 문맥 (미등록 용어 AI 생성 시 정확도 향상)",
+              schema: { type: "string" },
+            },
+            {
+              name: "autoGenerate",
+              in: "query",
+              required: false,
+              description: "미등록 용어일 때 Gemini AI로 자동 생성·저장할지 여부 (기본 true)",
+              schema: { type: "boolean", default: true },
+            },
+            {
+              name: "search",
+              in: "query",
+              required: false,
+              description: "목록 검색어 (term 미지정 시 용어명·설명 부분 일치 검색, q/keyword 별칭 지원)",
+              schema: { type: "string" },
+            },
+            {
+              name: "category",
+              in: "query",
+              required: false,
+              description: "분류 필터 (예: 권리분석, 임대차, 경매절차, 등기·물권)",
+              schema: { type: "string" },
+            },
+            {
+              name: "source",
+              in: "query",
+              required: false,
+              description: "출처 필터 (seed, ai, admin)",
+              schema: { type: "string", enum: ["seed", "ai", "admin"] },
+            },
+            {
+              name: "limit",
+              in: "query",
+              required: false,
+              description: "목록 조회 개수 (기본 50, 최대 200)",
+              schema: { type: "integer", default: 50, minimum: 1, maximum: 200 },
+            },
+            {
+              name: "offset",
+              in: "query",
+              required: false,
+              description: "목록 조회 시작 오프셋 (기본 0)",
+              schema: { type: "integer", default: 0, minimum: 0 },
+            },
+          ],
+          responses: {
+            200: {
+              description: "용어 사전 목록 또는 용어 단건 조회/생성 성공",
+              content: {
+                "application/json": {
+                  example: {
+                    ok: true,
+                    cached: true,
+                    generated: false,
+                    glossary: {
+                      id: 1,
+                      term: "말소기준권리",
+                      normalizedTerm: "말소기준권리",
+                      category: "권리분석",
+                      summary: "경매 낙찰 시 등기부상 권리가 소멸되는지 인수되는지를 가르는 기준이 되는 최선순위 권리입니다.",
+                      meaning: "부동산 경매에서 매각으로 소멸하는 권리와 매수인(낙찰자)이 떠안아야 하는 권리를 구분하는 기준 권리입니다...",
+                      easyExplanation: "등기부에 줄지어 있는 여러 권리들 가운데 '여기서부터 아래는 경매로 다 지워집니다'라고 선을 그어주는 기준선입니다...",
+                      auctionPoint: "말소기준권리보다 앞선 선순위 임차인, 선순위 가처분 등이 있는지 반드시 대조해야 합니다.",
+                      example: "1순위 근저당(2021.3.1), 2순위 임차인 전입(2021.5.1)이라면 1순위 근저당이 말소기준권리입니다.",
+                      relatedTerms: ["인수주의", "소멸주의", "대항력", "선순위임차인"],
+                      source: "seed",
+                      model: null,
+                      lookupCount: 1,
+                    },
+                  },
+                },
+              },
+            },
+            400: {
+              description: "유효하지 않은 용어 요청",
+              content: { "application/json": { schema: { $ref: "#/components/schemas/ErrorResponse" } } },
+            },
+            404: {
+              description: "autoGenerate=false 시 미등록 용어",
+              content: { "application/json": { schema: { $ref: "#/components/schemas/ErrorResponse" } } },
+            },
+          },
+        },
+      },
+      "/api/glossary/lookup": {
+        post: {
+          tags: ["User"],
+          operationId: "lookupOrGenerateGlossaryTerm",
+          summary: "용어 사전 단건 조회 및 미등록 시 AI 생성·저장 (POST)",
+          description:
+            "요청한 `term`(공백·대소문자 무시 정규화 매칭)이 DB에 저장되어 있으면 저장된 용어 설명을 즉시 반환(`cached: true`)하고, 없으면 Gemini AI로 학습용 설명을 생성해 D1 DB에 저장한 뒤 즉시 반환(`generated: true`)합니다.",
+          requestBody: {
+            required: true,
+            content: {
+              "application/json": {
+                schema: {
+                  type: "object",
+                  required: ["term"],
+                  properties: {
+                    term: { type: "string", description: "조회할 용어", example: "대위변제" },
+                    context: { type: "string", description: "선택적 문제·문맥 힌트" },
+                    autoGenerate: { type: "boolean", default: true, description: "미보유 시 AI 자동 생성 여부" },
+                    model: { type: "string", description: "사용할 Gemini 모델 (기본 gemini-helium)" },
+                  },
+                },
+              },
+            },
+          },
+          responses: {
+            200: {
+              description: "용어 조회 또는 AI 생성·저장 성공",
+              content: {
+                "application/json": {
+                  example: {
+                    ok: true,
+                    cached: false,
+                    generated: true,
+                    model: "gemini-helium",
+                    glossary: {
+                      id: 21,
+                      term: "대위변제",
+                      normalizedTerm: "대위변제",
+                      category: "권리분석",
+                      summary: "제3자나 공동채무자가 채무자를 대신해 빚을 갚고 기존 채권자의 권리를 넘겨받는 제도입니다.",
+                      meaning: "변제할 정당한 이익이 있는 제3자 등이 채무자를 대신하여 변제함으로써 채권자의 권리를 법률상 당연히 승계하는 것입니다.",
+                      easyExplanation: "후순위 은행이나 보증인이 선순위 빚을 대신 갚아주고, 그 선순위 채권자의 자리를 그대로 물려받는 것입니다.",
+                      auctionPoint: "후순위 권리자가 선순위 근저당을 대위변제하면 말소기준권리와 배당 순위가 달라질 수 있습니다.",
+                      example: "2순위 근저당권자가 선순위 임차인 배당 인수를 피하기 위해 등기상 소액 채권을 대신 갚는 경우가 있습니다.",
+                      relatedTerms: ["말소기준권리", "선순위임차인", "근저당권"],
+                      source: "ai",
+                      model: "gemini-helium",
+                      lookupCount: 1,
+                    },
+                  },
+                },
+              },
+            },
+            400: {
+              description: "용어 입력 누락 또는 형식 오류",
+              content: { "application/json": { schema: { $ref: "#/components/schemas/ErrorResponse" } } },
+            },
+            500: {
+              description: "Gemini API 호출 또는 저장 오류",
+              content: { "application/json": { schema: { $ref: "#/components/schemas/ErrorResponse" } } },
+            },
+          },
+        },
+      },
+      "/api/glossary/{term}": {
+        get: {
+          tags: ["User"],
+          operationId: "getGlossaryTermByPath",
+          summary: "경로 파라미터 기반 용어 사전 단건 조회 (미보유 시 AI 생성·저장)",
+          description:
+            "`/api/glossary/대항력` 또는 `/api/glossary/대위변제` 형태로 용어를 조회합니다. 저장된 용어는 DB 캐시에서 반환(`cached: true`)하고, 없는 용어는 즉시 Gemini AI로 생성·저장 후 반환(`generated: true`)합니다.",
+          parameters: [
+            {
+              name: "term",
+              in: "path",
+              required: true,
+              description: "조회할 용어명 (URL 인코딩)",
+              schema: { type: "string", example: "대항력" },
+            },
+            {
+              name: "autoGenerate",
+              in: "query",
+              required: false,
+              description: "미보유 시 AI 자동 생성 여부 (기본 true)",
+              schema: { type: "boolean", default: true },
+            },
+            {
+              name: "context",
+              in: "query",
+              required: false,
+              description: "선택적 문맥 힌트",
+              schema: { type: "string" },
+            },
+          ],
+          responses: {
+            200: {
+              description: "용어 조회 또는 AI 생성·저장 성공",
+              content: { "application/json": { schema: { type: "object" } } },
+            },
+            400: {
+              description: "유효하지 않은 용어",
+              content: { "application/json": { schema: { $ref: "#/components/schemas/ErrorResponse" } } },
+            },
+            404: {
+              description: "autoGenerate=false 시 미등록 용어",
+              content: { "application/json": { schema: { $ref: "#/components/schemas/ErrorResponse" } } },
+            },
+          },
+        },
+      },
+      "/api/admin/glossary": {
+        get: {
+          tags: ["Admin"],
+          operationId: "adminListGlossaryTerms",
+          summary: "[관리자] 저장된 용어 사전 전체 목록 조회 및 검색",
+          responses: {
+            200: { description: "용어 사전 목록 조회 성공" },
+            401: { description: "관리자 인증 실패", content: { "application/json": { schema: { $ref: "#/components/schemas/ErrorResponse" } } } },
+          },
+        },
+        post: {
+          tags: ["Admin"],
+          operationId: "adminUpsertGlossaryTerm",
+          summary: "[관리자] 용어 사전 항목 수동 등록/덮어쓰기",
+          requestBody: {
+            required: true,
+            content: {
+              "application/json": {
+                schema: {
+                  type: "object",
+                  required: ["term", "summary", "meaning"],
+                  properties: {
+                    term: { type: "string" },
+                    category: { type: "string" },
+                    summary: { type: "string" },
+                    meaning: { type: "string" },
+                    easyExplanation: { type: "string" },
+                    auctionPoint: { type: "string" },
+                    example: { type: "string" },
+                    relatedTerms: { type: "array", items: { type: "string" } },
+                  },
+                },
+              },
+            },
+          },
+          responses: {
+            201: { description: "용어 사전 항목 저장 성공" },
+            400: { description: "필수 필드 누락", content: { "application/json": { schema: { $ref: "#/components/schemas/ErrorResponse" } } } },
+            401: { description: "관리자 인증 실패", content: { "application/json": { schema: { $ref: "#/components/schemas/ErrorResponse" } } } },
+          },
+        },
+      },
+      "/api/admin/glossary/{term}": {
+        put: {
+          tags: ["Admin"],
+          operationId: "adminUpdateGlossaryTerm",
+          summary: "[관리자] 용어 사전 항목 수정",
+          parameters: [{ name: "term", in: "path", required: true, schema: { type: "string" } }],
+          responses: {
+            200: { description: "용어 사전 항목 수정 성공" },
+            401: { description: "관리자 인증 실패", content: { "application/json": { schema: { $ref: "#/components/schemas/ErrorResponse" } } } },
+          },
+        },
+        delete: {
+          tags: ["Admin"],
+          operationId: "adminDeleteGlossaryTerm",
+          summary: "[관리자] 용어 사전 항목 삭제",
+          parameters: [{ name: "term", in: "path", required: true, schema: { type: "string" } }],
+          responses: {
+            200: { description: "용어 사전 항목 삭제 성공" },
+            401: { description: "관리자 인증 실패", content: { "application/json": { schema: { $ref: "#/components/schemas/ErrorResponse" } } } },
           },
         },
       },

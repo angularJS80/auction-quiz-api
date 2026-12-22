@@ -224,6 +224,29 @@ export const USER_FCM_TOKENS_USER_INDEX_SQL = `
 CREATE INDEX IF NOT EXISTS idx_user_fcm_tokens_user_key
 ON user_fcm_tokens (user_key, is_active, updated_at DESC)`;
 
+export const GLOSSARY_TERMS_TABLE_SQL = `
+CREATE TABLE IF NOT EXISTS glossary_terms (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  term TEXT NOT NULL,
+  term_normalized TEXT NOT NULL UNIQUE,
+  category TEXT NOT NULL DEFAULT '부동산 경매',
+  summary TEXT NOT NULL,
+  meaning TEXT NOT NULL,
+  easy_explanation TEXT NOT NULL DEFAULT '',
+  auction_point TEXT NOT NULL DEFAULT '',
+  example TEXT NOT NULL DEFAULT '',
+  related_terms TEXT NOT NULL DEFAULT '[]',
+  source TEXT NOT NULL DEFAULT 'seed',
+  model TEXT,
+  lookup_count INTEGER NOT NULL DEFAULT 0,
+  created_at TEXT NOT NULL DEFAULT (datetime('now')),
+  updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+)`;
+
+export const GLOSSARY_TERMS_INDEX_SQL = `
+CREATE INDEX IF NOT EXISTS idx_glossary_terms_term
+ON glossary_terms (term_normalized)`;
+
 let schemaInitPromise = null;
 
 async function migrateUserDailyProgressColumnsIfNeeded(db) {
@@ -320,11 +343,14 @@ export async function ensureQuestionsSchema(db, options = {}) {
         db.prepare(USER_NOTIFICATION_SETTINGS_TABLE_SQL),
         db.prepare(USER_FCM_TOKENS_TABLE_SQL),
         db.prepare(USER_FCM_TOKENS_USER_INDEX_SQL),
+        db.prepare(GLOSSARY_TERMS_TABLE_SQL),
+        db.prepare(GLOSSARY_TERMS_INDEX_SQL),
       ]);
       await migrateQuestionsColumnsIfNeeded(db);
       await migrateSubmissionsColumnsIfNeeded(db);
       await migrateUserDailyProgressColumnsIfNeeded(db);
       await migrateUserRanksColumnsIfNeeded(db);
+      await seedGlossaryTermsIfEmpty(db);
     })().catch((err) => {
       schemaInitPromise = null;
       throw err;
@@ -4142,6 +4168,496 @@ export async function deleteUserFcmTokensFromDb(
     ...settings,
   };
 }
+
+export function normalizeGlossaryTermKey(rawTerm) {
+  return String(rawTerm ?? "")
+    .trim()
+    .replace(/\s+/g, "")
+    .toLowerCase();
+}
+
+export function validateGlossaryTermInput(rawTerm) {
+  const cleaned = String(rawTerm ?? "").trim().replace(/\s+/g, " ");
+  if (!cleaned) {
+    const err = new Error("조회할 용어(term)를 입력해 주세요.");
+    err.status = 400;
+    throw err;
+  }
+  if (/[\u0000-\u001F\u007F]/.test(cleaned)) {
+    const err = new Error("용어에 허용되지 않는 제어 문자가 포함되어 있습니다.");
+    err.status = 400;
+    throw err;
+  }
+  if (cleaned.length > 80) {
+    const err = new Error("용어는 80자 이하로 입력해 주세요.");
+    err.status = 400;
+    throw err;
+  }
+  const normalized = normalizeGlossaryTermKey(cleaned);
+  if (!normalized) {
+    const err = new Error("조회할 용어(term)를 입력해 주세요.");
+    err.status = 400;
+    throw err;
+  }
+  return { term: cleaned, normalized };
+}
+
+export const SEED_GLOSSARY_TERMS = [
+  {
+    term: "말소기준권리",
+    category: "권리분석",
+    summary: "경매 낙찰 시 등기부상 권리가 소멸되는지 인수되는지를 가르는 기준이 되는 최선순위 권리입니다.",
+    meaning: "부동산 경매에서 매각으로 소멸하는 권리와 매수인(낙찰자)이 떠안아야 하는 권리를 구분하는 기준 권리입니다. (근)저당권, (가)압류, 담보가등기, 경매개시결정등기, 배당요구한 선순위 전세권 중 등기 접수일이 가장 빠른 권리가 말소기준권리가 됩니다.",
+    easyExplanation: "등기부에 줄지어 있는 여러 권리들 가운데 '여기서부터 아래는 경매로 다 지워집니다'라고 선을 그어주는 기준선입니다. 기준선보다 날짜가 빠른 권리는 살아남아 낙찰자가 인수할 수 있고, 기준선과 같거나 늦은 권리는 경매 후 말소됩니다.",
+    auctionPoint: "말소기준권리보다 앞선 선순위 임차인, 선순위 가처분, 선순위 전세권(배당요구 미신청)이 있는 경우 낙찰자가 추가 인수 부담을 질 수 있으므로 등기부등본과 매각물건명세서를 반드시 대조해야 합니다.",
+    example: "1순위 근저당(2021.3.1), 2순위 임차인 전입(2021.5.1), 3순위 가압류(2022.1.1)라면 1순위 근저당이 말소기준권리가 되어 2·3순위는 소멸합니다.",
+    relatedTerms: ["인수주의", "소멸주의", "대항력", "선순위임차인"],
+  },
+  {
+    term: "대항력",
+    category: "임대차",
+    summary: "임차인이 집주인이 바뀌더라도 계약 기간 동안 거주하고 보증금을 돌려받을 때까지 버틸 수 있는 법적 힘입니다.",
+    meaning: "주택임대차보호법상 임차인이 주택의 인도(실제 점유·입주)와 주민등록(전입신고)을 마친 때 그 다음 날 오전 0시부터 제3자(경매 낙찰자, 새 집주인 등)에게 임대차의 효력을 주장할 수 있는 권리입니다.",
+    easyExplanation: "집이 경매로 다른 사람에게 넘어가도 '나는 이미 전입신고하고 살고 있으니 보증금을 다 받기 전에는 못 나간다'고 당당히 주장할 수 있는 방패입니다. 전입신고한 당일이 아니라 다음 날 0시부터 효력이 생긴다는 점이 핵심입니다.",
+    auctionPoint: "대항력 발생 시점(전입신고 익일 0시)이 말소기준권리 접수일보다 빠르면 '선순위 대항력'이 되어, 보증금을 전액 배당받지 못하면 잔여 보증금을 낙찰자가 인수합니다.",
+    example: "3월 10일 입주 및 전입신고를 마쳤다면 대항력은 3월 11일 0시에 발생합니다. 같은 날 3월 10일에 근저당이 설정되었다면 근저당이 먼저 접수되어 선순위가 됩니다.",
+    relatedTerms: ["우선변제권", "말소기준권리", "선순위임차인", "확정일자"],
+  },
+  {
+    term: "우선변제권",
+    category: "임대차",
+    summary: "경매 배당 절차에서 후순위 권리자나 일반 채권자보다 먼저 보증금을 배당받을 수 있는 권리입니다.",
+    meaning: "임차인이 대항요건(점유 + 전입신고)과 임대차계약서상의 확정일자를 모두 갖춘 경우, 경매 또는 공매 시 임차주택의 환가대금에서 후순위 권리자보다 우선하여 보증금을 변제받을 수 있는 권리입니다.",
+    easyExplanation: "경매로 집이 팔린 돈(배당금)을 채권자들에게 나누어 줄 때, 내 순서가 오면 나보다 늦게 들어온 사람들보다 먼저 보증금을 챙겨 받을 수 있는 '순번표'입니다.",
+    auctionPoint: "우선변제권이 있어도 경매에서 배당을 받으려면 반드시 '배당요구종기' 안에 법원에 배당요구를 신청해야 합니다. 배당요구를 안 하면 배당에서 제외됩니다.",
+    example: "전입신고(3.10)와 확정일자(3.10)를 모두 마친 임차인은 대항력 발생일(3.11 0시) 기준으로 배당 순위를 인정받습니다.",
+    relatedTerms: ["대항력", "최우선변제권", "배당요구종기", "확정일자"],
+  },
+  {
+    term: "최우선변제권",
+    category: "임대차",
+    summary: "소액임차인이 다른 담보물권자보다도 가장 먼저 보증금 중 일정 금액을 돌려받을 수 있는 권리입니다.",
+    meaning: "주택임대차보호법이 정한 소액임차인 기준 보증금 이하에 해당하는 임차인이 경매개시결정 등기 전까지 대항요건(점유·전입신고)을 갖추면, 선순위 저당권 등보다도 우선해 일정 금액(최우선변제금)을 배당받는 제도입니다.",
+    easyExplanation: "보증금이 적은 세입자를 보호하기 위해, 은행(근저당)보다도 맨 앞줄에서 최소한의 보증금을 먼저 챙겨주는 특별 보호 장치입니다.",
+    auctionPoint: "소액임차인 여부와 최우선변제 한도는 임차인 전입일이 아니라 '최선순위 담보물권(근저당 등) 설정일' 기준 법령을 따라야 하며, 낙찰가(주택가액)의 1/2 범위 내에서만 배당됩니다.",
+    example: "선순위 근저당 설정 당시 지역 기준 소액임차인에 해당하고 경매개시결정 전에 전입신고했다면 확정일자가 없어도 배당요구 시 일정액을 최우선 배당받습니다.",
+    relatedTerms: ["우선변제권", "대항력", "배당요구종기"],
+  },
+  {
+    term: "배당요구종기",
+    category: "경매절차",
+    summary: "채권자나 임차인이 경매 배당금을 받기 위해 법원에 배당요구서를 제출해야 하는 최종 마감일입니다.",
+    meaning: "민사집행법상 경매개시결정에 따른 압류 효력이 생긴 뒤 집행법원이 정하여 공고하는 날짜로, 배당요구가 필요한 채권자·임차인은 이 날까지 법원에 배당요구를 해야 배당에 참여할 수 있습니다.",
+    easyExplanation: "'경매로 나온 돈을 나눠 받고 싶은 사람은 이 날짜까지 꼭 신청하세요'라고 법원이 정해둔 마감 기한입니다. 이 날짜가 지나면 신청해도 배당을 못 받습니다.",
+    auctionPoint: "대항력 있는 선순위 임차인이 배당요구종기 내에 배당요구를 했는지 여부에 따라, 낙찰자가 보증금을 인수할지 여부가 결정되므로 매각물건명세서의 배당요구종기와 임차인 배당요구일을 반드시 확인해야 합니다.",
+    example: "선순위 임차인이 배당요구종기를 하루 넘겨 배당요구하면 배당받지 못하고, 낙찰자가 보증금을 인수해야 할 수 있습니다.",
+    relatedTerms: ["선순위임차인", "우선변제권", "매각물건명세서"],
+  },
+  {
+    term: "임차권등기명령",
+    category: "임대차",
+    summary: "계약이 끝났는데 보증금을 못 받은 세입자가 이사를 가도 대항력과 우선변제권을 유지시켜 주는 제도입니다.",
+    meaning: "임대차 종료 후 보증금을 반환받지 못한 임차인이 법원의 결정을 받아 등기부에 임차권을 등기하는 절차입니다. 등기가 완료되면 점유를 옮기고 전출하더라도 기존 대항력과 우선변제권이 그대로 유지됩니다.",
+    easyExplanation: "집주인이 보증금을 안 돌려줘서 이사를 가야 할 때, 내 권리(전입·확정일자)가 사라지지 않도록 등기부에 도장을 찍어두고 마음 편히 이사할 수 있게 해주는 장치입니다.",
+    auctionPoint: "임차권등기명령이 등기된 물건은 집주인이 보증금을 주지 못해 분쟁 중이라는 신호이며, 임차권등기자는 별도 배당요구를 하지 않아도 당연히 배당받는 채권자로 취급되는 경우가 많습니다.",
+    example: "보증금 미반환으로 임차권등기를 마친 뒤 이사 간 임차인은 기존 전입일 기준으로 여전히 선순위 대항력을 유지합니다.",
+    relatedTerms: ["대항력", "우선변제권", "선순위임차인"],
+  },
+  {
+    term: "선순위임차인",
+    category: "권리분석",
+    summary: "말소기준권리보다 먼저 대항력을 갖춘 세입자로, 낙찰자의 인수 위험을 판단할 때 가장 중요한 대상입니다.",
+    meaning: "등기부상 말소기준권리보다 앞선 일자에 주택 인도와 전입신고를 마쳐 대항력을 취득한 임차인을 말합니다.",
+    easyExplanation: "경매의 기준선(말소기준권리)보다 먼저 집에서 살고 있던 세입자입니다. 경매로 보증금을 다 못 받으면 새 집주인(낙찰자)에게 보증금을 내놓으라고 요구할 수 있어 꼼꼼히 따져야 합니다.",
+    auctionPoint: "선순위 임차인이 배당요구를 했는지, 했다면 배당순위로 보증금 전액을 배당받을 수 있는지(낙찰가 대비 배당 시뮬레이션) 확인해야 미배당 잔액 인수를 피할 수 있습니다.",
+    example: "보증금 2억 원인 선순위 임차인이 배당요구했으나 선순위 배당 후 1억 5천만 원만 배당받았다면, 나머지 5천만 원은 낙찰자가 떠안아야 합니다.",
+    relatedTerms: ["말소기준권리", "대항력", "인수주의", "배당요구종기"],
+  },
+  {
+    term: "후순위권리",
+    category: "권리분석",
+    summary: "말소기준권리보다 늦게 설정되어 경매 낙찰 시 등기부에서 모두 지워지는(소멸하는) 권리입니다.",
+    meaning: "부동산 등기부상 말소기준권리보다 접수 일자·순위가 뒤처지는 근저당권, 가압류, 가처분, 전세권, 임차권 등을 말합니다.",
+    easyExplanation: "기준선 아래에 줄 서 있는 권리들로, 경매 낙찰자가 잔금을 납부하면 법원이 알아서 등기부에서 깨끗하게 지워주는 권리입니다.",
+    auctionPoint: "후순위 임차인은 대항력이 없어 낙찰자에게 보증금을 요구할 수 없지만, 배당으로 보증금을 다 못 받은 점유자는 명도 저항이 있을 수 있으므로 명도 협상 계획을 세워야 합니다.",
+    example: "1순위 근저당 이후에 설정된 2순위 가압류, 3순위 전세권, 4순위 임차인은 모두 매각으로 말소됩니다.",
+    relatedTerms: ["말소기준권리", "소멸주의", "선순위임차인"],
+  },
+  {
+    term: "인수주의",
+    category: "권리분석",
+    summary: "경매로 낙찰받은 매수인이 부동산 위의 기존 권리나 채무를 지우지 않고 그대로 떠안아야 하는 원칙입니다.",
+    meaning: "부동산 매각 시 매각대금 납부 후에도 소멸하지 않고 매수인(낙찰자)에게 그대로 승계·부담되는 권리 처리 원칙입니다.",
+    easyExplanation: "경매로 물건을 사면서 '기존에 남아있는 권리나 빚까지 내가 같이 떠안고 사야 하는 규칙'입니다. 이 금액을 계산하지 않고 입찰하면 예상보다 훨씬 비싸게 사는 꼴이 됩니다.",
+    auctionPoint: "인수되는 선순위 임차인 보증금, 선순위 가처분, 유치권, 법정지상권 등은 낙찰가 외 추가 비용이므로 입찰가 산정 시 반드시 차감해야 합니다.",
+    example: "인수 보증금이 1억 원인 물건의 시세가 5억 원이라면 입찰 상한가는 추가 비용과 수익을 감안해 4억 원 미만으로 계산해야 합니다.",
+    relatedTerms: ["소멸주의", "말소기준권리", "선순위임차인"],
+  },
+  {
+    term: "소멸주의",
+    category: "권리분석",
+    summary: "경매 낙찰로 매각대금을 내면 해당 부동산의 저당권 등 기존 부담 권리가 소멸되는 원칙입니다.",
+    meaning: "경매에서 매수인이 매각대금을 완납하면 말소기준권리와 그 이후의 후순위 담보물권·압류 등이 모두 소멸하여 깨끗한 소유권을 취득하게 되는 원칙입니다.",
+    easyExplanation: "경매가 끝나면 집 위에 붙어 있던 복잡한 빚과 권리들이 한꺼번에 싹 지워져서 깨끗한 집을 넘겨받는 규칙입니다.",
+    auctionPoint: "금전 채권(근저당, 압류, 가압류, 담보가등기 등)은 원칙적으로 소멸주의 대상이므로 후순위에 아무리 많은 가압류가 붙어 있어도 낙찰 후 말소촉탁으로 정리됩니다.",
+    example: "등기부에 근저당 3건과 가압류 5건이 있더라도 모두 소멸주의에 해당하면 낙찰 후 말소됩니다.",
+    relatedTerms: ["인수주의", "말소기준권리", "후순위권리"],
+  },
+  {
+    term: "유치권",
+    category: "권리분석",
+    summary: "물건에 대해 공사비 등을 받지 못한 채권자가 돈을 받을 때까지 물건을 점유하고 인도를 거절할 수 있는 권리입니다.",
+    meaning: "민법상 타인의 물건 또는 유가증권을 점유한 자가 그 물건에 관하여 생긴 채권(공사대금, 수리비 등)이 변제기에 있는 경우 변제를 받을 때까지 물건을 유치(점유)할 수 있는 법정담보물권입니다.",
+    easyExplanation: "건물을 지어주거나 수리했는데 돈을 못 받은 공사업자가 '밀린 공사비를 줄 때까지 이 건물을 넘겨줄 수 없다'며 현장을 지키고 버틸 수 있는 강력한 권리입니다.",
+    auctionPoint: "유치권은 등기부에 나타나지 않고 경매로도 소멸하지 않아 매수인이 인수합니다. 다만 실제 적법한 점유가 계속되고 있는지, 채권이 해당 부동산과 직접 견련성이 있는지 현장 조사로 진위(허위 유치권 여부)를 가려야 합니다.",
+    example: "신축 빌라 인테리어 업자가 대금을 받지 못해 입주 전부터 출입문을 잠그고 현수막을 걸어 점유를 유지하는 경우 진정 유치권 가능성이 높습니다.",
+    relatedTerms: ["법정지상권", "인수주의", "매각물건명세서"],
+  },
+  {
+    term: "법정지상권",
+    category: "권리분석",
+    summary: "토지와 건물의 소유자가 경매 등으로 달라졌을 때 건물 소유자가 건물을 철거하지 않고 땅을 쓸 수 있는 법적 권리입니다.",
+    meaning: "저당권 설정 당시 동일인 소유였던 토지와 건물이 경매 등의 사유로 소유자가 각각 달라지게 된 경우, 건물의 존속을 위해 법률 규정에 의해 당연히 성립하는 지상권입니다.",
+    easyExplanation: "원래 한 사람 거였던 땅과 건물 중 땅만(또는 건물만) 경매로 팔려 주인이 바뀌었을 때, 건물 주인이 '내 건물 부수지 말고 땅 좀 계속 쓰게 해달라'고 법적으로 보장받는 권리입니다.",
+    auctionPoint: "토지만 낙찰받았는데 건물에 법정지상권이 성립하면 건물을 철거시킬 수 없고 지료(땅 사용료)만 청구할 수 있어 토지 활용이 크게 제한됩니다.",
+    example: "A가 본인 땅 위에 건물을 짓고 토지에만 근저당을 설정했다가 토지가 경매로 B에게 낙찰되면, 건물 소유자 A는 법정지상권을 취득할 수 있습니다.",
+    relatedTerms: ["유치권", "인수주의", "제시외건물"],
+  },
+  {
+    term: "가압류",
+    category: "등기·물권",
+    summary: "채권자가 소송 중 채무자가 재산을 몰래 팔거나 빼돌리지 못하도록 임시로 재산을 묶어두는 보전처분입니다.",
+    meaning: "금전채권이나 금전으로 환산할 수 있는 채권의 집행을 보전하기 위해 미리 채무자의 부동산 등을 처분하지 못하게 동결하는 법원의 결정입니다.",
+    easyExplanation: "빌려준 돈을 받기 위해 소송하는 동안 집주인이 집을 팔고 도망가지 못하도록 등기부에 '임시 자물쇠'를 채워두는 것입니다.",
+    auctionPoint: "가압류는 금전채권이므로 경매에서 말소기준권리가 될 수 있으며 원칙적으로 매각 시 말소됩니다. 단, 전소유자(종전 소유자)의 가압류가 붙은 상태에서 집을 산 현소유자가 경매에 넘겨진 경우 등 특수한 인수 예외는 주의해야 합니다.",
+    example: "A 소유의 아파트에 1순위 가압류 등기 후 다른 채권이 없다면 이 가압류가 말소기준권리가 됩니다.",
+    relatedTerms: ["말소기준권리", "가처분", "소멸주의"],
+  },
+  {
+    term: "가처분",
+    category: "등기·물권",
+    summary: "돈이 아닌 특정 부동산 자체에 대한 권리(소유권 이전 등) 분쟁 중 재산 처분을 막기 위한 보전처분입니다.",
+    meaning: "금전 외의 특정물이나 권리관계에 관한 다툼(매매계약, 소유권 말소 등)에서 본안 판결 전까지 목적물의 현상 변경이나 처분을 금지하는 법원 처분입니다.",
+    easyExplanation: "가압류가 '돈 달라는 자물쇠'라면, 가처분은 '이 집 소유권이 내 거라고 소송 중이니 건드리지 말라는 경고딱지'입니다.",
+    auctionPoint: "말소기준권리보다 앞선 '선순위 가처분'은 경매로 소멸하지 않고 낙찰자가 인수합니다. 가처분권자가 본안 소송에서 승소하면 낙찰자라도 소유권을 잃을 수 있어 매우 위험합니다.",
+    example: "근저당보다 앞서 소유권이전등기청구권 보전 가처분이 등기되어 있다면 가처분권자 승소 시 낙찰자의 소유권이 말소될 수 있습니다.",
+    relatedTerms: ["가압류", "가등기", "인수주의", "말소기준권리"],
+  },
+  {
+    term: "가등기",
+    category: "등기·물권",
+    summary: "장래의 본등기 순위를 미리 확보해 두기 위해 임시로 해두는 예비 등기입니다.",
+    meaning: "부동산 물권 변동을 청구할 권리를 보전하기 위해 하는 예비등기로, 목적에 따라 소유권이전청구권 보전가등기와 채권 담보 목적의 담보가등기로 나뉩니다.",
+    easyExplanation: "나중에 정식 등기(본등기)를 할 때 다른 사람에게 순서가 밀리지 않도록 미리 '자리 맡아두기'를 해놓는 등기입니다.",
+    auctionPoint: "선순위 가등기가 '담보가등기'라면 경매로 배당받고 소멸하지만, 매매예약 등의 '소유권이전청구권 보전가등기'라면 낙찰자가 인수하여 가등기권자가 본등기 시 소유권을 상실할 수 있으므로 구분이 필수입니다.",
+    example: "법원이 가등기권자에게 채권신고 최고를 했을 때 담보권 신고를 하면 담보가등기로 보고 배당 후 말소합니다.",
+    relatedTerms: ["가처분", "인수주의", "말소기준권리"],
+  },
+  {
+    term: "근저당권",
+    category: "등기·물권",
+    summary: "계속적인 거래에서 발생하는 불특정 다수의 채권을 일정 한도(채권최고액)까지 담보하는 저당권입니다.",
+    meaning: "은행 대출 등에서 향후 발생할 이자·연체이자 등을 포함하여 등기부상 정해진 채권최고액 한도 내에서 우선 변제받을 수 있도록 설정하는 담보물권입니다.",
+    easyExplanation: "은행에서 집을 담보로 돈을 빌릴 때 실제 빌린 원금(예: 1억)보다 110~120% 정도 여유를 두고(채권최고액 1.2억) 등기부에 잡는 담보권입니다.",
+    auctionPoint: "경매에서 가장 흔한 말소기준권리이며, 실제 채권액은 채권최고액 이하이므로 배당 계산 시 등기부상 채권최고액과 경매 채권계산서 금액을 함께 살펴야 합니다.",
+    example: "대출 원금이 1억 원이라도 이자·연체 비용을 대비해 채권최고액 1억 2천만 원으로 근저당권이 설정되는 것이 일반적입니다.",
+    relatedTerms: ["말소기준권리", "소멸주의", "우선변제권"],
+  },
+  {
+    term: "전세권",
+    category: "등기·물권",
+    summary: "전세금을 내고 타인의 부동산을 사용·수익하며 등기까지 마쳐 보호받는 물권입니다.",
+    meaning: "전세금을 지급하고 타인의 부동산을 점유하여 그 부동산의 용도에 좇아 사용·수익하며, 전세금 반환 시 후순위 권리자보다 우선변제를 받을 수 있는 등기된 용익·담보물권입니다.",
+    easyExplanation: "일반 전세 계약에 더해 집주인 동의를 얻어 등기부등본에도 이름을 올려두는 권리입니다. 집주인이 전세금을 안 주면 소송 없이도 바로 경매를 신청할 수 있는 힘이 있습니다.",
+    auctionPoint: "선순위 전세권자는 배당요구를 하거나 직접 경매를 신청한 경우에만 배당받고 소멸하며, 배당요구하지 않은 선순위 전세권은 낙찰자가 인수해야 합니다.",
+    example: "1순위 전세권자가 배당요구종기 안에 배당요구를 하지 않았다면 그 전세권은 소멸하지 않고 낙찰자가 전세금을 인수합니다.",
+    relatedTerms: ["말소기준권리", "대항력", "인수주의"],
+  },
+  {
+    term: "당해세",
+    category: "권리분석",
+    summary: "경매 부동산 자체에 부과된 세금으로, 법정기일과 관계없이 선순위 담보권보다 우선 배당되는 조세입니다.",
+    meaning: "경매 목적물인 부동산 자체에 대해 부과된 국세(상속세·증여세·종합부동산세 등)와 지방세(재산세·자동차세 등)로서, 일반 조세와 달리 선순위 근저당보다도 우선 징수되는 특례 조세입니다.",
+    easyExplanation: "집주인이 밀린 세금 중에서도 '바로 이 집 때문에 나온 세금(재산세·종부세 등)'은 은행 근저당보다도 나라가 먼저 가져가는 세금입니다.",
+    auctionPoint: "선순위 근저당보다 당해세가 먼저 배당되면, 뒤에 있는 선순위 임차인 배당금이 줄어들어 낙찰자가 임차인의 미배당 보증금을 인수하게 될 수 있으니 조세 교부청구 내역을 확인해야 합니다.",
+    example: "매각대금 배당 시 종부세(당해세)가 1순위로 먼저 빠지면서 2순위 임차인이 전액 배당받지 못하는 사례가 생길 수 있습니다.",
+    relatedTerms: ["우선변제권", "선순위임차인", "매각물건명세서"],
+  },
+  {
+    term: "매각물건명세서",
+    category: "경매절차",
+    summary: "법원이 경매 물건의 권리관계, 임차인 현황, 인수 조건 등을 정리해 공개하는 가장 중요한 공식 서류입니다.",
+    meaning: "집행법원이 매각기일 1주일 전까지 작성해 비치·공개하는 법정 문서로, 최선순위 설정일자, 임차인의 전입·확정일자·배당요구 여부, 매각으로 소멸되지 않는 권리, 비고란의 특이사항이 기재됩니다.",
+    easyExplanation: "경매 입찰 전에 법원이 '이 집에 어떤 세입자가 살고, 낙찰자가 떠안아야 할 특이사항은 무엇인지' 최종 정리해 보여주는 공식 안내서입니다.",
+    auctionPoint: "입찰 전 가장 마지막까지 변동 사항(비고란 정정, 재작성 여부)을 확인해야 하는 서류이며, 법원 중대 하자로 명세서 기재가 잘못된 경우 매각불허가 사유가 될 수 있습니다.",
+    example: "매각물건명세서의 '등기된 부동산에 관한 권리 또는 가처분으로 매각으로 그 효력이 소멸되지 아니하는 것' 란에 권리가 적혀 있으면 낙찰자 인수 대상입니다.",
+    relatedTerms: ["말소기준권리", "배당요구종기", "인수주의"],
+  },
+  {
+    term: "공유물분할경매",
+    category: "경매절차",
+    summary: "여러 명이 공동 소유한 부동산을 현물로 나누기 어려울 때 판결을 받아 경매에 넘겨 대금을 나누는 형식적 경매입니다.",
+    meaning: "공유자 간 분할 협의가 성립하지 않아 공유물분할청구 소송을 통해 법원이 부동산을 경매(대금분할)로 매각하여 지분 비율대로 매각대금을 분배하도록 명하는 경매 절차입니다.",
+    easyExplanation: "한 부동산을 여러 명이 나눠 갖고 있는데 합의가 안 될 때, 차라리 경매로 다 팔아서 현금으로 지분만큼 나눠 갖기 위해 여는 경매입니다.",
+    auctionPoint: "공유물분할경매는 원칙적으로 소멸주의로 진행되는 경우가 많지만, 일부 지분 위의 담보권·인수 조건이 특별매각조건으로 남는지 문건과 명세서를 면밀히 검토해야 합니다.",
+    example: "A(지분 50%)와 B(지분 50%)가 공유 토지 분할에 합의하지 못해 법원 판결로 토지 전체가 공유물분할경매에 매각됩니다.",
+    relatedTerms: ["소멸주의", "인수주의", "매각물건명세서"],
+  },
+];
+
+function formatGlossaryRow(row) {
+  if (!row) return null;
+  let relatedTerms = [];
+  if (row.related_terms) {
+    try {
+      const parsed = JSON.parse(row.related_terms);
+      if (Array.isArray(parsed)) {
+        relatedTerms = parsed.map((item) => String(item ?? "").trim()).filter(Boolean);
+      }
+    } catch {
+      relatedTerms = [];
+    }
+  }
+  return {
+    id: Number(row.id),
+    term: String(row.term || ""),
+    normalizedTerm: String(row.term_normalized || ""),
+    category: String(row.category || "부동산 경매"),
+    summary: String(row.summary || ""),
+    meaning: String(row.meaning || ""),
+    easyExplanation: String(row.easy_explanation || ""),
+    auctionPoint: String(row.auction_point || ""),
+    example: String(row.example || ""),
+    relatedTerms,
+    source: String(row.source || "seed"),
+    model: row.model ? String(row.model) : null,
+    lookupCount: Number(row.lookup_count ?? 0),
+    createdAt: row.created_at || null,
+    updatedAt: row.updated_at || null,
+  };
+}
+
+export async function seedGlossaryTermsIfEmpty(db) {
+  const countRow = await db.prepare("SELECT COUNT(*) AS cnt FROM glossary_terms").first();
+  if (Number(countRow?.cnt ?? 0) > 0) {
+    return 0;
+  }
+
+  const sql = `
+    INSERT OR IGNORE INTO glossary_terms (
+      term, term_normalized, category, summary, meaning, easy_explanation,
+      auction_point, example, related_terms, source, model, lookup_count
+    ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 'seed', NULL, 0)
+  `;
+
+  const statements = SEED_GLOSSARY_TERMS.map((item) => {
+    const normalized = normalizeGlossaryTermKey(item.term);
+    return db
+      .prepare(sql)
+      .bind(
+        item.term,
+        normalized,
+        item.category || "부동산 경매",
+        item.summary,
+        item.meaning,
+        item.easyExplanation || "",
+        item.auctionPoint || "",
+        item.example || "",
+        JSON.stringify(Array.isArray(item.relatedTerms) ? item.relatedTerms : [])
+      );
+  });
+
+  if (statements.length > 0) {
+    await db.batch(statements);
+  }
+  return statements.length;
+}
+
+export async function getGlossaryTermFromDb(db, rawTerm, { incrementLookup = false } = {}) {
+  await ensureQuestionsSchema(db);
+  const { normalized } = validateGlossaryTermInput(rawTerm);
+
+  const row = await db
+    .prepare(
+      `SELECT id, term, term_normalized, category, summary, meaning, easy_explanation,
+              auction_point, example, related_terms, source, model, lookup_count, created_at, updated_at
+       FROM glossary_terms
+       WHERE term_normalized = ?1
+       LIMIT 1`
+    )
+    .bind(normalized)
+    .first();
+
+  if (!row) {
+    return null;
+  }
+
+  if (incrementLookup) {
+    try {
+      await db
+        .prepare("UPDATE glossary_terms SET lookup_count = lookup_count + 1 WHERE id = ?1")
+        .bind(row.id)
+        .run();
+      row.lookup_count = Number(row.lookup_count ?? 0) + 1;
+    } catch {
+      // ignore lookup counter increment error
+    }
+  }
+
+  return formatGlossaryRow(row);
+}
+
+export async function listGlossaryTermsFromDb(
+  db,
+  { search = "", category = "", source = "", limit = 50, offset = 0 } = {}
+) {
+  await ensureQuestionsSchema(db);
+  const safeLimit = Math.min(200, Math.max(1, Math.trunc(Number(limit) || 50)));
+  const safeOffset = Math.max(0, Math.trunc(Number(offset) || 0));
+
+  const conditions = [];
+  const bindings = [];
+
+  const trimmedSearch = String(search ?? "").trim();
+  if (trimmedSearch) {
+    const pattern = `%${escapeLikePattern(trimmedSearch)}%`;
+    const normalizedPattern = `%${escapeLikePattern(normalizeGlossaryTermKey(trimmedSearch))}%`;
+    bindings.push(pattern);
+    const p1 = `?${bindings.length}`;
+    bindings.push(normalizedPattern);
+    const p2 = `?${bindings.length}`;
+    conditions.push(
+      `(LOWER(term) LIKE LOWER(${p1}) ESCAPE '\\' OR term_normalized LIKE ${p2} ESCAPE '\\' OR LOWER(summary) LIKE LOWER(${p1}) ESCAPE '\\' OR LOWER(meaning) LIKE LOWER(${p1}) ESCAPE '\\' OR LOWER(easy_explanation) LIKE LOWER(${p1}) ESCAPE '\\')`
+    );
+  }
+
+  const trimmedCategory = String(category ?? "").trim();
+  if (trimmedCategory && trimmedCategory.toLowerCase() !== "all") {
+    bindings.push(trimmedCategory);
+    conditions.push(`LOWER(category) = LOWER(?${bindings.length})`);
+  }
+
+  const trimmedSource = String(source ?? "").trim().toLowerCase();
+  if (trimmedSource && trimmedSource !== "all") {
+    bindings.push(trimmedSource);
+    conditions.push(`LOWER(source) = LOWER(?${bindings.length})`);
+  }
+
+  const whereClause = conditions.length > 0 ? `WHERE ${conditions.join(" AND ")}` : "";
+
+  const countRow = await (bindings.length > 0
+    ? db.prepare(`SELECT COUNT(*) AS cnt FROM glossary_terms ${whereClause}`).bind(...bindings).first()
+    : db.prepare(`SELECT COUNT(*) AS cnt FROM glossary_terms ${whereClause}`).first());
+  const total = Number(countRow?.cnt ?? 0);
+
+  const listBindings = [...bindings, safeLimit, safeOffset];
+  const limitParam = `?${bindings.length + 1}`;
+  const offsetParam = `?${bindings.length + 2}`;
+
+  const listRes = await db
+    .prepare(
+      `SELECT id, term, term_normalized, category, summary, meaning, easy_explanation,
+              auction_point, example, related_terms, source, model, lookup_count, created_at, updated_at
+       FROM glossary_terms
+       ${whereClause}
+       ORDER BY lookup_count DESC, id ASC
+       LIMIT ${limitParam} OFFSET ${offsetParam}`
+    )
+    .bind(...listBindings)
+    .all();
+
+  return {
+    total,
+    limit: safeLimit,
+    offset: safeOffset,
+    items: (listRes?.results || []).map(formatGlossaryRow),
+  };
+}
+
+export async function upsertGlossaryTermToDb(db, data) {
+  await ensureQuestionsSchema(db);
+  const { term, normalized } = validateGlossaryTermInput(data?.term);
+
+  const category = String(data?.category ?? "부동산 경매").trim().slice(0, 60) || "부동산 경매";
+  const summary = String(data?.summary ?? "").trim();
+  const meaning = String(data?.meaning ?? "").trim();
+  const easyExplanation = String(data?.easyExplanation ?? data?.easy_explanation ?? "").trim();
+  const auctionPoint = String(data?.auctionPoint ?? data?.auction_point ?? "").trim();
+  const example = String(data?.example ?? "").trim();
+  const source = String(data?.source ?? "ai").trim().toLowerCase() || "ai";
+  const model = data?.model ? String(data.model).trim().slice(0, 100) : null;
+  const relatedTerms = Array.isArray(data?.relatedTerms ?? data?.related_terms)
+    ? (data.relatedTerms ?? data.related_terms)
+        .map((item) => String(item ?? "").trim())
+        .filter(Boolean)
+        .slice(0, 8)
+    : [];
+  const incrementLookup = data?.incrementLookup !== false;
+
+  if (!summary || !meaning) {
+    const err = new Error("용어 요약(summary)과 의미(meaning)가 필요합니다.");
+    err.status = 400;
+    throw err;
+  }
+
+  await db
+    .prepare(
+      `INSERT INTO glossary_terms (
+         term, term_normalized, category, summary, meaning, easy_explanation,
+         auction_point, example, related_terms, source, model, lookup_count, created_at, updated_at
+       ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, datetime('now'), datetime('now'))
+       ON CONFLICT(term_normalized) DO UPDATE SET
+         term = excluded.term,
+         category = excluded.category,
+         summary = excluded.summary,
+         meaning = excluded.meaning,
+         easy_explanation = excluded.easy_explanation,
+         auction_point = excluded.auction_point,
+         example = excluded.example,
+         related_terms = excluded.related_terms,
+         source = excluded.source,
+         model = excluded.model,
+         lookup_count = CASE
+           WHEN ?13 = 1 THEN glossary_terms.lookup_count + 1
+           ELSE glossary_terms.lookup_count
+         END,
+         updated_at = datetime('now')`
+    )
+    .bind(
+      term,
+      normalized,
+      category,
+      summary,
+      meaning,
+      easyExplanation,
+      auctionPoint,
+      example,
+      JSON.stringify(relatedTerms),
+      source,
+      model,
+      incrementLookup ? 1 : 0,
+      incrementLookup ? 1 : 0
+    )
+    .run();
+
+  return getGlossaryTermFromDb(db, term, { incrementLookup: false });
+}
+
+export async function deleteGlossaryTermFromDb(db, rawTerm) {
+  await ensureQuestionsSchema(db);
+  const { term, normalized } = validateGlossaryTermInput(rawTerm);
+  const res = await db
+    .prepare("DELETE FROM glossary_terms WHERE term_normalized = ?1")
+    .bind(normalized)
+    .run();
+  return {
+    term,
+    normalizedTerm: normalized,
+    deleted: Number(res?.meta?.changes ?? 0) > 0,
+    deletedCount: Number(res?.meta?.changes ?? 0),
+  };
+}
+
 
 
 
