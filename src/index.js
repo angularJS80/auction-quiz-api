@@ -48,6 +48,7 @@ import {
   recordCommentRankPointsInDb,
   recordRankActivityInDb,
   resetUserActivityInDb,
+  resetUserSubmissionsInDb,
   selectQuestionsForRankTier,
   syncUserProfileAndResolveNicknameInDb,
   updateQuestionInDb,
@@ -2836,6 +2837,91 @@ export default {
             detail: err instanceof Error ? err.message : String(err),
           },
           500
+        );
+      }
+    }
+
+    if (
+      url.pathname === "/api/submissions/reset" &&
+      (request.method === "POST" || request.method === "DELETE")
+    ) {
+      try {
+        const auth = await resolveRequestAuth(request, env);
+        if (auth.error) {
+          return jsonResponse({ ok: false, error: auth.error }, 401);
+        }
+        if (!env.DB) {
+          return jsonResponse({ ok: false, error: "D1 바인딩(DB)이 연결되어 있지 않습니다." }, 500);
+        }
+
+        let body = {};
+        const rawText = await request.text();
+        if (rawText.trim()) {
+          try {
+            const parsed = JSON.parse(rawText);
+            if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+              return jsonResponse({ ok: false, error: "JSON 객체 형식의 요청 본문이 필요합니다." }, 400);
+            }
+            body = parsed;
+          } catch {
+            return jsonResponse({ ok: false, error: "요청 본문이 올바른 JSON 형식이 아닙니다." }, 400);
+          }
+        }
+
+        const queryDay = url.searchParams.get("day") ?? url.searchParams.get("quizDay") ?? url.searchParams.get("quiz_day");
+        const queryIdsRaw = url.searchParams.get("questionIds") ?? url.searchParams.get("question_ids") ?? "";
+        const queryQuestionIds = queryIdsRaw
+          ? queryIdsRaw.split(",").map((id) => id.trim()).filter(Boolean)
+          : [];
+        const queryUserKey = (url.searchParams.get("userKey") ?? url.searchParams.get("user_key") ?? "").trim();
+
+        const rawQuizDay = body.day ?? body.quizDay ?? body.quiz_day ?? queryDay;
+        const bodyRawIds = body.questionIds ?? body.question_ids ?? body.ids ?? (body.questionId ?? body.question_id ? [body.questionId ?? body.question_id] : undefined);
+        const questionIds = Array.isArray(bodyRawIds)
+          ? bodyRawIds
+          : bodyRawIds !== undefined
+            ? [bodyRawIds]
+            : queryQuestionIds;
+
+        const userKey = extractUserKey(
+          request,
+          { ...body, userKey: body.userKey ?? body.user_key ?? queryUserKey },
+          "",
+          auth
+        );
+        if (!userKey) {
+          return jsonResponse(
+            { ok: false, error: "userKey(또는 로그인 토큰) 값이 필요합니다." },
+            400
+          );
+        }
+
+        const result = await resetUserSubmissionsInDb(env.DB, userKey, {
+          questionIds,
+          quizDay: rawQuizDay,
+        });
+
+        return jsonResponse({
+          ok: true,
+          reset: true,
+          userKey: result.userKey,
+          ...(result.day !== null ? { day: result.day } : {}),
+          deletedCount: result.deletedCount,
+          questionIds: result.questionIds,
+          message: "제출한 답안이 초기화되었습니다. 문제를 다시 풀 수 있습니다.",
+        });
+      } catch (err) {
+        const status =
+          err && typeof err === "object" && typeof err.status === "number" ? err.status : 500;
+        return jsonResponse(
+          {
+            ok: false,
+            error: status !== 500 ? err.message : "제출 답안 초기화 중 오류가 발생했습니다.",
+            ...(status === 500
+              ? { detail: err instanceof Error ? err.message : String(err) }
+              : {}),
+          },
+          status
         );
       }
     }

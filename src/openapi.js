@@ -4,9 +4,19 @@
  * so both `/openapi.json` and `/docs` stay in sync for frontend developers.
  */
 
-export const API_VERSION = "1.33.0";
+export const API_VERSION = "1.34.0";
 
 export const API_CHANGELOG = [
+  {
+    version: "1.34.0",
+    date: "2026-12-22",
+    summary: "다시 풀기 시 본인 제출 답안 초기화 API(POST/DELETE /api/submissions/reset) 추가",
+    changes: [
+      "POST 및 DELETE /api/submissions/reset 엔드포인트 추가 (day 일차 전체 또는 특정 questionIds 목록에 대해 본인이 제출한 정답·오답 기록을 초기화)",
+      "초기화 후 GET /api/db/questions?day=N 호출 시 isSubmitted: false 상태로 다시 풀기 가능 (랭크·포인트·댓글·즐겨찾기는 유지)",
+      "Bearer JWT 인증 시 토큰의 sub 기준으로만 본인 기록을 삭제하도록 소유권 검증 적용",
+    ],
+  },
   {
     version: "1.33.0",
     date: "2026-12-21",
@@ -836,6 +846,92 @@ export function getOpenApiSpec(serverOrigin = "") {
               },
             },
             400: { description: "요청 본문 또는 문항 ID 목록 오류" },
+            401: { description: "인증 오류" },
+          },
+        },
+      },
+      "/api/submissions/reset": {
+        post: {
+          tags: ["User"],
+          operationId: "resetOwnSubmissions",
+          summary: "다시 풀기를 위한 본인 제출 답안 초기화",
+          description:
+            "사용자가 화면에서 '다시 풀기'를 선택했을 때 본인이 제출했던 답안 기록(`submissions`)을 초기화합니다. `day`(1~365)를 지정하면 해당 일차의 제출 기록 전체를, `questionIds`를 지정하면 해당 문항들의 제출 기록(정답·오답 모두)을 삭제하며, 둘 다 전달하면 해당 일차의 지정 문항만 삭제합니다. 랭크·점수·댓글·즐겨찾기 데이터는 유지됩니다. `DELETE` 메서드 및 쿼리 파라미터(`?day=1&questionIds=q_1,q_2`)도 동일하게 지원합니다.",
+          requestBody: {
+            required: false,
+            content: {
+              "application/json": {
+                schema: {
+                  type: "object",
+                  properties: {
+                    day: {
+                      type: "integer",
+                      minimum: 1,
+                      maximum: 365,
+                      description: "초기화할 퀴즈 일차 (별칭: quizDay, quiz_day)",
+                      example: 1,
+                    },
+                    questionIds: {
+                      type: "array",
+                      items: { type: "string" },
+                      maxItems: 200,
+                      description: "초기화할 문항 ID 목록 (최대 200개, 단건 questionId 별칭 지원)",
+                      example: ["q_1", "q_2"],
+                    },
+                    userKey: {
+                      type: "string",
+                      description: "비로그인 사용자 식별 키 (Bearer JWT 전달 시 토큰 sub 우선 사용, 타인 기록 삭제 불가)",
+                    },
+                  },
+                },
+                examples: {
+                  resetByDay: {
+                    summary: "특정 일차 전체 다시 풀기",
+                    value: { day: 1 },
+                  },
+                  resetByQuestions: {
+                    summary: "특정 문항만 다시 풀기",
+                    value: { day: 1, questionIds: ["q_1", "q_2"] },
+                  },
+                },
+              },
+            },
+          },
+          responses: {
+            200: {
+              description: "본인 제출 답안 초기화 성공",
+              content: {
+                "application/json": {
+                  example: {
+                    ok: true,
+                    reset: true,
+                    userKey: "ee449ea3-1621-440e-b9df-05f8a213ef02",
+                    day: 1,
+                    deletedCount: 5,
+                    questionIds: ["q_1", "q_2", "q_3", "q_4", "q_5"],
+                    message: "제출한 답안이 초기화되었습니다. 문제를 다시 풀 수 있습니다.",
+                  },
+                },
+              },
+            },
+            400: {
+              description: "day/questionIds 모두 누락되었거나 유효하지 않은 파라미터",
+              content: { "application/json": { schema: { $ref: "#/components/schemas/ErrorResponse" } } },
+            },
+            401: {
+              description: "유효하지 않은 인증 토큰",
+              content: { "application/json": { schema: { $ref: "#/components/schemas/ErrorResponse" } } },
+            },
+          },
+        },
+        delete: {
+          tags: ["User"],
+          operationId: "deleteResetOwnSubmissions",
+          summary: "다시 풀기를 위한 본인 제출 답안 초기화 (POST와 동일)",
+          description: "`POST /api/submissions/reset` 와 동일하게 동작합니다. 요청 본문 또는 쿼리 파라미터(`?day=1&questionIds=q_1,q_2`)로 전달할 수 있습니다.",
+          responses: {
+            200: { description: "본인 제출 답안 초기화 성공" },
+            400: { description: "요청 파라미터 오류" },
             401: { description: "인증 오류" },
           },
         },

@@ -2343,6 +2343,99 @@ export async function deleteWrongSubmissionsForQuestionsFromDb(db, userKey, ques
   return { deletedCount, questionIds: normalizedIds };
 }
 
+export async function resetUserSubmissionsInDb(
+  db,
+  userKey,
+  { questionIds = [], quizDay = null } = {}
+) {
+  await ensureQuestionsSchema(db);
+  const trimmedUser = String(userKey ?? "").trim();
+  if (!trimmedUser) {
+    const err = new Error("userKey(또는 로그인 토큰) 값이 필요합니다.");
+    err.status = 400;
+    throw err;
+  }
+
+  const normalizedIds = [
+    ...new Set(
+      (Array.isArray(questionIds) ? questionIds : questionIds ? [questionIds] : [])
+        .map((id) => String(id ?? "").trim())
+        .filter(Boolean)
+    ),
+  ];
+
+  if (normalizedIds.length > 200) {
+    const err = new Error("한 번에 초기화할 수 있는 문항은 최대 200개입니다.");
+    err.status = 400;
+    throw err;
+  }
+
+  let parsedDay = null;
+  if (quizDay !== null && quizDay !== undefined && String(quizDay).trim() !== "") {
+    const num = Number(quizDay);
+    if (!Number.isInteger(num) || num < 1 || num > 365) {
+      const err = new Error("day는 1 이상 365 이하의 정수여야 합니다.");
+      err.status = 400;
+      throw err;
+    }
+    parsedDay = num;
+  }
+
+  if (parsedDay === null && normalizedIds.length === 0) {
+    const err = new Error("초기화할 day(1~365) 또는 questionIds 목록이 필요합니다.");
+    err.status = 400;
+    throw err;
+  }
+
+  let deletedCount = 0;
+  let resetQuestionIds = [];
+
+  if (parsedDay !== null && normalizedIds.length === 0) {
+    const rowsRes = await db
+      .prepare(
+        "SELECT DISTINCT question_id FROM submissions WHERE user_key = ?1 AND quiz_day = ?2"
+      )
+      .bind(trimmedUser, parsedDay)
+      .all();
+    resetQuestionIds = (rowsRes?.results || [])
+      .map((r) => String(r.question_id ?? "").trim())
+      .filter(Boolean);
+
+    const delRes = await db
+      .prepare("DELETE FROM submissions WHERE user_key = ?1 AND quiz_day = ?2")
+      .bind(trimmedUser, parsedDay)
+      .run();
+    deletedCount = Number(delRes?.meta?.changes ?? 0);
+  } else if (parsedDay !== null && normalizedIds.length > 0) {
+    for (const questionId of normalizedIds) {
+      const delRes = await db
+        .prepare(
+          "DELETE FROM submissions WHERE user_key = ?1 AND quiz_day = ?2 AND question_id = ?3"
+        )
+        .bind(trimmedUser, parsedDay, questionId)
+        .run();
+      deletedCount += Number(delRes?.meta?.changes ?? 0);
+    }
+    resetQuestionIds = normalizedIds;
+  } else {
+    for (const questionId of normalizedIds) {
+      const delRes = await db
+        .prepare("DELETE FROM submissions WHERE user_key = ?1 AND question_id = ?2")
+        .bind(trimmedUser, questionId)
+        .run();
+      deletedCount += Number(delRes?.meta?.changes ?? 0);
+    }
+    resetQuestionIds = normalizedIds;
+  }
+
+  return {
+    userKey: trimmedUser,
+    day: parsedDay,
+    deletedCount,
+    questionIds: resetQuestionIds,
+  };
+}
+
 export async function resetUserActivityInDb(db, userKey) {
   await ensureQuestionsSchema(db);
   const trimmedUser = String(userKey ?? "").trim();
