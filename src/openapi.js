@@ -4,9 +4,19 @@
  * so both `/openapi.json` and `/docs` stay in sync for frontend developers.
  */
 
-export const API_VERSION = "1.38.0";
+export const API_VERSION = "1.39.0";
 
 export const API_CHANGELOG = [
+  {
+    version: "1.39.0",
+    date: "2026-12-22",
+    summary: "용어 수집·해설 AI 자동화 스케줄러 설정 및 즉시 실행 API(/api/admin/glossary/auto-config) 추가",
+    changes: [
+      "glossary_auto_config 테이블 및 Cron Trigger(scheduled) 독립 작업 추가 (문제 자동 출제 및 학습 정보 자동 업데이트와 동일한 ON/OFF, 주기 분/시간, 회당 처리 개수 batchSize/count, AI 모델 설정 구조)",
+      "GET / PUT / PATCH / POST /api/admin/glossary/auto-config (별칭 /api/admin/questions/glossary-auto-config) 엔드포인트 추가: 전체/누락/완료 용어 통계(stats)와 사용 가능한 모델 목록(availableModels) 반환 및 runImmediately 지원",
+      "POST /api/admin/glossary/auto-config/run-now (별칭 /api/admin/questions/glossary-auto-config/run-now) 추가: 문항 용어 추출 후 설명이 비어 있는 term_only 용어에 대해 AI 해설을 일괄 생성·저장",
+    ],
+  },
   {
     version: "1.38.0",
     date: "2026-12-22",
@@ -3133,6 +3143,141 @@ export function getOpenApiSpec(serverOrigin = "") {
           },
           responses: {
             200: { description: "즉시 실행 완료 (누락 문항이 없으면 generatedCount: 0 반환)" },
+            401: {
+              description: "관리자 인증 실패",
+              content: { "application/json": { schema: { $ref: "#/components/schemas/ErrorResponse" } } },
+            },
+            500: {
+              description: "Gemini API 키 미설정 또는 호출 오류",
+              content: { "application/json": { schema: { $ref: "#/components/schemas/ErrorResponse" } } },
+            },
+          },
+        },
+      },
+      "/api/admin/glossary/auto-config": {
+        get: {
+          tags: ["Admin"],
+          operationId: "getGlossaryAutoConfig",
+          summary: "[관리자] 용어 수집·해설 AI 자동화 스케줄러 설정 및 현황 조회",
+          description:
+            "자동 문제 출제(`/api/admin/questions/ai-auto-config`) 및 학습 정보 자동 업데이트(`/api/admin/questions/study-info-auto-config`)와 동일한 형태로 용어 수집 자동화 ON/OFF, 실행 주기(분/시간), 회당 처리 용어 수(`batchSize`/`count`), 문항 자동 스캔 여부(`extractFromQuestions`), AI 모델(`model`), 최근/다음 실행 시각, 그리고 전체·누락·완료 통계(`stats`)를 조회합니다. (`/api/admin/questions/glossary-auto-config` 별칭도 동일 지원, 관리자 인증 필요)",
+          responses: {
+            200: {
+              description: "용어 수집 자동화 설정 조회 성공",
+              content: {
+                "application/json": {
+                  example: {
+                    ok: true,
+                    dataSource: "db",
+                    cronSchedule: "* * * * *",
+                    config: {
+                      enabled: true,
+                      model: "gemini-3.5-flash-lite",
+                      intervalMinutes: 15,
+                      intervalHours: 1,
+                      batchSize: 5,
+                      count: 5,
+                      extractFromQuestions: true,
+                      lastRunAt: "2026-12-22T05:00:00.000Z",
+                      nextRunAt: "2026-12-22T05:15:00.000Z",
+                      lastStatus: "success",
+                      lastExtractedCount: 12,
+                      lastUpdatedCount: 5,
+                      lastError: null,
+                      updatedBy: "ee449ea3-1621-440e-b9df-05f8a213ef02",
+                      updatedAt: "2026-12-22 05:00:00",
+                    },
+                    stats: {
+                      totalTerms: 120,
+                      missingCount: 45,
+                      filledCount: 75,
+                      readyCount: 75,
+                      termOnlyCount: 45,
+                      totalQuestions: 1541,
+                    },
+                  },
+                },
+              },
+            },
+            401: {
+              description: "관리자 인증 실패",
+              content: { "application/json": { schema: { $ref: "#/components/schemas/ErrorResponse" } } },
+            },
+          },
+        },
+        put: {
+          tags: ["Admin"],
+          operationId: "updateGlossaryAutoConfig",
+          summary: "[관리자] 용어 수집·해설 AI 자동화 스케줄러 설정 변경",
+          description:
+            "용어 수집 자동화 ON/OFF(`enabled`), 실행 주기(`intervalMinutes` 1~10080분 또는 `intervalHours` 1~168시간), 회당 처리 용어 수(`batchSize` 또는 `count`, 1~20), 문항 용어 추출 병행 여부(`extractFromQuestions`), AI 모델(`model`)을 저장합니다. `PATCH` 또는 `POST`도 동일하게 지원하며, `runImmediately: true`를 전달하면 저장과 동시에 즉시 1회 실행합니다.",
+          requestBody: {
+            required: true,
+            content: {
+              "application/json": {
+                schema: {
+                  type: "object",
+                  properties: {
+                    enabled: { type: "boolean", description: "자동화 ON(true) / OFF(false)", example: true },
+                    model: { type: "string", default: "gemini-3.5-flash-lite", description: "사용할 Gemini AI 모델", example: "gemini-3.5-flash-lite" },
+                    intervalMinutes: { type: "integer", minimum: 1, maximum: 10080, description: "실행 주기 (분 단위, 1~10080)", example: 15 },
+                    intervalHours: { type: "integer", minimum: 1, maximum: 168, description: "실행 주기 (시간 단위, 선택적 호환)", example: 1 },
+                    batchSize: { type: "integer", minimum: 1, maximum: 20, default: 5, description: "회당 AI 해설을 생성할 누락 용어 수 (1~20)", example: 5 },
+                    count: { type: "integer", minimum: 1, maximum: 20, description: "batchSize 별칭", example: 5 },
+                    extractFromQuestions: { type: "boolean", default: true, description: "실행 시 등록된 문항에서 신규 용어명 추출 선등록 병행 여부" },
+                    runImmediately: { type: "boolean", default: false, description: "true 전달 시 저장과 동시에 즉시 1회 실행" },
+                  },
+                },
+              },
+            },
+          },
+          responses: {
+            200: { description: "용어 수집 자동화 설정 저장 성공" },
+            400: {
+              description: "유효하지 않은 설정 값",
+              content: { "application/json": { schema: { $ref: "#/components/schemas/ErrorResponse" } } },
+            },
+            401: {
+              description: "관리자 인증 실패",
+              content: { "application/json": { schema: { $ref: "#/components/schemas/ErrorResponse" } } },
+            },
+          },
+        },
+        patch: {
+          tags: ["Admin"],
+          operationId: "patchGlossaryAutoConfig",
+          summary: "[관리자] 용어 수집 자동화 설정 부분 수정 (PUT과 동일)",
+          description: "`PUT /api/admin/glossary/auto-config` 와 동일하게 동작합니다.",
+          responses: {
+            200: { description: "용어 수집 자동화 설정 저장 성공" },
+          },
+        },
+      },
+      "/api/admin/glossary/auto-config/run-now": {
+        post: {
+          tags: ["Admin"],
+          operationId: "runGlossaryAutoCollectionNow",
+          summary: "[관리자] 저장된 용어 수집 자동화 설정으로 즉시 1회 실행",
+          description:
+            "저장된 `glossary_auto_config` 설정(model, batchSize, extractFromQuestions)으로 문항 내 누락 용어명을 추출해 선등록하고, 설명이 비어 있는(`term_only`) 용어에 대해 즉시 Gemini AI 해설을 생성·저장한 뒤 실행 이력과 통계(`stats`)를 반환합니다. (`/api/admin/questions/glossary-auto-config/run-now` 별칭 동일 지원)",
+          requestBody: {
+            required: false,
+            content: {
+              "application/json": {
+                schema: {
+                  type: "object",
+                  properties: {
+                    model: { type: "string", description: "이번 실행에만 1회 적용할 Gemini AI 모델", example: "gemini-3.5-flash-lite" },
+                    batchSize: { type: "integer", minimum: 1, maximum: 20, description: "이번 실행에만 1회 적용할 용어 수 (1~20)", example: 5 },
+                    count: { type: "integer", minimum: 1, maximum: 20, description: "batchSize 별칭", example: 5 },
+                    extractFromQuestions: { type: "boolean", description: "이번 실행에서 문항 용어 추출 병행 여부" },
+                  },
+                },
+              },
+            },
+          },
+          responses: {
+            200: { description: "즉시 실행 완료 (누락 용어가 없으면 generatedCount: 0 반환)" },
             401: {
               description: "관리자 인증 실패",
               content: { "application/json": { schema: { $ref: "#/components/schemas/ErrorResponse" } } },

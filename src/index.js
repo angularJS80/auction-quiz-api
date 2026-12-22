@@ -22,6 +22,7 @@ import {
   insertQuestionToDb,
   normalizeAiModel,
   normalizeCategoryValue,
+  normalizeGlossaryTermKey,
   recordAiAutoRunResultInDb,
   recordStudyInfoAutoRunResultInDb,
   resetQuestionsInDb,
@@ -47,7 +48,10 @@ import {
   extractAndRegisterGlossaryTermsFromAllQuestionsInDb,
   extractGlossaryTermsFromQuestion,
   getFcmTopicByCode,
+  getGlossaryAutoConfigFromDb,
+  getGlossaryAutoStatsFromDb,
   getGlossaryTermFromDb,
+  getGlossaryTermsMissingDescriptionFromDb,
   getRankLeaderboardFromDb,
   getUserFavoritesFromDb,
   getUserNotificationSettingsFromDb,
@@ -58,12 +62,15 @@ import {
   incrementGlossaryLookupCountInDb,
   listGlossaryTermsFromDb,
   recordCommentRankPointsInDb,
+  recordGlossaryAutoRunResultInDb,
   recordRankActivityInDb,
   registerGlossaryTermNamesInDb,
   resetUserActivityInDb,
   resetUserSubmissionsInDb,
   selectQuestionsForRankTier,
   syncUserProfileAndResolveNicknameInDb,
+  tryAcquireGlossaryAutoRunLock,
+  updateGlossaryAutoConfigInDb,
   updateQuestionInDb,
   updateUserNicknameInDb,
   upsertGlossaryTermToDb,
@@ -493,6 +500,52 @@ function validateUpdateQuestionBody(body) {
   return { data: patch };
 }
 
+async function callGeminiWithRetryAndFallback(aiCallFn, primaryModel, fallbackModel = DEFAULT_AI_MODEL, maxRetries = 2) {
+  const modelsToTry = [normalizeAiModel(primaryModel, DEFAULT_AI_MODEL)];
+  const normFallback = normalizeAiModel(fallbackModel, DEFAULT_AI_MODEL);
+  if (normFallback && !modelsToTry.includes(normFallback)) {
+    modelsToTry.push(normFallback);
+  }
+  if (!modelsToTry.includes(DEFAULT_AI_MODEL)) {
+    modelsToTry.push(DEFAULT_AI_MODEL);
+  }
+
+  let lastErr;
+  for (let mIdx = 0; mIdx < modelsToTry.length; mIdx++) {
+    const currentModel = modelsToTry[mIdx];
+    for (let attempt = 0; attempt <= maxRetries; attempt++) {
+      try {
+        return await aiCallFn(currentModel);
+      } catch (err) {
+        lastErr = err;
+        const msg = err instanceof Error ? err.message : String(err);
+        const status = err && typeof err === "object" && typeof err.status === "number" ? err.status : 0;
+        const isTransient =
+          status === 524 ||
+          status === 502 ||
+          status === 503 ||
+          status === 504 ||
+          status === 429 ||
+          msg.includes("524") ||
+          msg.includes("502") ||
+          msg.includes("503") ||
+          msg.includes("504") ||
+          msg.includes("timeout") ||
+          msg.includes("ETIMEDOUT") ||
+          msg.includes("ECONNRESET");
+
+        if (!isTransient && attempt >= maxRetries) {
+          throw err;
+        }
+        if (attempt < maxRetries) {
+          await new Promise((resolve) => setTimeout(resolve, 1500 * (attempt + 1)));
+        }
+      }
+    }
+  }
+  throw lastErr;
+}
+
 async function generateAiQuestionsWithGemini(
   db,
   env,
@@ -543,42 +596,48 @@ ${optionalLevel ? `요청된 난이도: ${optionalLevel}` : ""}
 
   let interaction;
   try {
-    interaction = await ai.interactions.create({
-      model: targetModel,
-      input: prompt,
-      system_instruction:
-        "당신은 대한민국 부동산 경매 권리분석 및 주택임대차보호법 전문 출제위원입니다. 기존 문제와 중복되지 않는 정확한 4지선다형 경매 퀴즈를 지정된 JSON 배열 스키마로만 응답하세요.",
-      store: false,
-      response_format: {
-        type: "text",
-        mime_type: "application/json",
-        schema: {
-          type: "array",
-          items: {
-            type: "object",
-            properties: {
-              topic: { type: "string", description: "주제명 (예: 선순위 임차인 · 대항력)" },
-              level: { type: "string", description: "난이도 (하, 중, 상 중 하나)" },
-              q: { type: "string", description: "문제 본문 내용" },
-              options: {
-                type: "array",
-                items: { type: "string" },
-                description: "보기 4개 문자열 배열",
-              },
-              answer: { type: "integer", description: "정답 인덱스 (0 이상 3 이하의 정수)" },
-              explain: { type: "string", description: "정답 상세 해설" },
-              studyInfo: { type: "string", description: "문제를 풀기 위한 핵심 학습하기 정보 (요약 가이드)" },
-              terms: {
-                type: "array",
-                items: { type: "string" },
-                description: "문제·해설·학습정보에 등장하는 핵심 경매·법률 용어명 목록",
+    interaction = await callGeminiWithRetryAndFallback(
+      async (modelToUse) => {
+        return await ai.interactions.create({
+          model: modelToUse,
+          input: prompt,
+          system_instruction:
+            "당신은 대한민국 부동산 경매 권리분석 및 주택임대차보호법 전문 출제위원입니다. 기존 문제와 중복되지 않는 정확한 4지선다형 경매 퀴즈를 지정된 JSON 배열 스키마로만 응답하세요.",
+          store: false,
+          response_format: {
+            type: "text",
+            mime_type: "application/json",
+            schema: {
+              type: "array",
+              items: {
+                type: "object",
+                properties: {
+                  topic: { type: "string", description: "주제명 (예: 선순위 임차인 · 대항력)" },
+                  level: { type: "string", description: "난이도 (하, 중, 상 중 하나)" },
+                  q: { type: "string", description: "문제 본문 내용" },
+                  options: {
+                    type: "array",
+                    items: { type: "string" },
+                    description: "보기 4개 문자열 배열",
+                  },
+                  answer: { type: "integer", description: "정답 인덱스 (0 이상 3 이하의 정수)" },
+                  explain: { type: "string", description: "정답 상세 해설" },
+                  studyInfo: { type: "string", description: "문제를 풀기 위한 핵심 학습하기 정보 (요약 가이드)" },
+                  terms: {
+                    type: "array",
+                    items: { type: "string" },
+                    description: "문제·해설·학습정보에 등장하는 핵심 경매·법률 용어명 목록",
+                  },
+                },
+                required: ["topic", "level", "q", "options", "answer", "explain", "studyInfo"],
               },
             },
-            required: ["topic", "level", "q", "options", "answer", "explain", "studyInfo"],
           },
-        },
+        });
       },
-    });
+      targetModel,
+      DEFAULT_AI_MODEL
+    );
   } catch (apiErr) {
     const err = new Error(`Gemini API 호출 실패: ${apiErr instanceof Error ? apiErr.message : String(apiErr)}`);
     if (apiErr && typeof apiErr === "object" && typeof apiErr.status === "number") {
@@ -773,36 +832,42 @@ ${questionsBlock}`;
 
   let interaction;
   try {
-    interaction = await ai.interactions.create({
-      model: targetModel,
-      input: prompt,
-      system_instruction:
-        "당신은 대한민국 부동산 경매 권리분석 전문 강사입니다. 학습자가 퀴즈를 풀기 전 카드 화면에서 핵심 개념을 빠르게 학습할 수 있도록 정확한 학습 요약(studyInfo)을 지정된 JSON 배열 스키마로만 응답하세요. 정답 번호를 직접 노출하지 마세요.",
-      store: false,
-      response_format: {
-        type: "text",
-        mime_type: "application/json",
-        schema: {
-          type: "array",
-          items: {
-            type: "object",
-            properties: {
-              id: { type: "string", description: "원본 문항 ID" },
-              studyInfo: {
-                type: "string",
-                description: "문제를 풀기 전 카드 화면에 표시할 핵심 학습하기 정보 (정답 번호 스포일러 금지)",
-              },
-              terms: {
-                type: "array",
-                items: { type: "string" },
-                description: "문항 및 학습 정보에 등장하는 핵심 경매·법률 용어명 목록 (설명 없이 용어명만)",
+    interaction = await callGeminiWithRetryAndFallback(
+      async (modelToUse) => {
+        return await ai.interactions.create({
+          model: modelToUse,
+          input: prompt,
+          system_instruction:
+            "당신은 대한민국 부동산 경매 권리분석 전문 강사입니다. 학습자가 퀴즈를 풀기 전 카드 화면에서 핵심 개념을 빠르게 학습할 수 있도록 정확한 학습 요약(studyInfo)을 지정된 JSON 배열 스키마로만 응답하세요. 정답 번호를 직접 노출하지 마세요.",
+          store: false,
+          response_format: {
+            type: "text",
+            mime_type: "application/json",
+            schema: {
+              type: "array",
+              items: {
+                type: "object",
+                properties: {
+                  id: { type: "string", description: "원본 문항 ID" },
+                  studyInfo: {
+                    type: "string",
+                    description: "문제를 풀기 전 카드 화면에 표시할 핵심 학습하기 정보 (정답 번호 스포일러 금지)",
+                  },
+                  terms: {
+                    type: "array",
+                    items: { type: "string" },
+                    description: "문항 및 학습 정보에 등장하는 핵심 경매·법률 용어명 목록 (설명 없이 용어명만)",
+                  },
+                },
+                required: ["id", "studyInfo"],
               },
             },
-            required: ["id", "studyInfo"],
           },
-        },
+        });
       },
-    });
+      targetModel,
+      DEFAULT_AI_MODEL
+    );
   } catch (apiErr) {
     const err = new Error(`Gemini API 호출 실패: ${apiErr instanceof Error ? apiErr.message : String(apiErr)}`);
     if (apiErr && typeof apiErr === "object" && typeof apiErr.status === "number") {
@@ -941,44 +1006,50 @@ ${cleanContext ? `함께 전달된 문맥/문제: ${cleanContext}` : ""}
 
   let interaction;
   try {
-    interaction = await ai.interactions.create({
-      model: targetModel,
-      input: prompt,
-      system_instruction:
-        "당신은 대한민국 부동산 경매 및 권리분석 전문 강사입니다. 학습자가 어려운 법률·경매 용어를 직관적으로 이해할 수 있도록 정확한 한국어 용어 해설을 지정된 JSON 객체 스키마로만 응답하세요.",
-      store: false,
-      response_format: {
-        type: "text",
-        mime_type: "application/json",
-        schema: {
-          type: "object",
-          properties: {
-            term: { type: "string", description: "정식 용어명" },
-            category: { type: "string", description: "용어 분류" },
-            summary: { type: "string", description: "한 줄 핵심 요약" },
-            meaning: { type: "string", description: "정확한 개념 설명" },
-            easyExplanation: { type: "string", description: "초보자용 쉬운 풀이 및 비유" },
-            auctionPoint: { type: "string", description: "경매 실전 핵심 체크포인트" },
-            example: { type: "string", description: "구체적인 실전 사례" },
-            relatedTerms: {
-              type: "array",
-              items: { type: "string" },
-              description: "연관 용어 목록 (2~4개)",
+    interaction = await callGeminiWithRetryAndFallback(
+      async (modelToUse) => {
+        return await ai.interactions.create({
+          model: modelToUse,
+          input: prompt,
+          system_instruction:
+            "당신은 대한민국 부동산 경매 및 권리분석 전문 강사입니다. 학습자가 어려운 법률·경매 용어를 직관적으로 이해할 수 있도록 정확한 한국어 용어 해설을 지정된 JSON 객체 스키마로만 응답하세요.",
+          store: false,
+          response_format: {
+            type: "text",
+            mime_type: "application/json",
+            schema: {
+              type: "object",
+              properties: {
+                term: { type: "string", description: "정식 용어명" },
+                category: { type: "string", description: "용어 분류" },
+                summary: { type: "string", description: "한 줄 핵심 요약" },
+                meaning: { type: "string", description: "정확한 개념 설명" },
+                easyExplanation: { type: "string", description: "초보자용 쉬운 풀이 및 비유" },
+                auctionPoint: { type: "string", description: "경매 실전 핵심 체크포인트" },
+                example: { type: "string", description: "구체적인 실전 사례" },
+                relatedTerms: {
+                  type: "array",
+                  items: { type: "string" },
+                  description: "연관 용어 목록 (2~4개)",
+                },
+              },
+              required: [
+                "term",
+                "category",
+                "summary",
+                "meaning",
+                "easyExplanation",
+                "auctionPoint",
+                "example",
+                "relatedTerms",
+              ],
             },
           },
-          required: [
-            "term",
-            "category",
-            "summary",
-            "meaning",
-            "easyExplanation",
-            "auctionPoint",
-            "example",
-            "relatedTerms",
-          ],
-        },
+        });
       },
-    });
+      targetModel,
+      DEFAULT_AI_MODEL
+    );
   } catch (apiErr) {
     const err = new Error(
       `Gemini API 호출 실패: ${apiErr instanceof Error ? apiErr.message : String(apiErr)}`
@@ -1031,6 +1102,233 @@ ${cleanContext ? `함께 전달된 문맥/문제: ${cleanContext}` : ""}
   });
 
   return saved;
+}
+
+async function generateGlossaryDescriptionsBatchWithGemini(db, env, missingTermRows, model = null) {
+  const apiKey = env.GEMINI_API_KEY || env.GOOGLE_API_KEY;
+  if (!apiKey) {
+    const err = new Error("GEMINI_API_KEY 또는 GOOGLE_API_KEY 환경 변수가 설정되어 있지 않습니다.");
+    err.status = 500;
+    throw err;
+  }
+
+  const items = (Array.isArray(missingTermRows) ? missingTermRows : [])
+    .filter((item) => item && String(item.term || "").trim())
+    .slice(0, 20);
+
+  const explicitModel = String(model || "").trim();
+  let targetModel = explicitModel ? normalizeAiModel(explicitModel, DEFAULT_AI_MODEL) : "";
+  if (!targetModel) {
+    const glossaryConfig = await getGlossaryAutoConfigFromDb(db).catch(() => null);
+    targetModel = normalizeAiModel(glossaryConfig?.model, DEFAULT_AI_MODEL);
+  }
+  targetModel = normalizeAiModel(targetModel, DEFAULT_AI_MODEL);
+
+  if (items.length === 0) {
+    return { generatedCount: 0, items: [], model: targetModel };
+  }
+
+  const termsBlock = items
+    .map((item, idx) => `${idx + 1}. ${item.term}${item.category ? ` (분류 힌트: ${item.category})` : ""}`)
+    .join("\n");
+
+  const prompt = `아래의 부동산 경매·법률 용어 목록에 대해, 초보자도 쉽고 정확하게 이해할 수 있는 학습용 용어 사전 해설을 각각 작성해 주세요.
+
+대상 용어 목록:
+${termsBlock}
+
+작성 규칙:
+1. 각 용어명(term)을 입력과 정확히 일치시켜 JSON 배열로 반환하세요.
+2. category는 "권리분석", "임대차", "경매절차", "등기·물권", "세금·배당", "일반 법률" 중 가장 알맞은 하나를 선택하세요.
+3. summary: 한 문장(50~90자)의 명확한 핵심 정의
+4. meaning: 대한민국 현행 법리에 부합하는 정확한 개념 설명 (120~240자)
+5. easyExplanation: 비유나 쉬운 표현을 활용해 초보자가 한 번에 이해할 수 있는 쉬운 풀이 (120~240자)
+6. auctionPoint: 경매 입찰·권리분석 실전에서 꼭 체크해야 할 핵심 포인트 (100~200자)
+7. example: 실제 경매 상황에서 어떻게 적용되는지 구체적인 짧은 사례 (80~180자)
+8. relatedTerms: 함께 공부하면 좋은 연관 경매·법률 용어 2~4개 배열`;
+
+  const ai = new GoogleGenAI({
+    apiKey,
+    httpOptions: { headers: { "User-Agent": "aistudio-build" } },
+  });
+
+  let interaction;
+  try {
+    interaction = await callGeminiWithRetryAndFallback(
+      async (modelToUse) => {
+        return await ai.interactions.create({
+          model: modelToUse,
+          input: prompt,
+          system_instruction:
+            "당신은 대한민국 부동산 경매 및 권리분석 전문 강사입니다. 요청된 모든 용어에 대해 정확한 한국어 용어 해설을 지정된 JSON 배열 스키마로만 응답하세요.",
+          store: false,
+          response_format: {
+            type: "text",
+            mime_type: "application/json",
+            schema: {
+              type: "array",
+              items: {
+                type: "object",
+                properties: {
+                  term: { type: "string", description: "원본 용어명" },
+                  category: { type: "string", description: "용어 분류" },
+                  summary: { type: "string", description: "한 줄 핵심 요약" },
+                  meaning: { type: "string", description: "정확한 개념 설명" },
+                  easyExplanation: { type: "string", description: "초보자용 쉬운 풀이 및 비유" },
+                  auctionPoint: { type: "string", description: "경매 실전 핵심 체크포인트" },
+                  example: { type: "string", description: "구체적인 실전 사례" },
+                  relatedTerms: {
+                    type: "array",
+                    items: { type: "string" },
+                    description: "연관 용어 목록 (2~4개)",
+                  },
+                },
+                required: [
+                  "term",
+                  "category",
+                  "summary",
+                  "meaning",
+                  "easyExplanation",
+                  "auctionPoint",
+                  "example",
+                  "relatedTerms",
+                ],
+              },
+            },
+          },
+        });
+      },
+      targetModel,
+      DEFAULT_AI_MODEL
+    );
+  } catch (apiErr) {
+    const err = new Error(
+      `Gemini API 호출 실패: ${apiErr instanceof Error ? apiErr.message : String(apiErr)}`
+    );
+    if (apiErr && typeof apiErr === "object" && typeof apiErr.status === "number") {
+      err.status = apiErr.status;
+    }
+    throw err;
+  }
+
+  const textContent = interaction?.output_text;
+  if (!textContent) {
+    throw new Error("Gemini API에서 용어 사전 일괄 생성 응답 텍스트를 받지 못했습니다.");
+  }
+
+  let cleaned = textContent.trim();
+  if (cleaned.startsWith("```json")) {
+    cleaned = cleaned.slice(7);
+  } else if (cleaned.startsWith("```")) {
+    cleaned = cleaned.slice(3);
+  }
+  if (cleaned.endsWith("```")) {
+    cleaned = cleaned.slice(0, -3);
+  }
+  cleaned = cleaned.trim();
+
+  let parsed;
+  try {
+    parsed = JSON.parse(cleaned);
+  } catch (parseErr) {
+    throw new Error(`Gemini 용어 사전 일괄 응답 JSON 파싱 실패: ${parseErr.message}`);
+  }
+
+  if (!Array.isArray(parsed)) {
+    if (parsed && typeof parsed === "object" && parsed.term) {
+      parsed = [parsed];
+    } else {
+      throw new Error("Gemini 용어 사전 일괄 응답이 JSON 배열 형식이 아닙니다.");
+    }
+  }
+
+  const itemByNormalized = new Map(
+    items.map((item) => [normalizeGlossaryTermKey(item.term), item])
+  );
+  const savedItems = [];
+
+  for (let i = 0; i < parsed.length; i++) {
+    const row = parsed[i];
+    if (!row || typeof row !== "object") continue;
+    const rawTerm = String(row.term ?? "").trim();
+    const matchedOriginal =
+      itemByNormalized.get(normalizeGlossaryTermKey(rawTerm)) ||
+      (items.length === 1 && i === 0 ? items[0] : null);
+    if (!matchedOriginal) continue;
+
+    const summary = String(row.summary ?? "").trim();
+    const meaning = String(row.meaning ?? "").trim();
+    if (!summary || !meaning) continue;
+
+    const saved = await upsertGlossaryTermToDb(db, {
+      term: matchedOriginal.term,
+      category: row.category || matchedOriginal.category || "부동산 경매",
+      summary,
+      meaning,
+      easyExplanation: row.easyExplanation || row.easy_explanation || "",
+      auctionPoint: row.auctionPoint || row.auction_point || "",
+      example: row.example || "",
+      relatedTerms: Array.isArray(row.relatedTerms) ? row.relatedTerms : [],
+      source: "ai",
+      model: targetModel,
+      incrementLookup: false,
+    });
+    if (saved) {
+      savedItems.push(saved);
+    }
+  }
+
+  return {
+    generatedCount: savedItems.length,
+    items: savedItems,
+    model: targetModel,
+  };
+}
+
+async function executeGlossaryAutoCollectionTask(
+  db,
+  env,
+  { batchSize = 5, model = DEFAULT_AI_MODEL, extractFromQuestions = true } = {}
+) {
+  let extractedCount = 0;
+  let scannedQuestions = 0;
+
+  if (extractFromQuestions !== false) {
+    let offset = 0;
+    const pageLimit = 1000;
+    while (offset < 10000) {
+      const scanRes = await extractAndRegisterGlossaryTermsFromAllQuestionsInDb(db, {
+        limit: pageLimit,
+        offset,
+        dryRun: false,
+      });
+      scannedQuestions += scanRes.scannedQuestions;
+      extractedCount += scanRes.newlyRegisteredCount;
+      if (scanRes.scannedQuestions < pageLimit) break;
+      offset += pageLimit;
+    }
+  }
+
+  const targets = await getGlossaryTermsMissingDescriptionFromDb(db, batchSize);
+  if (targets.length === 0) {
+    return {
+      extractedCount,
+      scannedQuestions,
+      generatedCount: 0,
+      items: [],
+      model: normalizeAiModel(model, DEFAULT_AI_MODEL),
+      message: "설명이 비어 있는 용어가 없습니다.",
+    };
+  }
+
+  const genRes = await generateGlossaryDescriptionsBatchWithGemini(db, env, targets, model);
+  return {
+    extractedCount,
+    scannedQuestions,
+    generatedCount: genRes.generatedCount,
+    items: genRes.items,
+    model: genRes.model,
+  };
 }
 
 async function lookupOrGenerateGlossaryTerm(
@@ -3027,6 +3325,8 @@ export default {
     const adminGlossaryMatch = url.pathname.match(/^\/api\/admin\/glossary\/([^/]+)$/);
     if (
       adminGlossaryMatch &&
+      adminGlossaryMatch[1] !== "auto-config" &&
+      adminGlossaryMatch[1] !== "extract-from-questions" &&
       (request.method === "PUT" || request.method === "PATCH" || request.method === "DELETE")
     ) {
       let decodedTerm;
@@ -3439,6 +3739,191 @@ export default {
           {
             ok: false,
             error: status !== 500 ? err.message : "학습 정보 자동 업데이트 즉시 실행 중 오류가 발생했습니다.",
+            detail: err instanceof Error ? err.message : String(err),
+          },
+          status
+        );
+      }
+    }
+
+    if (
+      (url.pathname === "/api/admin/glossary/auto-config" ||
+        url.pathname === "/api/admin/questions/glossary-auto-config") &&
+      request.method === "GET"
+    ) {
+      try {
+        const [config, stats] = await Promise.all([
+          getGlossaryAutoConfigFromDb(env.DB),
+          getGlossaryAutoStatsFromDb(env.DB),
+        ]);
+        return jsonResponse({
+          ok: true,
+          dataSource: "db",
+          cronSchedule: "* * * * *",
+          config,
+          stats,
+          availableModels: SUPPORTED_AI_MODELS,
+        });
+      } catch (err) {
+        return jsonResponse(
+          {
+            ok: false,
+            error: "용어 수집 자동화 설정을 조회하는 중 오류가 발생했습니다.",
+            detail: err instanceof Error ? err.message : String(err),
+          },
+          500
+        );
+      }
+    }
+
+    if (
+      (url.pathname === "/api/admin/glossary/auto-config" ||
+        url.pathname === "/api/admin/questions/glossary-auto-config") &&
+      (request.method === "PUT" || request.method === "PATCH" || request.method === "POST")
+    ) {
+      try {
+        const body = await request.json().catch(() => null);
+        if (!body || typeof body !== "object" || Array.isArray(body)) {
+          return jsonResponse({ ok: false, error: "JSON 객체 형식의 요청 본문이 필요합니다." }, 400);
+        }
+
+        const updatedBy = adminAuth?.sub || adminAuth?.userKey || "admin";
+        let config = await updateGlossaryAutoConfigInDb(env.DB, body, updatedBy);
+
+        let immediateResult = null;
+        if (body.runImmediately === true || body.runNow === true) {
+          const nowMs = Date.now();
+          const nowIso = new Date(nowMs).toISOString();
+          const nextRunAt = config.enabled
+            ? new Date(nowMs + config.intervalMinutes * 60 * 1000).toISOString()
+            : null;
+
+          try {
+            immediateResult = await executeGlossaryAutoCollectionTask(env.DB, env, {
+              batchSize: config.batchSize,
+              model: config.model,
+              extractFromQuestions: config.extractFromQuestions,
+            });
+            config = await recordGlossaryAutoRunResultInDb(env.DB, {
+              lastRunAt: nowIso,
+              nextRunAt,
+              lastStatus: "success",
+              lastExtractedCount: immediateResult.extractedCount,
+              lastUpdatedCount: immediateResult.generatedCount,
+              lastError: null,
+            });
+          } catch (runErr) {
+            config = await recordGlossaryAutoRunResultInDb(env.DB, {
+              lastRunAt: nowIso,
+              nextRunAt,
+              lastStatus: "error",
+              lastExtractedCount: 0,
+              lastUpdatedCount: 0,
+              lastError: runErr instanceof Error ? runErr.message : String(runErr),
+            });
+            throw runErr;
+          }
+        }
+
+        const stats = await getGlossaryAutoStatsFromDb(env.DB);
+        return jsonResponse({
+          ok: true,
+          dataSource: "db",
+          cronSchedule: "* * * * *",
+          config,
+          stats,
+          availableModels: SUPPORTED_AI_MODELS,
+          ...(immediateResult ? { execution: immediateResult } : {}),
+        });
+      } catch (err) {
+        const status = err && typeof err === "object" && typeof err.status === "number" ? err.status : 500;
+        return jsonResponse(
+          {
+            ok: false,
+            error: status !== 500 ? err.message : "용어 수집 자동화 설정을 저장하는 중 오류가 발생했습니다.",
+            ...(status === 500 ? { detail: err instanceof Error ? err.message : String(err) } : {}),
+          },
+          status
+        );
+      }
+    }
+
+    if (
+      (url.pathname === "/api/admin/glossary/auto-config/run-now" ||
+        url.pathname === "/api/admin/questions/glossary-auto-config/run-now") &&
+      request.method === "POST"
+    ) {
+      const nowMs = Date.now();
+      const nowIso = new Date(nowMs).toISOString();
+      let config = await getGlossaryAutoConfigFromDb(env.DB);
+      const nextRunAt = config.enabled
+        ? new Date(nowMs + config.intervalMinutes * 60 * 1000).toISOString()
+        : null;
+
+      const body = await request.json().catch(() => ({}));
+      const runModel =
+        body && typeof body === "object" && body.model
+          ? normalizeAiModel(body.model, config.model)
+          : normalizeAiModel(config.model, DEFAULT_AI_MODEL);
+      const rawBatch =
+        body && typeof body === "object"
+          ? (body.batchSize !== undefined ? body.batchSize : body.count)
+          : undefined;
+      const runBatchSize =
+        rawBatch !== undefined
+          ? Math.min(Math.max(Number(rawBatch) || config.batchSize, 1), 20)
+          : config.batchSize;
+      const runExtractFromQuestions =
+        body && typeof body === "object" && body.extractFromQuestions !== undefined
+          ? body.extractFromQuestions !== false
+          : config.extractFromQuestions;
+
+      try {
+        const result = await executeGlossaryAutoCollectionTask(env.DB, env, {
+          batchSize: runBatchSize,
+          model: runModel || config.model,
+          extractFromQuestions: runExtractFromQuestions,
+        });
+
+        const [savedConfig, stats] = await Promise.all([
+          recordGlossaryAutoRunResultInDb(env.DB, {
+            lastRunAt: nowIso,
+            nextRunAt,
+            lastStatus: "success",
+            lastExtractedCount: result.extractedCount,
+            lastUpdatedCount: result.generatedCount,
+            lastError: null,
+          }),
+          getGlossaryAutoStatsFromDb(env.DB),
+        ]);
+        config = savedConfig;
+
+        return jsonResponse({
+          ok: true,
+          dataSource: "db",
+          config,
+          stats,
+          ...result,
+        });
+      } catch (err) {
+        try {
+          await recordGlossaryAutoRunResultInDb(env.DB, {
+            lastRunAt: nowIso,
+            nextRunAt,
+            lastStatus: "error",
+            lastExtractedCount: 0,
+            lastUpdatedCount: 0,
+            lastError: err instanceof Error ? err.message : String(err),
+          });
+        } catch {
+          // ignore secondary error recording failure
+        }
+
+        const status = err && typeof err === "object" && typeof err.status === "number" ? err.status : 500;
+        return jsonResponse(
+          {
+            ok: false,
+            error: status !== 500 ? err.message : "용어 수집 자동화 즉시 실행 중 오류가 발생했습니다.",
             detail: err instanceof Error ? err.message : String(err),
           },
           status
@@ -4230,10 +4715,52 @@ export default {
       }
     };
 
+    const runGlossaryAutoTask = async () => {
+      const config = await getGlossaryAutoConfigFromDb(env.DB);
+      const nowMs = Date.now();
+      if (!isDue(config, nowMs)) return;
+
+      const lock = await tryAcquireGlossaryAutoRunLock(env.DB);
+      if (!lock.acquired) return;
+
+      const nowIso = new Date(nowMs).toISOString();
+      const nextRunAt = new Date(nowMs + config.intervalMinutes * 60 * 1000).toISOString();
+
+      try {
+        const result = await executeGlossaryAutoCollectionTask(env.DB, env, {
+          batchSize: config.batchSize,
+          model: config.model,
+          extractFromQuestions: config.extractFromQuestions,
+        });
+
+        await recordGlossaryAutoRunResultInDb(env.DB, {
+          lastRunAt: nowIso,
+          nextRunAt,
+          lastStatus: "success",
+          lastExtractedCount: result.extractedCount,
+          lastUpdatedCount: result.generatedCount,
+          lastError: null,
+        });
+      } catch (err) {
+        await recordGlossaryAutoRunResultInDb(env.DB, {
+          lastRunAt: nowIso,
+          nextRunAt,
+          lastStatus: "error",
+          lastExtractedCount: 0,
+          lastUpdatedCount: 0,
+          lastError: err instanceof Error ? err.message : String(err),
+        });
+      }
+    };
+
     const runTask = async () => {
       if (!env.DB) return;
       await ensureQuestionsSchema(env.DB);
-      await Promise.allSettled([runAiQuestionAutoTask(), runStudyInfoAutoTask()]);
+      await Promise.allSettled([
+        runAiQuestionAutoTask(),
+        runStudyInfoAutoTask(),
+        runGlossaryAutoTask(),
+      ]);
     };
 
     if (ctx && typeof ctx.waitUntil === "function") {
