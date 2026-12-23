@@ -57,6 +57,7 @@ import {
   getGlossaryAutoStatsFromDb,
   getGlossaryTermFromDb,
   getGlossaryTermsMissingDescriptionFromDb,
+  getQuizDaysProgressFromDb,
   getRankLeaderboardFromDb,
   getUserFavoritesFromDb,
   getUserNotificationSettingsFromDb,
@@ -4599,6 +4600,85 @@ export default {
     }
 
     if (
+      (url.pathname === "/api/quiz/days/progress" ||
+        url.pathname === "/api/submissions/days") &&
+      request.method === "GET"
+    ) {
+      if (!env.DB) {
+        return jsonResponse(
+          { ok: false, error: "D1 바인딩(DB)이 연결되어 있지 않습니다." },
+          500
+        );
+      }
+      try {
+        const auth = await resolveRequestAuth(request, env);
+        if (auth.error) {
+          return jsonResponse({ ok: false, error: auth.error }, 401);
+        }
+
+        const queryUserKey = (
+          url.searchParams.get("userKey") ??
+          url.searchParams.get("user_key") ??
+          ""
+        ).trim();
+        const userKey = extractUserKey(request, { userKey: queryUserKey }, "", auth);
+        if (!userKey) {
+          return jsonResponse(
+            {
+              ok: false,
+              error:
+                "userKey 쿼리 파라미터 또는 Authorization: Bearer <Supabase JWT> 헤더가 필요합니다.",
+            },
+            400
+          );
+        }
+
+        const categoryParam = url.searchParams.get("category") ?? "essential";
+        const rawLimit =
+          url.searchParams.get("limit") ??
+          url.searchParams.get("totalPerDay") ??
+          url.searchParams.get("perDay");
+        let totalPerDay = 5;
+        if (rawLimit !== null && rawLimit.trim() !== "") {
+          const parsedLimit = Number(rawLimit);
+          if (!Number.isInteger(parsedLimit) || parsedLimit < 1 || parsedLimit > 50) {
+            return jsonResponse(
+              { ok: false, error: "limit 파라미터는 1 이상 50 이하의 정수여야 합니다." },
+              400
+            );
+          }
+          totalPerDay = parsedLimit;
+        }
+
+        const progress = await getQuizDaysProgressFromDb(env.DB, userKey, {
+          category: categoryParam,
+          totalPerDay,
+        });
+
+        return jsonResponse({
+          ok: true,
+          ...progress,
+        });
+      } catch (err) {
+        const status =
+          err && typeof err === "object" && typeof err.status === "number" ? err.status : 500;
+        return jsonResponse(
+          {
+            ok: false,
+            error:
+              status !== 500
+                ? err.message
+                : "일차별 풀이 진행도를 조회하는 중 오류가 발생했습니다.",
+            ...(status === 500
+              ? { detail: err instanceof Error ? err.message : String(err) }
+              : {}),
+          },
+          status
+        );
+      }
+    }
+
+    if (
       url.pathname === "/api/submissions/reset" &&
       (request.method === "POST" || request.method === "DELETE")
     ) {
@@ -4626,6 +4706,7 @@ export default {
         }
 
         const queryDay = url.searchParams.get("day") ?? url.searchParams.get("quizDay") ?? url.searchParams.get("quiz_day");
+        const queryCategory = url.searchParams.get("category");
         const queryIdsRaw = url.searchParams.get("questionIds") ?? url.searchParams.get("question_ids") ?? "";
         const queryQuestionIds = queryIdsRaw
           ? queryIdsRaw.split(",").map((id) => id.trim()).filter(Boolean)
@@ -4633,6 +4714,7 @@ export default {
         const queryUserKey = (url.searchParams.get("userKey") ?? url.searchParams.get("user_key") ?? "").trim();
 
         const rawQuizDay = body.day ?? body.quizDay ?? body.quiz_day ?? queryDay;
+        const rawCategory = body.category ?? queryCategory ?? null;
         const bodyRawIds = body.questionIds ?? body.question_ids ?? body.ids ?? (body.questionId ?? body.question_id ? [body.questionId ?? body.question_id] : undefined);
         const questionIds = Array.isArray(bodyRawIds)
           ? bodyRawIds
@@ -4656,6 +4738,7 @@ export default {
         const result = await resetUserSubmissionsInDb(env.DB, userKey, {
           questionIds,
           quizDay: rawQuizDay,
+          category: rawCategory,
         });
 
         return jsonResponse({
@@ -4663,6 +4746,7 @@ export default {
           reset: true,
           userKey: result.userKey,
           ...(result.day !== null ? { day: result.day } : {}),
+          ...(result.category ? { category: result.category } : {}),
           deletedCount: result.deletedCount,
           questionIds: result.questionIds,
           message: "제출한 답안이 초기화되었습니다. 문제를 다시 풀 수 있습니다.",

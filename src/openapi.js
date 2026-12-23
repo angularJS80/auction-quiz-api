@@ -4,9 +4,19 @@
  * so both `/openapi.json` and `/docs` stay in sync for frontend developers.
  */
 
-export const API_VERSION = "1.42.0";
+export const API_VERSION = "1.43.0";
 
 export const API_CHANGELOG = [
+  {
+    version: "1.43.0",
+    date: "2026-12-23",
+    summary: "일차별 퀴즈 풀이 진행도 조회 API(GET /api/quiz/days/progress) 추가 및 D1 인덱스 최적화",
+    changes: [
+      "GET /api/quiz/days/progress (별칭 GET /api/submissions/days): Bearer JWT 또는 userKey 기반으로 일차별 풀이 현황(solvedDays, completedDays, days[day].answeredCount/correctCount/totalCount/completed/scoreRate) 반환 (기본 category=essential, anyone/all 지원)",
+      "submissions 테이블 복합 인덱스(idx_submissions_user_day) 추가로 전체 스캔 없이 사용자별 일차 집계 고속화",
+      "POST/DELETE /api/submissions/reset 에서 선택적 category 파라미터 필터링 지원",
+    ],
+  },
   {
     version: "1.42.0",
     date: "2026-12-23",
@@ -989,13 +999,105 @@ export function getOpenApiSpec(serverOrigin = "") {
           },
         },
       },
+      "/api/quiz/days/progress": {
+        get: {
+          tags: ["User"],
+          operationId: "getQuizDaysProgress",
+          summary: "일차별 퀴즈 풀이 진행도 조회 (푼 날 / 완료 / 정답률)",
+          description:
+            "사용자의 일차(1~365)별 퀴즈 풀이 진행도를 한 번의 요청으로 조회합니다. `Authorization: Bearer <Supabase JWT>` 또는 `?userKey=...` 선택 인증을 지원하며, `submissions.quiz_day`와 `questions.category`를 인덱스 기반으로 집계해 `solvedDays` 배열과 일차별 상세 통계(`answeredCount`, `correctCount`, `totalCount`, `completed`, `scoreRate`)를 반환합니다. (`/api/submissions/days` 별칭 동일 지원)",
+          parameters: [
+            {
+              name: "userKey",
+              in: "query",
+              required: false,
+              schema: { type: "string" },
+              description: "비로그인 사용자 식별 키 (Authorization Bearer JWT가 없을 때 필수)",
+            },
+            {
+              name: "category",
+              in: "query",
+              required: false,
+              schema: { type: "string", enum: ["essential", "anyone", "all"], default: "essential" },
+              description: "집계 대상 문제 분류 (기본값: essential)",
+            },
+            {
+              name: "limit",
+              in: "query",
+              required: false,
+              schema: { type: "integer", minimum: 1, maximum: 50, default: 5 },
+              description: "일차당 기준 문항 수 (기본값: 5)",
+            },
+          ],
+          responses: {
+            200: {
+              description: "일차별 풀이 진행도 조회 성공",
+              content: {
+                "application/json": {
+                  example: {
+                    ok: true,
+                    userKey: "guest_demo_user",
+                    category: "essential",
+                    categoryLabel: "필수 문제",
+                    totalQuestionsPerDay: 5,
+                    solvedDays: [1, 2, 5],
+                    completedDays: [1, 2],
+                    solvedDayCount: 3,
+                    completedDayCount: 2,
+                    days: {
+                      1: { answeredCount: 5, correctCount: 4, totalCount: 5, completed: true, scoreRate: 80 },
+                      2: { answeredCount: 5, correctCount: 5, totalCount: 5, completed: true, scoreRate: 100 },
+                      5: { answeredCount: 2, correctCount: 2, totalCount: 5, completed: false, scoreRate: 100 },
+                    },
+                  },
+                },
+              },
+            },
+            400: {
+              description: "userKey 누락 또는 잘못된 파라미터",
+              content: { "application/json": { schema: { $ref: "#/components/schemas/ErrorResponse" } } },
+            },
+            401: {
+              description: "유효하지 않은 인증 토큰",
+              content: { "application/json": { schema: { $ref: "#/components/schemas/ErrorResponse" } } },
+            },
+          },
+        },
+      },
+      "/api/submissions/days": {
+        get: {
+          tags: ["User"],
+          operationId: "getSubmissionDaysProgressAlias",
+          summary: "일차별 퀴즈 풀이 진행도 조회 (`/api/quiz/days/progress` 별칭)",
+          description: "`GET /api/quiz/days/progress` 와 완전히 동일하게 동작하는 별칭 엔드포인트입니다.",
+          parameters: [
+            {
+              name: "userKey",
+              in: "query",
+              required: false,
+              schema: { type: "string" },
+            },
+            {
+              name: "category",
+              in: "query",
+              required: false,
+              schema: { type: "string", enum: ["essential", "anyone", "all"], default: "essential" },
+            },
+          ],
+          responses: {
+            200: { description: "일차별 풀이 진행도 조회 성공" },
+            400: { description: "요청 파라미터 오류" },
+            401: { description: "인증 오류" },
+          },
+        },
+      },
       "/api/submissions/reset": {
         post: {
           tags: ["User"],
           operationId: "resetOwnSubmissions",
           summary: "다시 풀기를 위한 본인 제출 답안 초기화",
           description:
-            "사용자가 화면에서 '다시 풀기'를 선택했을 때 본인이 제출했던 답안 기록(`submissions`)을 초기화합니다. `day`(1~365)를 지정하면 해당 일차의 제출 기록 전체를, `questionIds`를 지정하면 해당 문항들의 제출 기록(정답·오답 모두)을 삭제하며, 둘 다 전달하면 해당 일차의 지정 문항만 삭제합니다. 랭크·점수·댓글·즐겨찾기 데이터는 유지됩니다. `DELETE` 메서드 및 쿼리 파라미터(`?day=1&questionIds=q_1,q_2`)도 동일하게 지원합니다.",
+            "사용자가 화면에서 '다시 풀기'를 선택했을 때 본인이 제출했던 답안 기록(`submissions`)을 초기화합니다. `day`(1~365)를 지정하면 해당 일차의 제출 기록 전체(선택적으로 `category` 지정 시 해당 분류만)를, `questionIds`를 지정하면 해당 문항들의 제출 기록(정답·오답 모두)을 삭제하며, 둘 다 전달하면 해당 일차의 지정 문항만 삭제합니다. 랭크·점수·댓글·즐겨찾기 데이터는 유지됩니다. `DELETE` 메서드 및 쿼리 파라미터(`?day=1&category=essential&questionIds=q_1,q_2`)도 동일하게 지원합니다.",
           requestBody: {
             required: false,
             content: {
@@ -1009,6 +1111,12 @@ export function getOpenApiSpec(serverOrigin = "") {
                       maximum: 365,
                       description: "초기화할 퀴즈 일차 (별칭: quizDay, quiz_day)",
                       example: 1,
+                    },
+                    category: {
+                      type: "string",
+                      enum: ["essential", "anyone", "all"],
+                      description: "선택적 문제 분류 필터 (day 지정 시 해당 분류만 초기화)",
+                      example: "essential",
                     },
                     questionIds: {
                       type: "array",

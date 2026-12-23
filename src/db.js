@@ -72,6 +72,9 @@ CREATE INDEX IF NOT EXISTS idx_submissions_question_id ON submissions (question_
 export const SUBMISSIONS_USER_INDEX_SQL = `
 CREATE INDEX IF NOT EXISTS idx_submissions_user_key ON submissions (user_key, question_id, id DESC)`;
 
+export const SUBMISSIONS_USER_DAY_INDEX_SQL = `
+CREATE INDEX IF NOT EXISTS idx_submissions_user_day ON submissions (user_key, quiz_day, id DESC)`;
+
 export const QUESTION_REACTIONS_TABLE_SQL = `
 CREATE TABLE IF NOT EXISTS question_reactions (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -862,6 +865,7 @@ export async function ensureQuestionsSchema(db, options = {}) {
         db.prepare(SUBMISSIONS_TABLE_SQL),
         db.prepare(SUBMISSIONS_INDEX_SQL),
         db.prepare(SUBMISSIONS_USER_INDEX_SQL),
+        db.prepare(SUBMISSIONS_USER_DAY_INDEX_SQL),
         db.prepare(QUESTION_REACTIONS_TABLE_SQL),
         db.prepare(QUESTION_REACTIONS_INDEX_SQL),
         db.prepare(AI_AUTO_CONFIG_TABLE_SQL),
@@ -3291,10 +3295,132 @@ export async function deleteWrongSubmissionsForQuestionsFromDb(db, userKey, ques
   return { deletedCount, questionIds: normalizedIds };
 }
 
+export async function getQuizDaysProgressFromDb(
+  db,
+  userKey,
+  { category = "essential", totalPerDay = 5 } = {}
+) {
+  await ensureQuestionsSchema(db);
+  const trimmedUser = String(userKey ?? "").trim();
+  if (!trimmedUser) {
+    const err = new Error("userKey 쿼리 파라미터 또는 Authorization: Bearer <Supabase JWT> 헤더가 필요합니다.");
+    err.status = 400;
+    throw err;
+  }
+
+  const rawCategory = category === undefined || category === null || String(category).trim() === ""
+    ? "essential"
+    : category;
+  const normalizedCategory = normalizeCategoryValue(rawCategory);
+  if (normalizedCategory === undefined) {
+    const err = new Error("category 파라미터는 essential(필수 문제), anyone(누구나 문제) 또는 all 이어야 합니다.");
+    err.status = 400;
+    throw err;
+  }
+
+  const categoryFilter =
+    normalizedCategory === "essential" || normalizedCategory === "anyone"
+      ? normalizedCategory
+      : null;
+
+  const perDay = Math.min(50, Math.max(1, Math.trunc(Number(totalPerDay) || 5)));
+
+  const res = categoryFilter
+    ? await db
+        .prepare(
+          `SELECT s.quiz_day, s.question_id, s.is_correct
+           FROM submissions s
+           INNER JOIN questions q ON q.id = s.question_id
+           WHERE s.user_key = ?1
+             AND s.quiz_day IS NOT NULL
+             AND s.quiz_day BETWEEN 1 AND 365
+             AND q.category = ?2
+           ORDER BY s.quiz_day ASC, s.id DESC`
+        )
+        .bind(trimmedUser, categoryFilter)
+        .all()
+    : await db
+        .prepare(
+          `SELECT s.quiz_day, s.question_id, s.is_correct
+           FROM submissions s
+           WHERE s.user_key = ?1
+             AND s.quiz_day IS NOT NULL
+             AND s.quiz_day BETWEEN 1 AND 365
+           ORDER BY s.quiz_day ASC, s.id DESC`
+        )
+        .bind(trimmedUser)
+        .all();
+
+  const seenDayQuestion = new Set();
+  const dayStatsMap = new Map();
+
+  for (const row of res?.results || []) {
+    const day = Number(row.quiz_day);
+    const questionId = String(row.question_id ?? "").trim();
+    if (!Number.isInteger(day) || day < 1 || day > 365 || !questionId) {
+      continue;
+    }
+
+    const dedupeKey = `${day}:${questionId}`;
+    if (seenDayQuestion.has(dedupeKey)) {
+      continue;
+    }
+    seenDayQuestion.add(dedupeKey);
+
+    let entry = dayStatsMap.get(day);
+    if (!entry) {
+      entry = { answeredCount: 0, correctCount: 0 };
+      dayStatsMap.set(day, entry);
+    }
+    entry.answeredCount += 1;
+    if (Number(row.is_correct ?? 0) === 1) {
+      entry.correctCount += 1;
+    }
+  }
+
+  const sortedDays = Array.from(dayStatsMap.keys()).sort((a, b) => a - b);
+  const solvedDays = [];
+  const completedDays = [];
+  const days = {};
+
+  for (const day of sortedDays) {
+    const stats = dayStatsMap.get(day);
+    const answeredCount = stats.answeredCount;
+    const correctCount = stats.correctCount;
+    const totalCount = Math.max(perDay, answeredCount);
+    const completed = answeredCount >= totalCount;
+    const scoreRate = answeredCount > 0 ? roundOneDecimal((correctCount / answeredCount) * 100) : 0;
+
+    solvedDays.push(day);
+    if (completed) {
+      completedDays.push(day);
+    }
+    days[String(day)] = {
+      answeredCount,
+      correctCount,
+      totalCount,
+      completed,
+      scoreRate,
+    };
+  }
+
+  return {
+    userKey: trimmedUser,
+    category: categoryFilter ?? "all",
+    categoryLabel: categoryFilter ? getCategoryLabel(categoryFilter) : "전체 문제",
+    totalQuestionsPerDay: perDay,
+    solvedDays,
+    completedDays,
+    solvedDayCount: solvedDays.length,
+    completedDayCount: completedDays.length,
+    days,
+  };
+}
+
 export async function resetUserSubmissionsInDb(
   db,
   userKey,
-  { questionIds = [], quizDay = null } = {}
+  { questionIds = [], quizDay = null, category = null } = {}
 ) {
   await ensureQuestionsSchema(db);
   const trimmedUser = String(userKey ?? "").trim();
@@ -3329,6 +3455,19 @@ export async function resetUserSubmissionsInDb(
     parsedDay = num;
   }
 
+  let categoryFilter = null;
+  if (category !== null && category !== undefined && String(category).trim() !== "") {
+    const normalizedCat = normalizeCategoryValue(category);
+    if (normalizedCat === undefined) {
+      const err = new Error("category 파라미터는 essential(필수 문제), anyone(누구나 문제) 또는 all 이어야 합니다.");
+      err.status = 400;
+      throw err;
+    }
+    if (normalizedCat === "essential" || normalizedCat === "anyone") {
+      categoryFilter = normalizedCat;
+    }
+  }
+
   if (parsedDay === null && normalizedIds.length === 0) {
     const err = new Error("초기화할 day(1~365) 또는 questionIds 목록이 필요합니다.");
     err.status = 400;
@@ -3339,21 +3478,47 @@ export async function resetUserSubmissionsInDb(
   let resetQuestionIds = [];
 
   if (parsedDay !== null && normalizedIds.length === 0) {
-    const rowsRes = await db
-      .prepare(
-        "SELECT DISTINCT question_id FROM submissions WHERE user_key = ?1 AND quiz_day = ?2"
-      )
-      .bind(trimmedUser, parsedDay)
-      .all();
-    resetQuestionIds = (rowsRes?.results || [])
-      .map((r) => String(r.question_id ?? "").trim())
-      .filter(Boolean);
+    if (categoryFilter) {
+      const rowsRes = await db
+        .prepare(
+          `SELECT DISTINCT s.question_id
+           FROM submissions s
+           INNER JOIN questions q ON q.id = s.question_id
+           WHERE s.user_key = ?1 AND s.quiz_day = ?2 AND q.category = ?3`
+        )
+        .bind(trimmedUser, parsedDay, categoryFilter)
+        .all();
+      resetQuestionIds = (rowsRes?.results || [])
+        .map((r) => String(r.question_id ?? "").trim())
+        .filter(Boolean);
 
-    const delRes = await db
-      .prepare("DELETE FROM submissions WHERE user_key = ?1 AND quiz_day = ?2")
-      .bind(trimmedUser, parsedDay)
-      .run();
-    deletedCount = Number(delRes?.meta?.changes ?? 0);
+      const delRes = await db
+        .prepare(
+          `DELETE FROM submissions
+           WHERE user_key = ?1
+             AND quiz_day = ?2
+             AND question_id IN (SELECT id FROM questions WHERE category = ?3)`
+        )
+        .bind(trimmedUser, parsedDay, categoryFilter)
+        .run();
+      deletedCount = Number(delRes?.meta?.changes ?? 0);
+    } else {
+      const rowsRes = await db
+        .prepare(
+          "SELECT DISTINCT question_id FROM submissions WHERE user_key = ?1 AND quiz_day = ?2"
+        )
+        .bind(trimmedUser, parsedDay)
+        .all();
+      resetQuestionIds = (rowsRes?.results || [])
+        .map((r) => String(r.question_id ?? "").trim())
+        .filter(Boolean);
+
+      const delRes = await db
+        .prepare("DELETE FROM submissions WHERE user_key = ?1 AND quiz_day = ?2")
+        .bind(trimmedUser, parsedDay)
+        .run();
+      deletedCount = Number(delRes?.meta?.changes ?? 0);
+    }
   } else if (parsedDay !== null && normalizedIds.length > 0) {
     for (const questionId of normalizedIds) {
       const delRes = await db
@@ -3379,6 +3544,7 @@ export async function resetUserSubmissionsInDb(
   return {
     userKey: trimmedUser,
     day: parsedDay,
+    ...(categoryFilter ? { category: categoryFilter } : {}),
     deletedCount,
     questionIds: resetQuestionIds,
   };
