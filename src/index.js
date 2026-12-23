@@ -1298,7 +1298,7 @@ ${termsBlock}
 async function executeGlossaryAutoCollectionTask(
   db,
   env,
-  { batchSize = 5, model = DEFAULT_AI_MODEL, extractFromQuestions = true } = {}
+  { batchSize = 5, model = DEFAULT_AI_MODEL, extractFromQuestions = true, sinceUpdatedAt = null } = {}
 ) {
   let extractedCount = 0;
   let scannedQuestions = 0;
@@ -1311,6 +1311,7 @@ async function executeGlossaryAutoCollectionTask(
         limit: pageLimit,
         offset,
         dryRun: false,
+        sinceUpdatedAt,
       });
       scannedQuestions += scanRes.scannedQuestions;
       extractedCount += scanRes.newlyRegisteredCount;
@@ -4954,11 +4955,17 @@ export default {
       const nowIso = new Date(nowMs).toISOString();
       const nextRunAt = new Date(nowMs + config.intervalMinutes * 60 * 1000).toISOString();
 
+      const lastRunMs = config.lastRunAt ? Date.parse(config.lastRunAt) : NaN;
+      const sinceUpdatedAt = Number.isFinite(lastRunMs)
+        ? new Date(lastRunMs - 5 * 60 * 1000).toISOString().slice(0, 19).replace("T", " ")
+        : null;
+
       try {
         const result = await executeGlossaryAutoCollectionTask(env.DB, env, {
           batchSize: config.batchSize,
           model: config.model,
           extractFromQuestions: config.extractFromQuestions,
+          sinceUpdatedAt,
         });
 
         await recordGlossaryAutoRunResultInDb(env.DB, {

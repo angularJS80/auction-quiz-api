@@ -51,6 +51,9 @@ CREATE INDEX IF NOT EXISTS idx_questions_no ON questions (no)`;
 export const QUESTIONS_CATEGORY_INDEX_SQL = `
 CREATE INDEX IF NOT EXISTS idx_questions_category ON questions (category)`;
 
+export const QUESTIONS_UPDATED_AT_INDEX_SQL = `
+CREATE INDEX IF NOT EXISTS idx_questions_updated_at ON questions (updated_at)`;
+
 export const SUBMISSIONS_TABLE_SQL = `
 CREATE TABLE IF NOT EXISTS submissions (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -710,6 +713,32 @@ export async function registerGlossaryTermNamesInDb(
     return { totalProcessed: 0, insertedCount: 0, terms: [] };
   }
 
+  // Skip INSERT OR IGNORE for terms that already exist in glossary_terms
+  const existingNormalized = new Set();
+  const LOOKUP_BATCH = 90;
+  for (let i = 0; i < entries.length; i += LOOKUP_BATCH) {
+    const chunk = entries.slice(i, i + LOOKUP_BATCH);
+    const placeholders = chunk.map((_, idx) => `?${idx + 1}`).join(", ");
+    const res = await db
+      .prepare(`SELECT term_normalized FROM glossary_terms WHERE term_normalized IN (${placeholders})`)
+      .bind(...chunk.map((e) => e.normalized))
+      .all();
+    for (const row of res?.results || []) {
+      if (row?.term_normalized) {
+        existingNormalized.add(String(row.term_normalized));
+      }
+    }
+  }
+
+  const newEntries = entries.filter((entry) => !existingNormalized.has(entry.normalized));
+  if (newEntries.length === 0) {
+    return {
+      totalProcessed: entries.length,
+      insertedCount: 0,
+      terms: entries.map((entry) => entry.term),
+    };
+  }
+
   const insertSql = `
     INSERT OR IGNORE INTO glossary_terms (
       term, term_normalized, category, summary, meaning, easy_explanation,
@@ -717,7 +746,7 @@ export async function registerGlossaryTermNamesInDb(
     ) VALUES (?1, ?2, ?3, '', '', '', '', '', '[]', ?4, NULL, 0, datetime('now'), datetime('now'))
   `;
 
-  const statements = entries.map((entry) =>
+  const statements = newEntries.map((entry) =>
     db.prepare(insertSql).bind(entry.term, entry.normalized, entry.category, source)
   );
 
@@ -801,6 +830,22 @@ async function migrateSubmissionsColumnsIfNeeded(db) {
   }
 }
 
+async function migrateAiAutoConfigColumnsIfNeeded(db) {
+  try {
+    const pragmaRes = await db.prepare("PRAGMA table_info(ai_auto_config)").all();
+    const cols = new Set((pragmaRes?.results || []).map((c) => c.name));
+    if (!cols.has("interval_minutes")) {
+      await db.prepare("ALTER TABLE ai_auto_config ADD COLUMN interval_minutes INTEGER NOT NULL DEFAULT 360").run();
+      await db.prepare("UPDATE ai_auto_config SET interval_minutes = interval_hours * 60 WHERE interval_minutes IS NULL OR interval_minutes = 360").run();
+    }
+    if (!cols.has("model")) {
+      await db.prepare("ALTER TABLE ai_auto_config ADD COLUMN model TEXT NOT NULL DEFAULT 'gemini-3.5-flash-lite'").run();
+    }
+  } catch {
+    // ignore
+  }
+}
+
 export async function ensureQuestionsSchema(db, options = {}) {
   const { force = false } = options;
   if (!db) {
@@ -813,6 +858,7 @@ export async function ensureQuestionsSchema(db, options = {}) {
         db.prepare(QUESTIONS_TABLE_SQL),
         db.prepare(QUESTIONS_INDEX_SQL),
         db.prepare(QUESTIONS_CATEGORY_INDEX_SQL),
+        db.prepare(QUESTIONS_UPDATED_AT_INDEX_SQL),
         db.prepare(SUBMISSIONS_TABLE_SQL),
         db.prepare(SUBMISSIONS_INDEX_SQL),
         db.prepare(SUBMISSIONS_USER_INDEX_SQL),
@@ -844,6 +890,7 @@ export async function ensureQuestionsSchema(db, options = {}) {
       await migrateSubmissionsColumnsIfNeeded(db);
       await migrateUserDailyProgressColumnsIfNeeded(db);
       await migrateUserRanksColumnsIfNeeded(db);
+      await migrateAiAutoConfigColumnsIfNeeded(db);
       await migrateAutoConfigModelsIfNeeded(db);
       await seedGlossaryTermsIfEmpty(db);
       await seedAppVersionIfEmpty(db);
@@ -1971,31 +2018,15 @@ function formatAiAutoConfigRow(row) {
 
 export async function getAiAutoConfigFromDb(db) {
   await ensureQuestionsSchema(db);
-  await db.prepare("INSERT OR IGNORE INTO ai_auto_config (id) VALUES (1)").run();
-  
-  // Check if interval_minutes column exists, if not add it via migration
-  try {
-    const pragmaRes = await db.prepare("PRAGMA table_info(ai_auto_config)").all();
-    const cols = new Set((pragmaRes?.results || []).map((c) => c.name));
-    if (!cols.has("interval_minutes")) {
-      await db.prepare("ALTER TABLE ai_auto_config ADD COLUMN interval_minutes INTEGER NOT NULL DEFAULT 360").run();
-      await db.prepare("UPDATE ai_auto_config SET interval_minutes = interval_hours * 60 WHERE interval_minutes IS NULL OR interval_minutes = 360").run();
-    }
-    if (!cols.has("model")) {
-      await db.prepare("ALTER TABLE ai_auto_config ADD COLUMN model TEXT NOT NULL DEFAULT 'gemini-3.5-flash-lite'").run();
-    }
-  } catch {
-    // ignore
-  }
-
-  const row = await db
-    .prepare(
-      `SELECT id, enabled, interval_hours, interval_minutes, count, category, topic, level, model,
+  const selectSql = `SELECT id, enabled, interval_hours, interval_minutes, count, category, topic, level, model,
               last_run_at, next_run_at, last_status, last_generated_count, last_error,
               updated_by, updated_at
-       FROM ai_auto_config WHERE id = 1`
-    )
-    .first();
+       FROM ai_auto_config WHERE id = 1`;
+  let row = await db.prepare(selectSql).first();
+  if (!row) {
+    await db.prepare("INSERT OR IGNORE INTO ai_auto_config (id) VALUES (1)").run();
+    row = await db.prepare(selectSql).first();
+  }
   return formatAiAutoConfigRow(row);
 }
 
@@ -2223,16 +2254,15 @@ export async function getStudyInfoStatsFromDb(db) {
 
 export async function getStudyInfoAutoConfigFromDb(db) {
   await ensureQuestionsSchema(db);
-  await db.prepare("INSERT OR IGNORE INTO study_info_auto_config (id) VALUES (1)").run();
-
-  const row = await db
-    .prepare(
-      `SELECT id, enabled, interval_hours, interval_minutes, batch_size, model,
+  const selectSql = `SELECT id, enabled, interval_hours, interval_minutes, batch_size, model,
               last_run_at, next_run_at, last_status, last_updated_count, last_error,
               updated_by, updated_at
-       FROM study_info_auto_config WHERE id = 1`
-    )
-    .first();
+       FROM study_info_auto_config WHERE id = 1`;
+  let row = await db.prepare(selectSql).first();
+  if (!row) {
+    await db.prepare("INSERT OR IGNORE INTO study_info_auto_config (id) VALUES (1)").run();
+    row = await db.prepare(selectSql).first();
+  }
   return formatStudyInfoAutoConfigRow(row);
 }
 
@@ -2455,16 +2485,15 @@ export async function getGlossaryAutoStatsFromDb(db) {
 
 export async function getGlossaryAutoConfigFromDb(db) {
   await ensureQuestionsSchema(db);
-  await db.prepare("INSERT OR IGNORE INTO glossary_auto_config (id) VALUES (1)").run();
-
-  const row = await db
-    .prepare(
-      `SELECT id, enabled, interval_hours, interval_minutes, batch_size, model, extract_from_questions,
+  const selectSql = `SELECT id, enabled, interval_hours, interval_minutes, batch_size, model, extract_from_questions,
               last_run_at, next_run_at, last_status, last_extracted_count, last_updated_count, last_error,
               updated_by, updated_at
-       FROM glossary_auto_config WHERE id = 1`
-    )
-    .first();
+       FROM glossary_auto_config WHERE id = 1`;
+  let row = await db.prepare(selectSql).first();
+  if (!row) {
+    await db.prepare("INSERT OR IGNORE INTO glossary_auto_config (id) VALUES (1)").run();
+    row = await db.prepare(selectSql).first();
+  }
   return formatGlossaryAutoConfigRow(row);
 }
 
@@ -5469,6 +5498,10 @@ export async function upsertGlossaryTermToDb(db, data) {
   }
 
   if (termOnly && (!summary || !meaning)) {
+    const existing = await getGlossaryTermFromDb(db, term, { incrementLookup: false });
+    if (existing) {
+      return existing;
+    }
     await db
       .prepare(
         `INSERT OR IGNORE INTO glossary_terms (
@@ -5524,13 +5557,26 @@ export async function upsertGlossaryTermToDb(db, data) {
   return getGlossaryTermFromDb(db, term, { incrementLookup: false });
 }
 
+function normalizeSqliteUtcDateTime(raw) {
+  if (!raw || typeof raw !== "string") return null;
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  if (/^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$/.test(trimmed)) {
+    return trimmed;
+  }
+  const parsedMs = Date.parse(trimmed);
+  if (!Number.isFinite(parsedMs)) return null;
+  return new Date(parsedMs).toISOString().slice(0, 19).replace("T", " ");
+}
+
 export async function extractAndRegisterGlossaryTermsFromAllQuestionsInDb(
   db,
-  { questionIds = [], limit = 500, offset = 0, dryRun = false } = {}
+  { questionIds = [], limit = 500, offset = 0, dryRun = false, sinceUpdatedAt = null } = {}
 ) {
   await ensureQuestionsSchema(db);
   const safeLimit = Math.min(2000, Math.max(1, Math.trunc(Number(limit) || 500)));
   const safeOffset = Math.max(0, Math.trunc(Number(offset) || 0));
+  const normalizedSince = normalizeSqliteUtcDateTime(sinceUpdatedAt);
 
   let rows = [];
   if (Array.isArray(questionIds) && questionIds.length > 0) {
@@ -5545,6 +5591,18 @@ export async function extractAndRegisterGlossaryTermsFromAllQuestionsInDb(
         .all();
       rows = res?.results || [];
     }
+  } else if (normalizedSince) {
+    const res = await db
+      .prepare(
+        `SELECT id, topic, q, options, explain, study_info
+         FROM questions
+         WHERE updated_at >= ?1
+         ORDER BY updated_at ASC, no ASC
+         LIMIT ?2 OFFSET ?3`
+      )
+      .bind(normalizedSince, safeLimit, safeOffset)
+      .all();
+    rows = res?.results || [];
   } else {
     const res = await db
       .prepare(
@@ -5556,6 +5614,17 @@ export async function extractAndRegisterGlossaryTermsFromAllQuestionsInDb(
       .bind(safeLimit, safeOffset)
       .all();
     rows = res?.results || [];
+  }
+
+  if (rows.length === 0) {
+    return {
+      scannedQuestions: 0,
+      totalUniqueTermsFound: 0,
+      newlyRegisteredCount: 0,
+      dryRun: Boolean(dryRun),
+      sinceUpdatedAt: normalizedSince,
+      terms: [],
+    };
   }
 
   const uniqueMap = new Map();
@@ -5593,6 +5662,7 @@ export async function extractAndRegisterGlossaryTermsFromAllQuestionsInDb(
     totalUniqueTermsFound: uniqueTerms.length,
     newlyRegisteredCount,
     dryRun: Boolean(dryRun),
+    sinceUpdatedAt: normalizedSince,
     terms: uniqueTerms.map((item) => item.term),
   };
 }
