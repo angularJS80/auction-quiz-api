@@ -1,5 +1,5 @@
 import { GoogleGenAI } from "@google/genai";
-import { getOpenApiSpec } from "./openapi.js";
+import { API_VERSION, getOpenApiSpec } from "./openapi.js";
 import { renderDocsHtml } from "./docsPage.js";
 import { resolveRequestAuth } from "./auth.js";
 import {
@@ -41,6 +41,7 @@ import {
   SUPPORTED_AI_MODELS,
   addCommentToDb,
   checkNicknameAvailabilityInDb,
+  deleteAppVersionFromDb,
   deleteCommentFromDb,
   deleteGlossaryTermFromDb,
   deleteUserFcmTokensFromDb,
@@ -48,6 +49,10 @@ import {
   extractAndRegisterGlossaryTermsFromAllQuestionsInDb,
   extractGlossaryTermsFromQuestion,
   getFcmTopicByCode,
+  getLatestAppVersionFromDb,
+  listAppVersionsFromDb,
+  registerAppVersionInDb,
+  updateAppVersionInDb,
   getGlossaryAutoConfigFromDb,
   getGlossaryAutoStatsFromDb,
   getGlossaryTermFromDb,
@@ -1426,6 +1431,66 @@ export default {
 
     if (url.pathname === "/health" && request.method === "GET") {
       return jsonResponse({ ok: true, service: "auction-quiz-api" });
+    }
+
+    if (
+      (url.pathname === "/api/app-version" ||
+        url.pathname === "/api/version" ||
+        url.pathname === "/api/app/version") &&
+      request.method === "GET"
+    ) {
+      if (!env.DB) {
+        return jsonResponse(
+          { ok: false, error: "D1 바인딩(DB)이 연결되어 있지 않습니다." },
+          500
+        );
+      }
+      try {
+        const includeHistory = url.searchParams.get("history") === "true";
+        const historyLimit = Math.min(
+          50,
+          Math.max(1, parseInt(url.searchParams.get("limit") || "10", 10) || 10)
+        );
+
+        const [currentVersion, historyResult] = await Promise.all([
+          getLatestAppVersionFromDb(env.DB),
+          includeHistory
+            ? listAppVersionsFromDb(env.DB, { limit: historyLimit })
+            : Promise.resolve(null),
+        ]);
+
+        const versionData = currentVersion || {
+          id: 1,
+          version: "1.0.0",
+          title: "365 퀴즈 · 주택 경매 권리분석 웹앱",
+          releaseNotes: "365 퀴즈 및 경매 용어 사전 공식 웹앱 릴리스",
+          minVersion: "1.0.0",
+          forceUpdate: false,
+          appUrl: null,
+          isCurrent: true,
+          createdBy: "system",
+          createdAt: new Date().toISOString(),
+          updatedAt: new Date().toISOString(),
+        };
+
+        return jsonResponse({
+          ok: true,
+          apiVersion: API_VERSION,
+          ...versionData,
+          ...(includeHistory && historyResult
+            ? { history: historyResult.versions, totalVersions: historyResult.total }
+            : {}),
+        });
+      } catch (err) {
+        return jsonResponse(
+          {
+            ok: false,
+            error: "웹앱 버전 조회 중 오류가 발생했습니다.",
+            detail: err instanceof Error ? err.message : String(err),
+          },
+          500
+        );
+      }
     }
 
     if ((url.pathname === "/api/me" || url.pathname === "/api/auth/me") && request.method === "GET") {
@@ -4281,6 +4346,164 @@ export default {
             ...(status === 500
               ? { detail: err instanceof Error ? err.message : String(err) }
               : {}),
+          },
+          status
+        );
+      }
+    }
+
+    const adminAppVersionMatch = url.pathname.match(/^\/api\/admin\/(?:app-version|version)\/(\d+)$/);
+    if (
+      adminAppVersionMatch &&
+      (request.method === "DELETE" || request.method === "PUT" || request.method === "PATCH")
+    ) {
+      const versionId = parseInt(adminAppVersionMatch[1], 10);
+      try {
+        if (request.method === "DELETE") {
+          const result = await deleteAppVersionFromDb(env.DB, versionId);
+          const current = await getLatestAppVersionFromDb(env.DB);
+          return jsonResponse({
+            ok: true,
+            message: "버전이 성공적으로 삭제되었습니다.",
+            ...result,
+            current,
+          });
+        }
+
+        const body = await request.json().catch(() => null);
+        if (!body || typeof body !== "object" || Array.isArray(body)) {
+          return jsonResponse({ ok: false, error: "JSON 객체 형식의 요청 본문이 필요합니다." }, 400);
+        }
+        const updatedBy = adminAuth?.sub || adminAuth?.userKey || "admin";
+        const updated = await updateAppVersionInDb(env.DB, versionId, body, updatedBy);
+        const current = await getLatestAppVersionFromDb(env.DB);
+
+        return jsonResponse({
+          ok: true,
+          message: "웹앱 버전이 성공적으로 수정되었습니다.",
+          version: updated,
+          current,
+        });
+      } catch (err) {
+        const status =
+          err && typeof err === "object" && typeof err.status === "number" ? err.status : 500;
+        return jsonResponse(
+          {
+            ok: false,
+            error: status !== 500 ? err.message : "웹앱 버전을 처리하는 중 오류가 발생했습니다.",
+            ...(status === 500 ? { detail: err instanceof Error ? err.message : String(err) } : {}),
+          },
+          status
+        );
+      }
+    }
+
+    if (
+      (url.pathname === "/api/admin/app-version" ||
+        url.pathname === "/api/admin/version" ||
+        url.pathname === "/api/admin/app/version") &&
+      request.method === "GET"
+    ) {
+      try {
+        const limit = Math.min(
+          100,
+          Math.max(1, parseInt(url.searchParams.get("limit") || "20", 10) || 20)
+        );
+        const offset = Math.max(0, parseInt(url.searchParams.get("offset") || "0", 10) || 0);
+
+        const [current, listResult] = await Promise.all([
+          getLatestAppVersionFromDb(env.DB),
+          listAppVersionsFromDb(env.DB, { limit, offset }),
+        ]);
+
+        return jsonResponse({
+          ok: true,
+          apiVersion: API_VERSION,
+          current,
+          total: listResult.total,
+          versions: listResult.versions,
+          limit: listResult.limit,
+          offset: listResult.offset,
+        });
+      } catch (err) {
+        return jsonResponse(
+          {
+            ok: false,
+            error: "버전 목록을 조회하는 중 오류가 발생했습니다.",
+            detail: err instanceof Error ? err.message : String(err),
+          },
+          500
+        );
+      }
+    }
+
+    if (
+      (url.pathname === "/api/admin/app-version" ||
+        url.pathname === "/api/admin/version" ||
+        url.pathname === "/api/admin/app/version") &&
+      request.method === "POST"
+    ) {
+      try {
+        const body = await request.json().catch(() => null);
+        if (!body || typeof body !== "object" || Array.isArray(body)) {
+          return jsonResponse({ ok: false, error: "JSON 객체 형식의 요청 본문이 필요합니다." }, 400);
+        }
+
+        const createdBy = adminAuth?.sub || adminAuth?.userKey || "admin";
+        const registered = await registerAppVersionInDb(env.DB, body, createdBy);
+        const current = await getLatestAppVersionFromDb(env.DB);
+
+        return jsonResponse({
+          ok: true,
+          message: "웹앱 버전이 성공적으로 등록되었습니다.",
+          version: registered,
+          current,
+        });
+      } catch (err) {
+        const status =
+          err && typeof err === "object" && typeof err.status === "number" ? err.status : 500;
+        return jsonResponse(
+          {
+            ok: false,
+            error: status !== 500 ? err.message : "웹앱 버전을 등록하는 중 오류가 발생했습니다.",
+            ...(status === 500 ? { detail: err instanceof Error ? err.message : String(err) } : {}),
+          },
+          status
+        );
+      }
+    }
+
+    if (
+      (url.pathname === "/api/admin/app-version" ||
+        url.pathname === "/api/admin/version" ||
+        url.pathname === "/api/admin/app/version") &&
+      (request.method === "PUT" || request.method === "PATCH")
+    ) {
+      try {
+        const body = await request.json().catch(() => null);
+        if (!body || typeof body !== "object" || Array.isArray(body)) {
+          return jsonResponse({ ok: false, error: "JSON 객체 형식의 요청 본문이 필요합니다." }, 400);
+        }
+
+        const updatedBy = adminAuth?.sub || adminAuth?.userKey || "admin";
+        const targetId = body.id || body.versionId || null;
+        const updated = await updateAppVersionInDb(env.DB, targetId, body, updatedBy);
+        const current = await getLatestAppVersionFromDb(env.DB);
+
+        return jsonResponse({
+          ok: true,
+          message: "웹앱 버전이 성공적으로 수정되었습니다.",
+          version: updated,
+          current,
+        });
+      } catch (err) {
+        const status =
+          err && typeof err === "object" && typeof err.status === "number" ? err.status : 500;
+        return jsonResponse(
+          {
+            ok: false,
+            error: status !== 500 ? err.message : "웹앱 버전을 수정하는 중 오류가 발생했습니다.",
+            ...(status === 500 ? { detail: err instanceof Error ? err.message : String(err) } : {}),
           },
           status
         );

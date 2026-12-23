@@ -292,6 +292,29 @@ export const GLOSSARY_TERMS_INDEX_SQL = `
 CREATE INDEX IF NOT EXISTS idx_glossary_terms_term
 ON glossary_terms (term_normalized)`;
 
+export const APP_VERSIONS_TABLE_SQL = `
+CREATE TABLE IF NOT EXISTS app_versions (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  version TEXT NOT NULL,
+  title TEXT,
+  release_notes TEXT,
+  min_version TEXT,
+  force_update INTEGER NOT NULL DEFAULT 0,
+  app_url TEXT,
+  is_current INTEGER NOT NULL DEFAULT 1,
+  created_by TEXT,
+  created_at TEXT NOT NULL DEFAULT (datetime('now')),
+  updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+)`;
+
+export const APP_VERSIONS_CURRENT_INDEX_SQL = `
+CREATE INDEX IF NOT EXISTS idx_app_versions_current
+ON app_versions (is_current, id DESC)`;
+
+export const APP_VERSIONS_CREATED_INDEX_SQL = `
+CREATE INDEX IF NOT EXISTS idx_app_versions_created
+ON app_versions (created_at DESC)`;
+
 const AUCTION_TERM_CATALOG = [
   { term: "소유권이전청구권가등기", category: "등기·물권" },
   { term: "공유자우선매수청구권", category: "경매절차" },
@@ -813,6 +836,9 @@ export async function ensureQuestionsSchema(db, options = {}) {
         db.prepare(USER_FCM_TOKENS_USER_INDEX_SQL),
         db.prepare(GLOSSARY_TERMS_TABLE_SQL),
         db.prepare(GLOSSARY_TERMS_INDEX_SQL),
+        db.prepare(APP_VERSIONS_TABLE_SQL),
+        db.prepare(APP_VERSIONS_CURRENT_INDEX_SQL),
+        db.prepare(APP_VERSIONS_CREATED_INDEX_SQL),
       ]);
       await migrateQuestionsColumnsIfNeeded(db);
       await migrateSubmissionsColumnsIfNeeded(db);
@@ -820,6 +846,7 @@ export async function ensureQuestionsSchema(db, options = {}) {
       await migrateUserRanksColumnsIfNeeded(db);
       await migrateAutoConfigModelsIfNeeded(db);
       await seedGlossaryTermsIfEmpty(db);
+      await seedAppVersionIfEmpty(db);
     })().catch((err) => {
       schemaInitPromise = null;
       throw err;
@@ -5582,6 +5609,330 @@ export async function deleteGlossaryTermFromDb(db, rawTerm) {
     normalizedTerm: normalized,
     deleted: Number(res?.meta?.changes ?? 0) > 0,
     deletedCount: Number(res?.meta?.changes ?? 0),
+  };
+}
+
+export function formatAppVersionRow(row) {
+  if (!row) return null;
+  return {
+    id: Number(row.id),
+    version: String(row.version || "").trim(),
+    title: row.title ? String(row.title).trim() : null,
+    releaseNotes: row.release_notes ? String(row.release_notes).trim() : null,
+    minVersion: row.min_version ? String(row.min_version).trim() : null,
+    forceUpdate: Boolean(row.force_update),
+    appUrl: row.app_url ? String(row.app_url).trim() : null,
+    isCurrent: Boolean(row.is_current),
+    createdBy: row.created_by || null,
+    createdAt: row.created_at || null,
+    updatedAt: row.updated_at || null,
+  };
+}
+
+export async function seedAppVersionIfEmpty(db) {
+  try {
+    const existing = await db.prepare("SELECT COUNT(*) AS cnt FROM app_versions").first();
+    if (Number(existing?.cnt ?? 0) === 0) {
+      await db
+        .prepare(
+          `INSERT INTO app_versions (
+             version, title, release_notes, min_version, force_update,
+             app_url, is_current, created_by, created_at, updated_at
+           ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, 1, 'system', datetime('now'), datetime('now'))`
+        )
+        .bind(
+          "1.0.0",
+          "365 퀴즈 · 주택 경매 권리분석 웹앱",
+          "365 퀴즈 및 경매 용어 사전 공식 웹앱 릴리스",
+          "1.0.0",
+          0,
+          null
+        )
+        .run();
+    }
+  } catch {
+    // ignore
+  }
+}
+
+export async function getLatestAppVersionFromDb(db) {
+  await ensureQuestionsSchema(db);
+  const row = await db
+    .prepare(
+      `SELECT id, version, title, release_notes, min_version, force_update,
+              app_url, is_current, created_by, created_at, updated_at
+       FROM app_versions
+       WHERE is_current = 1
+       ORDER BY id DESC
+       LIMIT 1`
+    )
+    .first();
+  if (row) {
+    return formatAppVersionRow(row);
+  }
+  const fallbackRow = await db
+    .prepare(
+      `SELECT id, version, title, release_notes, min_version, force_update,
+              app_url, is_current, created_by, created_at, updated_at
+       FROM app_versions
+       ORDER BY id DESC
+       LIMIT 1`
+    )
+    .first();
+  return fallbackRow ? formatAppVersionRow(fallbackRow) : null;
+}
+
+export async function listAppVersionsFromDb(db, { limit = 20, offset = 0 } = {}) {
+  await ensureQuestionsSchema(db);
+  const safeLimit = Math.min(100, Math.max(1, Math.trunc(Number(limit) || 20)));
+  const safeOffset = Math.max(0, Math.trunc(Number(offset) || 0));
+
+  const [countRow, listRes] = await Promise.all([
+    db.prepare("SELECT COUNT(*) AS total FROM app_versions").first(),
+    db
+      .prepare(
+        `SELECT id, version, title, release_notes, min_version, force_update,
+                app_url, is_current, created_by, created_at, updated_at
+         FROM app_versions
+         ORDER BY is_current DESC, id DESC
+         LIMIT ?1 OFFSET ?2`
+      )
+      .bind(safeLimit, safeOffset)
+      .all(),
+  ]);
+
+  return {
+    total: Number(countRow?.total ?? 0),
+    versions: (listRes?.results || []).map(formatAppVersionRow),
+    limit: safeLimit,
+    offset: safeOffset,
+  };
+}
+
+export async function registerAppVersionInDb(db, payload, createdBy = "admin") {
+  await ensureQuestionsSchema(db);
+  if (!payload || typeof payload !== "object" || Array.isArray(payload)) {
+    const err = new Error("JSON 객체 형식의 요청 본문이 필요합니다.");
+    err.status = 400;
+    throw err;
+  }
+
+  const rawVersion = String(payload.version ?? "").trim();
+  if (!rawVersion || rawVersion.length > 50) {
+    const err = new Error("version(웹앱 버전)은 필수이며 1자 이상 50자 이하여야 합니다. (예: '1.2.0')");
+    err.status = 400;
+    throw err;
+  }
+
+  const title =
+    payload.title !== undefined ? String(payload.title ?? "").trim().slice(0, 200) || null : null;
+  const releaseNotes =
+    payload.releaseNotes !== undefined
+      ? String(payload.releaseNotes ?? "").trim().slice(0, 10000) || null
+      : payload.release_notes !== undefined
+        ? String(payload.release_notes ?? "").trim().slice(0, 10000) || null
+        : payload.description !== undefined
+          ? String(payload.description ?? "").trim().slice(0, 10000) || null
+          : null;
+  const minVersion =
+    payload.minVersion !== undefined
+      ? String(payload.minVersion ?? "").trim().slice(0, 50) || null
+      : payload.min_version !== undefined
+        ? String(payload.min_version ?? "").trim().slice(0, 50) || null
+        : null;
+  const forceUpdate = Boolean(payload.forceUpdate ?? payload.force_update);
+  const appUrl =
+    payload.appUrl !== undefined
+      ? String(payload.appUrl ?? "").trim().slice(0, 1000) || null
+      : payload.app_url !== undefined
+        ? String(payload.app_url ?? "").trim().slice(0, 1000) || null
+        : null;
+  const isCurrent =
+    payload.isCurrent !== undefined
+      ? Boolean(payload.isCurrent)
+      : payload.is_current !== undefined
+        ? Boolean(payload.is_current)
+        : true;
+
+  if (isCurrent) {
+    await db.prepare("UPDATE app_versions SET is_current = 0 WHERE is_current = 1").run();
+  }
+
+  const insertRes = await db
+    .prepare(
+      `INSERT INTO app_versions (
+         version, title, release_notes, min_version, force_update,
+         app_url, is_current, created_by, created_at, updated_at
+       ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, datetime('now'), datetime('now'))`
+    )
+    .bind(
+      rawVersion,
+      title,
+      releaseNotes,
+      minVersion,
+      forceUpdate ? 1 : 0,
+      appUrl,
+      isCurrent ? 1 : 0,
+      String(createdBy || "admin")
+    )
+    .run();
+
+  const insertedId = insertRes?.meta?.last_row_id;
+  const row = await db
+    .prepare(
+      `SELECT id, version, title, release_notes, min_version, force_update,
+              app_url, is_current, created_by, created_at, updated_at
+       FROM app_versions WHERE id = ?1`
+    )
+    .bind(insertedId)
+    .first();
+
+  return formatAppVersionRow(row);
+}
+
+export async function updateAppVersionInDb(db, id, patch, updatedBy = "admin") {
+  await ensureQuestionsSchema(db);
+  if (!patch || typeof patch !== "object" || Array.isArray(patch)) {
+    const err = new Error("JSON 객체 형식의 수정 데이터가 필요합니다.");
+    err.status = 400;
+    throw err;
+  }
+
+  let targetId = id ? Number(id) : null;
+  let targetRow = null;
+  if (targetId && Number.isInteger(targetId) && targetId > 0) {
+    targetRow = await db.prepare("SELECT * FROM app_versions WHERE id = ?1").bind(targetId).first();
+  } else {
+    targetRow = await db
+      .prepare("SELECT * FROM app_versions WHERE is_current = 1 ORDER BY id DESC LIMIT 1")
+      .first();
+    if (!targetRow) {
+      targetRow = await db.prepare("SELECT * FROM app_versions ORDER BY id DESC LIMIT 1").first();
+    }
+  }
+
+  if (!targetRow) {
+    const err = new Error("수정할 버전 정보를 찾을 수 없습니다.");
+    err.status = 404;
+    throw err;
+  }
+  targetId = Number(targetRow.id);
+
+  let nextVersion = targetRow.version;
+  if (patch.version !== undefined) {
+    const v = String(patch.version ?? "").trim();
+    if (!v || v.length > 50) {
+      const err = new Error("version(웹앱 버전)은 1자 이상 50자 이하여야 합니다.");
+      err.status = 400;
+      throw err;
+    }
+    nextVersion = v;
+  }
+
+  const nextTitle =
+    patch.title !== undefined ? String(patch.title ?? "").trim().slice(0, 200) || null : targetRow.title;
+  const nextReleaseNotes =
+    patch.releaseNotes !== undefined
+      ? String(patch.releaseNotes ?? "").trim().slice(0, 10000) || null
+      : patch.release_notes !== undefined
+        ? String(patch.release_notes ?? "").trim().slice(0, 10000) || null
+        : patch.description !== undefined
+          ? String(patch.description ?? "").trim().slice(0, 10000) || null
+          : targetRow.release_notes;
+  const nextMinVersion =
+    patch.minVersion !== undefined
+      ? String(patch.minVersion ?? "").trim().slice(0, 50) || null
+      : patch.min_version !== undefined
+        ? String(patch.min_version ?? "").trim().slice(0, 50) || null
+        : targetRow.min_version;
+  const nextForceUpdate =
+    patch.forceUpdate !== undefined
+      ? Boolean(patch.forceUpdate)
+      : patch.force_update !== undefined
+        ? Boolean(patch.force_update)
+        : Boolean(targetRow.force_update);
+  const nextAppUrl =
+    patch.appUrl !== undefined
+      ? String(patch.appUrl ?? "").trim().slice(0, 1000) || null
+      : patch.app_url !== undefined
+        ? String(patch.app_url ?? "").trim().slice(0, 1000) || null
+        : targetRow.app_url;
+  const nextIsCurrent =
+    patch.isCurrent !== undefined
+      ? Boolean(patch.isCurrent)
+      : patch.is_current !== undefined
+        ? Boolean(patch.is_current)
+        : Boolean(targetRow.is_current);
+
+  if (nextIsCurrent && !targetRow.is_current) {
+    await db.prepare("UPDATE app_versions SET is_current = 0 WHERE is_current = 1").run();
+  }
+
+  await db
+    .prepare(
+      `UPDATE app_versions
+       SET version = ?1,
+           title = ?2,
+           release_notes = ?3,
+           min_version = ?4,
+           force_update = ?5,
+           app_url = ?6,
+           is_current = ?7,
+           created_by = ?8,
+           updated_at = datetime('now')
+       WHERE id = ?9`
+    )
+    .bind(
+      nextVersion,
+      nextTitle,
+      nextReleaseNotes,
+      nextMinVersion,
+      nextForceUpdate ? 1 : 0,
+      nextAppUrl,
+      nextIsCurrent ? 1 : 0,
+      String(updatedBy || targetRow.created_by || "admin"),
+      targetId
+    )
+    .run();
+
+  const updatedRow = await db.prepare("SELECT * FROM app_versions WHERE id = ?1").bind(targetId).first();
+  return formatAppVersionRow(updatedRow);
+}
+
+export async function deleteAppVersionFromDb(db, id) {
+  await ensureQuestionsSchema(db);
+  const targetId = Number(id);
+  if (!Number.isInteger(targetId) || targetId <= 0) {
+    const err = new Error("유효한 버전 ID가 필요합니다.");
+    err.status = 400;
+    throw err;
+  }
+
+  const existing = await db.prepare("SELECT * FROM app_versions WHERE id = ?1").bind(targetId).first();
+  if (!existing) {
+    const err = new Error("삭제할 버전 정보를 찾을 수 없습니다.");
+    err.status = 404;
+    throw err;
+  }
+
+  await db.prepare("DELETE FROM app_versions WHERE id = ?1").bind(targetId).run();
+
+  if (existing.is_current) {
+    const latestRemaining = await db
+      .prepare("SELECT id FROM app_versions ORDER BY id DESC LIMIT 1")
+      .first();
+    if (latestRemaining?.id) {
+      await db
+        .prepare("UPDATE app_versions SET is_current = 1 WHERE id = ?1")
+        .bind(latestRemaining.id)
+        .run();
+    }
+  }
+
+  return {
+    deleted: true,
+    id: targetId,
+    version: existing.version,
   };
 }
 

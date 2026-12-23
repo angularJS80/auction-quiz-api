@@ -4,9 +4,19 @@
  * so both `/openapi.json` and `/docs` stay in sync for frontend developers.
  */
 
-export const API_VERSION = "1.41.0";
+export const API_VERSION = "1.42.0";
 
 export const API_CHANGELOG = [
+  {
+    version: "1.42.0",
+    date: "2026-12-23",
+    summary: "웹앱 버전 등록(관리자) 및 전체 공개 버전 조회 API 추가",
+    changes: [
+      "GET /api/app-version (별칭 /api/version, /api/app/version): 로그인 없이 누구나 현재 웹앱 버전(version), 최소 필수 버전(minVersion), 강제 업데이트 여부(forceUpdate), 릴리스 노트(releaseNotes), 앱 URL, 버전 히스토리(history=true) 조회",
+      "GET / POST / PUT / PATCH /api/admin/app-version (별칭 /api/admin/version) 및 DELETE /api/admin/app-version/{id}: 관리자가 새로운 웹앱 버전을 등록(version, title, releaseNotes, minVersion, forceUpdate, appUrl, isCurrent)하거나 기존 버전 수정·삭제 지원",
+      "D1 app_versions 테이블 구축 및 앱 초기화 시 기본 1.0.0 버전 자동 시딩",
+    ],
+  },
   {
     version: "1.41.0",
     date: "2026-12-22",
@@ -465,6 +475,56 @@ export function getOpenApiSpec(serverOrigin = "") {
     ],
     "x-changelog": API_CHANGELOG,
     paths: {
+      "/api/app-version": {
+        get: {
+          tags: ["System"],
+          operationId: "getAppVersion",
+          summary: "현재 웹앱 버전 및 릴리스 정보 조회 (전체 공개)",
+          description:
+            "로그인 없이 누구나 현재 활성화된 웹앱 버전(`version`), 제목(`title`), 릴리스 노트(`releaseNotes`), 최소 지원 버전(`minVersion`), 강제 업데이트 여부(`forceUpdate`), 앱 URL(`appUrl`)을 조회할 수 있습니다. `history=true` 쿼리 파라미터 전달 시 최근 버전 변경 이력 목록도 함께 반환합니다. (`/api/version`, `/api/app/version` 별칭 동일 지원)",
+          parameters: [
+            {
+              name: "history",
+              in: "query",
+              required: false,
+              schema: { type: "boolean", default: false },
+              description: "true 전달 시 이전 버전 릴리스 히스토리 목록 포함",
+            },
+            {
+              name: "limit",
+              in: "query",
+              required: false,
+              schema: { type: "integer", minimum: 1, maximum: 50, default: 10 },
+              description: "히스토리 조회 시 최대 항목 수",
+            },
+          ],
+          responses: {
+            200: {
+              description: "웹앱 버전 조회 성공",
+              content: {
+                "application/json": {
+                  schema: { $ref: "#/components/schemas/AppVersionPublicResponse" },
+                  example: {
+                    ok: true,
+                    apiVersion: "1.42.0",
+                    id: 1,
+                    version: "1.0.0",
+                    title: "365 퀴즈 · 주택 경매 권리분석 웹앱",
+                    releaseNotes: "365 퀴즈 및 경매 용어 사전 공식 웹앱 릴리스",
+                    minVersion: "1.0.0",
+                    forceUpdate: false,
+                    appUrl: null,
+                    isCurrent: true,
+                    createdBy: "system",
+                    createdAt: "2026-12-22T05:00:00.000Z",
+                    updatedAt: "2026-12-22T05:00:00.000Z",
+                  },
+                },
+              },
+            },
+          },
+        },
+      },
       "/health": {
         get: {
           tags: ["System"],
@@ -2505,6 +2565,152 @@ export function getOpenApiSpec(serverOrigin = "") {
           },
         },
       },
+      "/api/admin/app-version": {
+        get: {
+          tags: ["Admin"],
+          operationId: "adminGetAppVersions",
+          summary: "[관리자] 웹앱 버전 목록 및 현재 활성 버전 조회",
+          description:
+            "관리자가 등록된 전체 웹앱 버전 이력과 현재 활성화된 버전(`current`)을 조회합니다. (`/api/admin/version` 별칭 동일 지원, 관리자 인증 필요)",
+          parameters: [
+            { name: "limit", in: "query", required: false, schema: { type: "integer", default: 20 } },
+            { name: "offset", in: "query", required: false, schema: { type: "integer", default: 0 } },
+          ],
+          responses: {
+            200: {
+              description: "버전 목록 조회 성공",
+              content: {
+                "application/json": {
+                  example: {
+                    ok: true,
+                    apiVersion: "1.42.0",
+                    current: {
+                      id: 1,
+                      version: "1.0.0",
+                      title: "365 퀴즈 · 주택 경매 권리분석 웹앱",
+                      releaseNotes: "365 퀴즈 및 경매 용어 사전 공식 웹앱 릴리스",
+                      minVersion: "1.0.0",
+                      forceUpdate: false,
+                      appUrl: null,
+                      isCurrent: true,
+                      createdBy: "system",
+                      createdAt: "2026-12-22T05:00:00.000Z",
+                      updatedAt: "2026-12-22T05:00:00.000Z",
+                    },
+                    total: 1,
+                    versions: [],
+                    limit: 20,
+                    offset: 0,
+                  },
+                },
+              },
+            },
+            401: {
+              description: "관리자 인증 실패",
+              content: { "application/json": { schema: { $ref: "#/components/schemas/ErrorResponse" } } },
+            },
+          },
+        },
+        post: {
+          tags: ["Admin"],
+          operationId: "adminRegisterAppVersion",
+          summary: "[관리자] 새로운 웹앱 버전 등록",
+          description:
+            "새로운 웹앱 버전(`version`, 예: '1.2.0')을 등록합니다. `isCurrent: true`(기본값) 설정 시 기존 활성 버전을 비활성화하고 새 버전을 현재 활성 버전으로 지정합니다. (`/api/admin/version` 별칭 동일 지원, 관리자 인증 필요)",
+          requestBody: {
+            required: true,
+            content: {
+              "application/json": {
+                schema: {
+                  type: "object",
+                  required: ["version"],
+                  properties: {
+                    version: { type: "string", description: "웹앱 버전 문자열 (필수, 1~50자)", example: "1.2.0" },
+                    title: { type: "string", description: "릴리스 제목 (선택)", example: "2026 연말 개편 업데이트" },
+                    releaseNotes: { type: "string", description: "상세 변경사항 및 릴리스 노트", example: "용어 사전 및 북마크 개선" },
+                    minVersion: { type: "string", description: "최소 지원 버전 (하위 호환 기준)", example: "1.0.0" },
+                    forceUpdate: { type: "boolean", default: false, description: "클라이언트 강제 새로고침/업데이트 요구 여부" },
+                    appUrl: { type: "string", description: "앱 접속 URL 또는 다운로드 링크" },
+                    isCurrent: { type: "boolean", default: true, description: "현재 활성 버전으로 설정 여부" },
+                  },
+                },
+              },
+            },
+          },
+          responses: {
+            200: { description: "웹앱 버전 등록 성공" },
+            400: {
+              description: "유효하지 않은 입력 데이터",
+              content: { "application/json": { schema: { $ref: "#/components/schemas/ErrorResponse" } } },
+            },
+            401: {
+              description: "관리자 인증 실패",
+              content: { "application/json": { schema: { $ref: "#/components/schemas/ErrorResponse" } } },
+            },
+          },
+        },
+        put: {
+          tags: ["Admin"],
+          operationId: "adminUpdateAppVersion",
+          summary: "[관리자] 현재 활성 버전 (또는 지정된 버전) 정보 수정",
+          description:
+            "현재 활성 버전(또는 요청 본문의 `id`에 해당하는 버전)의 제목, 릴리스 노트, 최소 버전, 강제 업데이트 플래그 등을 수정합니다.",
+          requestBody: {
+            required: true,
+            content: {
+              "application/json": {
+                schema: {
+                  type: "object",
+                  properties: {
+                    id: { type: "integer", description: "수정할 버전 ID (생략 시 현재 활성 버전 수정)" },
+                    version: { type: "string", description: "버전 문자열" },
+                    title: { type: "string", description: "릴리스 제목" },
+                    releaseNotes: { type: "string", description: "릴리스 노트" },
+                    minVersion: { type: "string", description: "최소 지원 버전" },
+                    forceUpdate: { type: "boolean", description: "강제 업데이트 여부" },
+                    appUrl: { type: "string", description: "앱 URL" },
+                    isCurrent: { type: "boolean", description: "현재 활성 버전 여부" },
+                  },
+                },
+              },
+            },
+          },
+          responses: {
+            200: { description: "웹앱 버전 수정 성공" },
+            400: {
+              description: "유효하지 않은 입력 데이터",
+              content: { "application/json": { schema: { $ref: "#/components/schemas/ErrorResponse" } } },
+            },
+            401: {
+              description: "관리자 인증 실패",
+              content: { "application/json": { schema: { $ref: "#/components/schemas/ErrorResponse" } } },
+            },
+          },
+        },
+      },
+      "/api/admin/app-version/{id}": {
+        delete: {
+          tags: ["Admin"],
+          operationId: "adminDeleteAppVersion",
+          summary: "[관리자] 특정 버전 삭제",
+          description:
+            "지정한 ID의 버전 기록을 삭제합니다. 삭제된 버전이 활성 버전이었던 경우 가장 최근 버전이 자동으로 활성화됩니다.",
+          parameters: [
+            { name: "id", in: "path", required: true, schema: { type: "integer" }, description: "버전 ID" },
+          ],
+          responses: {
+            200: { description: "버전 삭제 성공" },
+            401: {
+              description: "관리자 인증 실패",
+              content: { "application/json": { schema: { $ref: "#/components/schemas/ErrorResponse" } } },
+            },
+            404: {
+              description: "버전을 찾을 수 없음",
+              content: { "application/json": { schema: { $ref: "#/components/schemas/ErrorResponse" } } },
+            },
+          },
+        },
+      },
       "/api/admin/glossary": {
         get: {
           tags: ["Admin"],
@@ -4325,6 +4531,48 @@ export function getOpenApiSpec(serverOrigin = "") {
         },
       },
       schemas: {
+        AppVersionItem: {
+          type: "object",
+          required: ["id", "version", "isCurrent"],
+          properties: {
+            id: { type: "integer", example: 1 },
+            version: { type: "string", example: "1.0.0" },
+            title: { type: ["string", "null"], example: "365 퀴즈 · 주택 경매 권리분석 웹앱" },
+            releaseNotes: { type: ["string", "null"], example: "365 퀴즈 및 경매 용어 사전 공식 웹앱 릴리스" },
+            minVersion: { type: ["string", "null"], example: "1.0.0" },
+            forceUpdate: { type: "boolean", example: false },
+            appUrl: { type: ["string", "null"], example: null },
+            isCurrent: { type: "boolean", example: true },
+            createdBy: { type: ["string", "null"], example: "system" },
+            createdAt: { type: ["string", "null"], example: "2026-12-22T05:00:00.000Z" },
+            updatedAt: { type: ["string", "null"], example: "2026-12-22T05:00:00.000Z" },
+          },
+        },
+        AppVersionPublicResponse: {
+          type: "object",
+          required: ["ok", "version", "isCurrent"],
+          properties: {
+            ok: { type: "boolean", example: true },
+            apiVersion: { type: "string", example: "1.42.0" },
+            id: { type: "integer", example: 1 },
+            version: { type: "string", example: "1.0.0" },
+            title: { type: ["string", "null"], example: "365 퀴즈 · 주택 경매 권리분석 웹앱" },
+            releaseNotes: { type: ["string", "null"], example: "365 퀴즈 및 경매 용어 사전 공식 웹앱 릴리스" },
+            minVersion: { type: ["string", "null"], example: "1.0.0" },
+            forceUpdate: { type: "boolean", example: false },
+            appUrl: { type: ["string", "null"], example: null },
+            isCurrent: { type: "boolean", example: true },
+            createdBy: { type: ["string", "null"], example: "system" },
+            createdAt: { type: ["string", "null"], example: "2026-12-22T05:00:00.000Z" },
+            updatedAt: { type: ["string", "null"], example: "2026-12-22T05:00:00.000Z" },
+            history: {
+              type: "array",
+              items: { $ref: "#/components/schemas/AppVersionItem" },
+              description: "history=true 전달 시 포함되는 이전 버전 목록",
+            },
+            totalVersions: { type: "integer", description: "등록된 총 버전 수", example: 1 },
+          },
+        },
         HealthResponse: {
           type: "object",
           required: ["ok", "service"],
