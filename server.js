@@ -101,6 +101,12 @@ const env = {
   ADMIN_TOKEN: process.env.ADMIN_TOKEN || localEnv.ADMIN_TOKEN || "admin-dev-secret",
   GEMINI_API_KEY: process.env.GEMINI_API_KEY || localEnv.GEMINI_API_KEY || "",
   GOOGLE_API_KEY: process.env.GOOGLE_API_KEY || localEnv.GOOGLE_API_KEY || "",
+  FIREBASE_SERVICE_ACCOUNT_JSON: process.env.FIREBASE_SERVICE_ACCOUNT_JSON || localEnv.FIREBASE_SERVICE_ACCOUNT_JSON || "",
+  FIREBASE_PROJECT_ID: process.env.FIREBASE_PROJECT_ID || localEnv.FIREBASE_PROJECT_ID || "",
+  FIREBASE_CLIENT_EMAIL: process.env.FIREBASE_CLIENT_EMAIL || localEnv.FIREBASE_CLIENT_EMAIL || "",
+  FIREBASE_PRIVATE_KEY: process.env.FIREBASE_PRIVATE_KEY || localEnv.FIREBASE_PRIVATE_KEY || "",
+  FRONTEND_APP_URL: process.env.FRONTEND_APP_URL || localEnv.FRONTEND_APP_URL || "https://auction-quiz.unbone80.workers.dev",
+  FCM_REMINDER_KST_HOUR: process.env.FCM_REMINDER_KST_HOUR || localEnv.FCM_REMINDER_KST_HOUR || "19",
 };
 
 app.use(async (req, res) => {

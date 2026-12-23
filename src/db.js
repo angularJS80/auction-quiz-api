@@ -75,6 +75,9 @@ CREATE INDEX IF NOT EXISTS idx_submissions_user_key ON submissions (user_key, qu
 export const SUBMISSIONS_USER_DAY_INDEX_SQL = `
 CREATE INDEX IF NOT EXISTS idx_submissions_user_day ON submissions (user_key, quiz_day, id DESC)`;
 
+export const SUBMISSIONS_USER_CREATED_INDEX_SQL = `
+CREATE INDEX IF NOT EXISTS idx_submissions_user_created ON submissions (user_key, created_at)`;
+
 export const QUESTION_REACTIONS_TABLE_SQL = `
 CREATE TABLE IF NOT EXISTS question_reactions (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -274,6 +277,19 @@ CREATE TABLE IF NOT EXISTS user_fcm_tokens (
 export const USER_FCM_TOKENS_USER_INDEX_SQL = `
 CREATE INDEX IF NOT EXISTS idx_user_fcm_tokens_user_key
 ON user_fcm_tokens (user_key, is_active, updated_at DESC)`;
+
+export const FCM_REMINDER_LOGS_TABLE_SQL = `
+CREATE TABLE IF NOT EXISTS fcm_reminder_logs (
+  user_key TEXT NOT NULL,
+  reminder_date TEXT NOT NULL,
+  sent_count INTEGER NOT NULL DEFAULT 1,
+  sent_at TEXT NOT NULL DEFAULT (datetime('now')),
+  PRIMARY KEY (user_key, reminder_date)
+)`;
+
+export const FCM_REMINDER_LOGS_DATE_INDEX_SQL = `
+CREATE INDEX IF NOT EXISTS idx_fcm_reminder_logs_date
+ON fcm_reminder_logs (reminder_date)`;
 
 export const GLOSSARY_TERMS_TABLE_SQL = `
 CREATE TABLE IF NOT EXISTS glossary_terms (
@@ -866,6 +882,7 @@ export async function ensureQuestionsSchema(db, options = {}) {
         db.prepare(SUBMISSIONS_INDEX_SQL),
         db.prepare(SUBMISSIONS_USER_INDEX_SQL),
         db.prepare(SUBMISSIONS_USER_DAY_INDEX_SQL),
+        db.prepare(SUBMISSIONS_USER_CREATED_INDEX_SQL),
         db.prepare(QUESTION_REACTIONS_TABLE_SQL),
         db.prepare(QUESTION_REACTIONS_INDEX_SQL),
         db.prepare(AI_AUTO_CONFIG_TABLE_SQL),
@@ -884,6 +901,8 @@ export async function ensureQuestionsSchema(db, options = {}) {
         db.prepare(USER_NOTIFICATION_SETTINGS_TABLE_SQL),
         db.prepare(USER_FCM_TOKENS_TABLE_SQL),
         db.prepare(USER_FCM_TOKENS_USER_INDEX_SQL),
+        db.prepare(FCM_REMINDER_LOGS_TABLE_SQL),
+        db.prepare(FCM_REMINDER_LOGS_DATE_INDEX_SQL),
         db.prepare(GLOSSARY_TERMS_TABLE_SQL),
         db.prepare(GLOSSARY_TERMS_INDEX_SQL),
         db.prepare(APP_VERSIONS_TABLE_SQL),
@@ -2852,15 +2871,22 @@ export async function addCommentToDb(db, questionId, userKey, content, options =
     throw err;
   }
 
-  const qRow = await db.prepare("SELECT id FROM questions WHERE id = ?1").bind(trimmedQId).first();
+  const qRow = await db
+    .prepare("SELECT id, no, category FROM questions WHERE id = ?1")
+    .bind(trimmedQId)
+    .first();
   if (!qRow) {
     const err = new Error("해당 문항을 찾을 수 없습니다.");
     err.status = 404;
     throw err;
   }
 
+  let parentRow = null;
   if (parentId !== null) {
-    const parentRow = await db.prepare("SELECT id FROM question_comments WHERE id = ?1 AND question_id = ?2").bind(parentId, trimmedQId).first();
+    parentRow = await db
+      .prepare("SELECT id, user_key FROM question_comments WHERE id = ?1 AND question_id = ?2")
+      .bind(parentId, trimmedQId)
+      .first();
     if (!parentRow) {
       const err = new Error("상위 답변(부모 댓글)을 찾을 수 없습니다.");
       err.status = 404;
@@ -2890,7 +2916,7 @@ export async function addCommentToDb(db, questionId, userKey, content, options =
     .first();
 
   const rawCreatedAuthor = created.author_name ? String(created.author_name).trim() : null;
-  return {
+  const resultObj = {
     id: Number(created.id),
     questionId: String(created.question_id),
     userKey: String(created.user_key),
@@ -2901,6 +2927,17 @@ export async function addCommentToDb(db, questionId, userKey, content, options =
     parentId: created.parent_id !== null ? Number(created.parent_id) : null,
     createdAt: String(created.created_at),
   };
+
+  Object.defineProperty(resultObj, "_pushContext", {
+    value: {
+      questionNo: Number(qRow.no),
+      category: qRow.category === "anyone" ? "anyone" : "essential",
+      parentUserKey: parentRow?.user_key ? String(parentRow.user_key) : null,
+    },
+    enumerable: false,
+  });
+
+  return resultObj;
 }
 
 export async function deleteCommentFromDb(db, commentId, userKey, isAdmin = false) {
@@ -5216,6 +5253,199 @@ export async function deleteUserFcmTokensFromDb(
     deletedCount,
     ...settings,
   };
+}
+
+export async function getCommentReplyPushTargetInDb(db, parentUserKey) {
+  await ensureQuestionsSchema(db);
+  const trimmedUser = String(parentUserKey ?? "").trim();
+  if (!trimmedUser) {
+    return { eligible: false, tokens: [] };
+  }
+
+  const [settingsRow, tokensRes] = await Promise.all([
+    db
+      .prepare(
+        `SELECT notifications_enabled, topics_json
+         FROM user_notification_settings
+         WHERE user_key = ?1
+         LIMIT 1`
+      )
+      .bind(trimmedUser)
+      .first(),
+    db
+      .prepare(
+        `SELECT fcm_token
+         FROM user_fcm_tokens
+         WHERE user_key = ?1 AND is_active = 1
+         ORDER BY updated_at DESC, id DESC`
+      )
+      .bind(trimmedUser)
+      .all(),
+  ]);
+
+  if (!settingsRow || Number(settingsRow.notifications_enabled) !== 1) {
+    return { eligible: false, tokens: [] };
+  }
+
+  let parsedTopics = null;
+  if (settingsRow.topics_json) {
+    try {
+      const obj = JSON.parse(settingsRow.topics_json);
+      if (obj && typeof obj === "object" && !Array.isArray(obj)) {
+        parsedTopics = obj;
+      }
+    } catch {
+      parsedTopics = null;
+    }
+  }
+  const topics = normalizeFcmTopicsConsentMap(undefined, parsedTopics);
+  if (topics.comment !== true) {
+    return { eligible: false, tokens: [] };
+  }
+
+  const tokens = (tokensRes?.results || [])
+    .map((r) => String(r.fcm_token ?? "").trim())
+    .filter(Boolean);
+
+  return {
+    eligible: tokens.length > 0,
+    tokens,
+  };
+}
+
+export async function deactivateFcmTokensInDb(db, tokens = []) {
+  await ensureQuestionsSchema(db);
+  const cleanTokens = [
+    ...new Set(
+      (Array.isArray(tokens) ? tokens : [])
+        .map((t) => String(t ?? "").trim())
+        .filter(Boolean)
+    ),
+  ];
+  if (cleanTokens.length === 0) return 0;
+
+  let updated = 0;
+  const CHUNK = 50;
+  for (let i = 0; i < cleanTokens.length; i += CHUNK) {
+    const chunk = cleanTokens.slice(i, i + CHUNK);
+    const placeholders = chunk.map((_, idx) => `?${idx + 1}`).join(", ");
+    const res = await db
+      .prepare(
+        `UPDATE user_fcm_tokens
+         SET is_active = 0, updated_at = datetime('now')
+         WHERE fcm_token IN (${placeholders})`
+      )
+      .bind(...chunk)
+      .run();
+    updated += Number(res?.meta?.changes ?? 0);
+  }
+  return updated;
+}
+
+export function getKstDateAndHourInfo(nowMs = Date.now()) {
+  const kstDateObj = new Date(nowMs + 9 * 60 * 60 * 1000);
+  const kstDate = kstDateObj.toISOString().slice(0, 10);
+  const kstHour = kstDateObj.getUTCHours();
+  const kstMinute = kstDateObj.getUTCMinutes();
+  const kstMidnightUtcMs = Date.parse(`${kstDate}T00:00:00+09:00`);
+  const kstDayStartUtcSqlite = new Date(kstMidnightUtcMs)
+    .toISOString()
+    .slice(0, 19)
+    .replace("T", " ");
+  return {
+    kstDate,
+    kstHour,
+    kstMinute,
+    kstDayStartUtcSqlite,
+  };
+}
+
+export async function getDailyReminderPushCandidatesFromDb(
+  db,
+  { kstDate, kstDayStartUtcSqlite, limit = 300 }
+) {
+  await ensureQuestionsSchema(db);
+  const safeLimit = Math.min(1000, Math.max(1, Math.trunc(Number(limit) || 300)));
+
+  const res = await db
+    .prepare(
+      `SELECT uns.user_key, uns.topics_json, uft.fcm_token
+       FROM user_notification_settings uns
+       INNER JOIN user_fcm_tokens uft
+         ON uft.user_key = uns.user_key
+        AND uft.is_active = 1
+       WHERE uns.notifications_enabled = 1
+         AND NOT EXISTS (
+           SELECT 1 FROM submissions s
+           WHERE s.user_key = uns.user_key
+             AND s.created_at >= ?1
+         )
+         AND NOT EXISTS (
+           SELECT 1 FROM fcm_reminder_logs r
+           WHERE r.user_key = uns.user_key
+             AND r.reminder_date = ?2
+         )
+       LIMIT ?3`
+    )
+    .bind(kstDayStartUtcSqlite, kstDate, safeLimit)
+    .all();
+
+  const grouped = new Map();
+  for (const row of res?.results || []) {
+    const userKey = String(row.user_key ?? "").trim();
+    const token = String(row.fcm_token ?? "").trim();
+    if (!userKey || !token) continue;
+
+    let parsedTopics = null;
+    if (row.topics_json) {
+      try {
+        const obj = JSON.parse(row.topics_json);
+        if (obj && typeof obj === "object" && !Array.isArray(obj)) {
+          parsedTopics = obj;
+        }
+      } catch {
+        parsedTopics = null;
+      }
+    }
+    const topics = normalizeFcmTopicsConsentMap(undefined, parsedTopics);
+    if (topics.today_question !== true) continue;
+
+    let entry = grouped.get(userKey);
+    if (!entry) {
+      entry = { userKey, tokens: [] };
+      grouped.set(userKey, entry);
+    }
+    entry.tokens.push(token);
+  }
+
+  return Array.from(grouped.values());
+}
+
+export async function recordDailyReminderSentInDb(db, kstDate, userEntries = []) {
+  await ensureQuestionsSchema(db);
+  if (!kstDate || !Array.isArray(userEntries) || userEntries.length === 0) return 0;
+
+  const statements = userEntries
+    .filter((e) => e?.userKey)
+    .map((e) =>
+      db
+        .prepare(
+          `INSERT INTO fcm_reminder_logs (user_key, reminder_date, sent_count, sent_at)
+           VALUES (?1, ?2, ?3, datetime('now'))
+           ON CONFLICT(user_key, reminder_date) DO UPDATE SET
+             sent_count = fcm_reminder_logs.sent_count + excluded.sent_count,
+             sent_at = datetime('now')`
+        )
+        .bind(String(e.userKey), String(kstDate), Math.max(1, Number(e.sentCount) || 1))
+    );
+
+  let recorded = 0;
+  const CHUNK = 50;
+  for (let i = 0; i < statements.length; i += CHUNK) {
+    await db.batch(statements.slice(i, i + CHUNK));
+    recorded += Math.min(CHUNK, statements.length - i);
+  }
+  return recorded;
 }
 
 // (Glossary normalization & validation helpers moved earlier for question ingestion hooks)

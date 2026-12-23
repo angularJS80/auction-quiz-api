@@ -41,6 +41,7 @@ import {
   SUPPORTED_AI_MODELS,
   addCommentToDb,
   checkNicknameAvailabilityInDb,
+  deactivateFcmTokensInDb,
   deleteAppVersionFromDb,
   deleteCommentFromDb,
   deleteGlossaryTermFromDb,
@@ -48,9 +49,13 @@ import {
   deleteWrongSubmissionsForQuestionsFromDb,
   extractAndRegisterGlossaryTermsFromAllQuestionsInDb,
   extractGlossaryTermsFromQuestion,
+  getCommentReplyPushTargetInDb,
+  getDailyReminderPushCandidatesFromDb,
   getFcmTopicByCode,
+  getKstDateAndHourInfo,
   getLatestAppVersionFromDb,
   listAppVersionsFromDb,
+  recordDailyReminderSentInDb,
   registerAppVersionInDb,
   updateAppVersionInDb,
   getGlossaryAutoConfigFromDb,
@@ -83,6 +88,12 @@ import {
   upsertUserNotificationSettingsAndTokenInDb,
   validateGlossaryTermInput,
 } from "./db.js";
+import {
+  buildCommentReplyPushPayload,
+  buildTodayQuestionReminderPushPayload,
+  isFcmConfigured,
+  sendFcmNotificationToTokens,
+} from "./fcm.js";
 
 const CORS_HEADERS = {
   "Access-Control-Allow-Origin": "*",
@@ -1403,8 +1414,184 @@ async function lookupOrGenerateGlossaryTerm(
   };
 }
 
+let lastDailyReminderCronPollAtMs = 0;
+
+async function dispatchCommentReplyPushNotification(env, createdComment, pushCtx) {
+  if (
+    !env?.DB ||
+    !createdComment ||
+    createdComment.parentId === null ||
+    !pushCtx?.parentUserKey ||
+    pushCtx.parentUserKey === createdComment.userKey
+  ) {
+    return { skipped: true, reason: "not_eligible_reply" };
+  }
+
+  if (!isFcmConfigured(env)) {
+    return { skipped: true, reason: "fcm_not_configured" };
+  }
+
+  try {
+    const target = await getCommentReplyPushTargetInDb(env.DB, pushCtx.parentUserKey);
+    if (!target.eligible || target.tokens.length === 0) {
+      return { skipped: true, reason: "opt_out_or_no_active_tokens" };
+    }
+
+    const payload = buildCommentReplyPushPayload(env, {
+      questionId: createdComment.questionId,
+      questionNo: pushCtx.questionNo ?? "",
+      category: pushCtx.category || "essential",
+      commentId: createdComment.parentId,
+      replyId: createdComment.id,
+      replyAuthorName: createdComment.authorName || createdComment.nickname || "사용자",
+      replyContent: createdComment.content,
+    });
+
+    const sendRes = await sendFcmNotificationToTokens(env, {
+      tokens: target.tokens,
+      notification: payload.notification,
+      data: payload.data,
+      androidPriority: "high",
+    });
+
+    if (sendRes.invalidTokens?.length > 0) {
+      await deactivateFcmTokensInDb(env.DB, sendRes.invalidTokens).catch(() => 0);
+    }
+
+    return sendRes;
+  } catch (err) {
+    return {
+      ok: false,
+      error: err instanceof Error ? err.message : String(err),
+    };
+  }
+}
+
+async function executeDailyQuizReminderPushTask(
+  env,
+  { force = false, dryRun = false, limit = 300 } = {}
+) {
+  if (!env?.DB) {
+    return { ok: false, skipped: true, reason: "no_db" };
+  }
+
+  const rawHour = Number(env?.FCM_REMINDER_KST_HOUR ?? 19);
+  const reminderHour = Number.isFinite(rawHour)
+    ? Math.min(23, Math.max(0, Math.trunc(rawHour)))
+    : 19;
+  const nowMs = Date.now();
+  const kst = getKstDateAndHourInfo(nowMs);
+
+  if (!force) {
+    if (!isFcmConfigured(env)) {
+      return { ok: true, skipped: true, reason: "fcm_not_configured", kstDate: kst.kstDate };
+    }
+    if (kst.kstHour < reminderHour || kst.kstHour >= 23) {
+      return {
+        ok: true,
+        skipped: true,
+        reason: "outside_reminder_window",
+        kstDate: kst.kstDate,
+        kstHour: kst.kstHour,
+        reminderHour,
+      };
+    }
+    if (nowMs - lastDailyReminderCronPollAtMs < 15 * 60 * 1000) {
+      return { ok: true, skipped: true, reason: "throttled", kstDate: kst.kstDate };
+    }
+    lastDailyReminderCronPollAtMs = nowMs;
+  }
+
+  const candidates = await getDailyReminderPushCandidatesFromDb(env.DB, {
+    kstDate: kst.kstDate,
+    kstDayStartUtcSqlite: kst.kstDayStartUtcSqlite,
+    limit,
+  });
+
+  if (dryRun) {
+    return {
+      ok: true,
+      dryRun: true,
+      configured: isFcmConfigured(env),
+      kstDate: kst.kstDate,
+      kstHour: kst.kstHour,
+      reminderHour,
+      candidateUserCount: candidates.length,
+      candidateTokenCount: candidates.reduce((sum, c) => sum + c.tokens.length, 0),
+    };
+  }
+
+  if (!isFcmConfigured(env)) {
+    return {
+      ok: false,
+      configured: false,
+      skipped: true,
+      reason: "fcm_not_configured",
+      kstDate: kst.kstDate,
+      candidateUserCount: candidates.length,
+    };
+  }
+
+  if (candidates.length === 0) {
+    return {
+      ok: true,
+      configured: true,
+      kstDate: kst.kstDate,
+      candidateUserCount: 0,
+      sentUserCount: 0,
+      sentMessageCount: 0,
+      failedMessageCount: 0,
+    };
+  }
+
+  const payload = buildTodayQuestionReminderPushPayload(env, { category: "essential" });
+  const sentUserEntries = [];
+  const allInvalidTokens = [];
+  let sentMessageCount = 0;
+  let failedMessageCount = 0;
+
+  for (const candidate of candidates) {
+    const res = await sendFcmNotificationToTokens(env, {
+      tokens: candidate.tokens,
+      notification: payload.notification,
+      data: payload.data,
+      androidPriority: "high",
+    });
+    sentMessageCount += res.sentCount || 0;
+    failedMessageCount += res.failedCount || 0;
+    if (res.invalidTokens?.length > 0) {
+      allInvalidTokens.push(...res.invalidTokens);
+    }
+    if ((res.sentCount || 0) > 0) {
+      sentUserEntries.push({
+        userKey: candidate.userKey,
+        sentCount: res.sentCount,
+      });
+    }
+  }
+
+  if (allInvalidTokens.length > 0) {
+    await deactivateFcmTokensInDb(env.DB, allInvalidTokens).catch(() => 0);
+  }
+  if (sentUserEntries.length > 0) {
+    await recordDailyReminderSentInDb(env.DB, kst.kstDate, sentUserEntries);
+  }
+
+  return {
+    ok: true,
+    configured: true,
+    kstDate: kst.kstDate,
+    kstHour: kst.kstHour,
+    candidateUserCount: candidates.length,
+    sentUserCount: sentUserEntries.length,
+    sentMessageCount,
+    failedMessageCount,
+    deactivatedTokenCount: allInvalidTokens.length,
+  };
+}
+
 export default {
-  async fetch(request, env) {
+  async fetch(request, env, ctx) {
     const url = new URL(request.url);
 
     if (request.method === "OPTIONS") {
@@ -2180,6 +2367,84 @@ export default {
       }
     }
 
+    const singleQuestionMatch = url.pathname.match(/^\/api\/(?:db\/)?questions\/([^/]+)$/);
+    if (singleQuestionMatch && request.method === "GET") {
+      if (!env.DB) {
+        return jsonResponse(
+          { ok: false, error: "D1 바인딩(DB)이 연결되어 있지 않습니다." },
+          500
+        );
+      }
+      let questionId;
+      try {
+        questionId = decodeURIComponent(singleQuestionMatch[1]).trim();
+      } catch {
+        return jsonResponse({ ok: false, error: "잘못된 문항 ID 인코딩입니다." }, 400);
+      }
+      if (!questionId) {
+        return jsonResponse({ ok: false, error: "문항 ID가 필요합니다." }, 400);
+      }
+      try {
+        const question = await getQuestionByIdFromDb(env.DB, questionId);
+        if (!question) {
+          return jsonResponse({ ok: false, error: "해당 ID의 문제를 찾을 수 없습니다." }, 404);
+        }
+
+        const auth = await resolveRequestAuth(request, env).catch(() => ({ authenticated: false, error: null }));
+        const queryUserKey = (
+          url.searchParams.get("userKey") ??
+          url.searchParams.get("user_key") ??
+          ""
+        ).trim();
+        const userKey = auth?.error
+          ? queryUserKey
+          : extractUserKey(request, { userKey: queryUserKey }, "", auth);
+
+        let enrichedQuestion = question;
+        if (userKey) {
+          const selections = await getUserLatestSelectionsFromDb(env.DB, userKey).catch(() => new Map());
+          const selection = selections.get(String(question.id));
+          if (selection) {
+            const selectedOptionIndex = Array.isArray(question.options)
+              ? question.options.findIndex((opt) => opt === selection.selectedOption)
+              : -1;
+            enrichedQuestion = {
+              ...question,
+              isSubmitted: true,
+              selectedOption: selection.selectedOption,
+              selectedOptionIndex: selectedOptionIndex >= 0 ? selectedOptionIndex : null,
+              submittedAt: selection.submittedAt || null,
+              submissionIsCorrect: selection.isCorrect,
+            };
+          } else {
+            enrichedQuestion = {
+              ...question,
+              isSubmitted: false,
+              selectedOption: null,
+              selectedOptionIndex: null,
+              submittedAt: null,
+              submissionIsCorrect: null,
+            };
+          }
+        }
+
+        return jsonResponse({
+          ok: true,
+          dataSource: "db",
+          question: enrichedQuestion,
+        });
+      } catch (err) {
+        return jsonResponse(
+          {
+            ok: false,
+            error: "단건 문제를 조회하는 중 오류가 발생했습니다.",
+            detail: err instanceof Error ? err.message : String(err),
+          },
+          500
+        );
+      }
+    }
+
     if (
       (url.pathname === "/api/feedback" ||
         url.pathname.match(/^\/api\/questions\/([^/]+)\/feedback$/)) &&
@@ -2863,6 +3128,19 @@ export default {
             displayName: created.nickname || authorName || auth.email || null,
           }).catch(() => null);
 
+          if (created.parentId !== null && created._pushContext) {
+            const pushPromise = dispatchCommentReplyPushNotification(
+              env,
+              created,
+              created._pushContext
+            );
+            if (ctx && typeof ctx.waitUntil === "function") {
+              ctx.waitUntil(pushPromise);
+            } else {
+              await pushPromise;
+            }
+          }
+
           return jsonResponse(
             {
               ok: true,
@@ -3452,6 +3730,51 @@ export default {
               : {}),
           },
           status
+        );
+      }
+    }
+
+    if (url.pathname === "/api/admin/fcm/status" && request.method === "GET") {
+      try {
+        const preview = await executeDailyQuizReminderPushTask(env, {
+          force: true,
+          dryRun: true,
+        });
+        return jsonResponse({
+          ok: true,
+          ...preview,
+        });
+      } catch (err) {
+        return jsonResponse(
+          {
+            ok: false,
+            error: "FCM 상태 조회 중 오류가 발생했습니다.",
+            detail: err instanceof Error ? err.message : String(err),
+          },
+          500
+        );
+      }
+    }
+
+    if (url.pathname === "/api/admin/fcm/run-reminders" && request.method === "POST") {
+      try {
+        const body = await request.json().catch(() => ({}));
+        const dryRun = Boolean(body?.dryRun ?? (url.searchParams.get("dryRun") === "true"));
+        const limit = body?.limit ?? url.searchParams.get("limit") ?? 300;
+        const result = await executeDailyQuizReminderPushTask(env, {
+          force: true,
+          dryRun,
+          limit,
+        });
+        return jsonResponse(result);
+      } catch (err) {
+        return jsonResponse(
+          {
+            ok: false,
+            error: "일일 리마인더 FCM 발송 실행 중 오류가 발생했습니다.",
+            detail: err instanceof Error ? err.message : String(err),
+          },
+          500
         );
       }
     }
@@ -5079,6 +5402,7 @@ export default {
         runAiQuestionAutoTask(),
         runStudyInfoAutoTask(),
         runGlossaryAutoTask(),
+        executeDailyQuizReminderPushTask(env),
       ]);
     };
 

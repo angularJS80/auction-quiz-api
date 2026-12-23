@@ -4,9 +4,20 @@
  * so both `/openapi.json` and `/docs` stay in sync for frontend developers.
  */
 
-export const API_VERSION = "1.43.0";
+export const API_VERSION = "1.44.0";
 
 export const API_CHANGELOG = [
+  {
+    version: "1.44.0",
+    date: "2026-12-23",
+    summary: "FCM HTTP v1 실제 발송(의견 답변 1:1 알림 & KST 저녁 미풀이 리마인더) 및 단건 문제 조회 API(GET /api/questions/{id}) 추가",
+    changes: [
+      "케이스 A: POST /api/questions/{id}/comments 에서 대댓글(parentId) 등록 시 원댓글 작성자의 comment 알림 동의 및 활성 FCM 토큰을 확인해 1:1 FCM HTTP v1 푸시 발송(문자열 data + targetUrl + notification 동시 포함, 본인 답글 제외)",
+      "케이스 B: Cron 스케줄러에서 KST 저녁 시간대(기본 19시~22시)에 오늘 제출 0건이고 today_question 알림 동의 상태인 사용자에게 1일 1회 리마인더 FCM 선별 발송 (fcm_reminder_logs로 중복 방지)",
+      "GET /api/questions/{id} (별칭 GET /api/db/questions/{id}) 단건 문제 조회 API 추가 (푸시 알림 딥링크 진입 최적화)",
+      "GET /api/admin/fcm/status 및 POST /api/admin/fcm/run-reminders 관리자 FCM 상태·즉시 실행/미리보기 엔드포인트 추가",
+    ],
+  },
   {
     version: "1.43.0",
     date: "2026-12-23",
@@ -952,6 +963,61 @@ export function getOpenApiSpec(serverOrigin = "") {
           },
         },
       },
+      "/api/questions/{id}": {
+        get: {
+          tags: ["User"],
+          operationId: "getQuestionById",
+          summary: "단건 문제 조회 (푸시 알림 딥링크 진입 최적화)",
+          description:
+            "문항 ID(`q_1` 등)로 D1 `questions` 테이블에서 단일 문항을 즉시 조회합니다. 선택 인증(`Authorization: Bearer <Supabase JWT>` 또는 `?userKey=...`)이 전달되면 해당 사용자의 최근 제출 상태(`isSubmitted`, `selectedOption`, `selectedOptionIndex`, `submissionIsCorrect`)도 함께 첨부해 반환합니다. (`/api/db/questions/{id}` 별칭 동일 지원)",
+          parameters: [
+            {
+              name: "id",
+              in: "path",
+              required: true,
+              schema: { type: "string", example: "q_1" },
+              description: "문항 ID",
+            },
+            {
+              name: "userKey",
+              in: "query",
+              required: false,
+              schema: { type: "string" },
+              description: "선택적 사용자 식별 키 (전달 시 해당 사용자의 제출 여부 포함)",
+            },
+          ],
+          responses: {
+            200: {
+              description: "단건 문항 조회 성공",
+              content: {
+                "application/json": {
+                  example: {
+                    ok: true,
+                    dataSource: "db",
+                    question: {
+                      id: "q_1",
+                      no: 1,
+                      category: "essential",
+                      categoryLabel: "필수 문제",
+                      level: "하",
+                      topic: "말소기준권리",
+                      q: "문제 본문",
+                      options: ["보기 1", "보기 2", "보기 3", "보기 4"],
+                      answer: 0,
+                      explain: "해설",
+                      studyInfo: "핵심 요약",
+                    },
+                  },
+                },
+              },
+            },
+            404: {
+              description: "해당 ID의 문제를 찾을 수 없음",
+              content: { "application/json": { schema: { $ref: "#/components/schemas/ErrorResponse" } } },
+            },
+          },
+        },
+      },
       "/api/submissions": {
         delete: {
           tags: ["User"],
@@ -1476,7 +1542,7 @@ export function getOpenApiSpec(serverOrigin = "") {
           operationId: "createQuestionComment",
           summary: "문항별 질문·의견 또는 답변 등록",
           description:
-            "특정 문항에 새로운 질문·의견을 등록하거나, 기존 의견에 대한 답변(대댓글, `parentId` 지정)을 등록합니다. (`Authorization: Bearer <Supabase JWT>` 인증 필수, 비로그인 요청 시 401 반환). 작성 시 랭크 점수(+10점, 하루 최대 5회)가 자동 적립되며 응답에 `rank` 요약이 포함됩니다.",
+            "특정 문항에 새로운 질문·의견을 등록하거나, 기존 의견에 대한 답변(대댓글, `parentId` 지정)을 등록합니다. (`Authorization: Bearer <Supabase JWT>` 인증 필수, 비로그인 요청 시 401 반환). 작성 시 랭크 점수(+10점, 하루 최대 5회)가 자동 적립되며 응답에 `rank` 요약이 포함됩니다. 또한 `parentId`가 있고 본인 댓글이 아닌 경우, 원댓글 작성자의 `comment` 알림 동의 및 활성 FCM 토큰을 확인해 FCM HTTP v1 1:1 답변 알림 푸시를 비동기로 발송합니다.",
           parameters: [
             {
               name: "id",
@@ -2793,6 +2859,46 @@ export function getOpenApiSpec(serverOrigin = "") {
               description: "관리자 인증 실패",
               content: { "application/json": { schema: { $ref: "#/components/schemas/ErrorResponse" } } },
             },
+          },
+        },
+      },
+      "/api/admin/fcm/status": {
+        get: {
+          tags: ["Admin"],
+          operationId: "adminGetFcmStatus",
+          summary: "[관리자] FCM 서비스 계정 연동 상태 및 오늘(KST) 미풀이 리마인더 대상 미리보기",
+          description:
+            "Firebase 서비스 계정 시크릿 설정 여부와 현재 시각 기준 KST 오늘 아직 문제를 풀지 않은 `today_question` 알림 동의 대상자 수/토큰 수를 확인합니다.",
+          responses: {
+            200: { description: "FCM 상태 조회 성공" },
+            401: { description: "관리자 인증 실패" },
+          },
+        },
+      },
+      "/api/admin/fcm/run-reminders": {
+        post: {
+          tags: ["Admin"],
+          operationId: "adminRunFcmReminders",
+          summary: "[관리자] 오늘 미풀이 사용자 FCM 리마인더 즉시 실행 (또는 dryRun 미리보기)",
+          description:
+            "KST 오늘 날짜 기준 제출 0건이고 `today_question` 알림에 동의한 사용자의 활성 토큰으로 리마인더 푸시를 즉시 선별 발송합니다. 이미 오늘 리마인더를 받은 사용자는 자동 제외됩니다.",
+          requestBody: {
+            required: false,
+            content: {
+              "application/json": {
+                schema: {
+                  type: "object",
+                  properties: {
+                    dryRun: { type: "boolean", default: false, description: "true 시 실제 발송 없이 대상 수만 집계" },
+                    limit: { type: "integer", default: 300, minimum: 1, maximum: 1000 },
+                  },
+                },
+              },
+            },
+          },
+          responses: {
+            200: { description: "리마인더 발송/집계 완료" },
+            401: { description: "관리자 인증 실패" },
           },
         },
       },
