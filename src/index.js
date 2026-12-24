@@ -5314,30 +5314,44 @@ export default {
       }
     };
 
+    const isLockedRunning = (config, nowMs) => {
+      if (config?.lastStatus !== "running" || !config?.updatedAt) return false;
+      const updatedMs = Date.parse(
+        config.updatedAt.endsWith("Z") ? config.updatedAt : `${config.updatedAt.replace(" ", "T")}Z`
+      );
+      return Number.isFinite(updatedMs) && nowMs - updatedMs < 10 * 60 * 1000;
+    };
+
     const runStudyInfoAutoTask = async () => {
       const config = await getStudyInfoAutoConfigFromDb(env.DB);
       const nowMs = Date.now();
-      if (!isDue(config, nowMs)) return;
-
-      const lock = await tryAcquireStudyInfoAutoRunLock(env.DB);
-      if (!lock.acquired) return;
+      if (!isDue(config, nowMs) || isLockedRunning(config, nowMs)) return;
 
       const nowIso = new Date(nowMs).toISOString();
       const nextRunAt = new Date(nowMs + config.intervalMinutes * 60 * 1000).toISOString();
 
       try {
         const targets = await getQuestionsMissingStudyInfoFromDb(env.DB, config.batchSize);
-        let updatedCount = 0;
-        if (targets.length > 0) {
-          const result = await generateStudyInfoWithGemini(env.DB, env, targets, config.model);
-          updatedCount = result.generatedCount;
+        if (targets.length === 0) {
+          await recordStudyInfoAutoRunResultInDb(env.DB, {
+            lastRunAt: nowIso,
+            nextRunAt,
+            lastStatus: "success",
+            lastUpdatedCount: 0,
+            lastError: null,
+          });
+          return;
         }
 
+        const lock = await tryAcquireStudyInfoAutoRunLock(env.DB);
+        if (!lock.acquired) return;
+
+        const result = await generateStudyInfoWithGemini(env.DB, env, targets, config.model);
         await recordStudyInfoAutoRunResultInDb(env.DB, {
           lastRunAt: nowIso,
           nextRunAt,
           lastStatus: "success",
-          lastUpdatedCount: updatedCount,
+          lastUpdatedCount: result.generatedCount,
           lastError: null,
         });
       } catch (err) {
@@ -5354,10 +5368,7 @@ export default {
     const runGlossaryAutoTask = async () => {
       const config = await getGlossaryAutoConfigFromDb(env.DB);
       const nowMs = Date.now();
-      if (!isDue(config, nowMs)) return;
-
-      const lock = await tryAcquireGlossaryAutoRunLock(env.DB);
-      if (!lock.acquired) return;
+      if (!isDue(config, nowMs) || isLockedRunning(config, nowMs)) return;
 
       const nowIso = new Date(nowMs).toISOString();
       const nextRunAt = new Date(nowMs + config.intervalMinutes * 60 * 1000).toISOString();
@@ -5368,19 +5379,51 @@ export default {
         : null;
 
       try {
-        const result = await executeGlossaryAutoCollectionTask(env.DB, env, {
-          batchSize: config.batchSize,
-          model: config.model,
-          extractFromQuestions: config.extractFromQuestions,
-          sinceUpdatedAt,
-        });
+        let extractedCount = 0;
+        if (config.extractFromQuestions !== false) {
+          let offset = 0;
+          const pageLimit = 1000;
+          while (offset < 10000) {
+            const scanRes = await extractAndRegisterGlossaryTermsFromAllQuestionsInDb(env.DB, {
+              limit: pageLimit,
+              offset,
+              dryRun: false,
+              sinceUpdatedAt,
+            });
+            extractedCount += scanRes.newlyRegisteredCount;
+            if (scanRes.scannedQuestions < pageLimit) break;
+            offset += pageLimit;
+          }
+        }
 
+        const targets = await getGlossaryTermsMissingDescriptionFromDb(env.DB, config.batchSize);
+        if (targets.length === 0) {
+          await recordGlossaryAutoRunResultInDb(env.DB, {
+            lastRunAt: nowIso,
+            nextRunAt,
+            lastStatus: "success",
+            lastExtractedCount: extractedCount,
+            lastUpdatedCount: 0,
+            lastError: null,
+          });
+          return;
+        }
+
+        const lock = await tryAcquireGlossaryAutoRunLock(env.DB);
+        if (!lock.acquired) return;
+
+        const genRes = await generateGlossaryDescriptionsBatchWithGemini(
+          env.DB,
+          env,
+          targets,
+          config.model
+        );
         await recordGlossaryAutoRunResultInDb(env.DB, {
           lastRunAt: nowIso,
           nextRunAt,
           lastStatus: "success",
-          lastExtractedCount: result.extractedCount,
-          lastUpdatedCount: result.generatedCount,
+          lastExtractedCount: extractedCount,
+          lastUpdatedCount: genRes.generatedCount,
           lastError: null,
         });
       } catch (err) {
