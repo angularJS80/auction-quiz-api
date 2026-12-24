@@ -3128,6 +3128,7 @@ export default {
             displayName: created.nickname || authorName || auth.email || null,
           }).catch(() => null);
 
+          console.log("[FCM_DEBUG] isSend:", created.parentId !== null && created._pushContext);
           if (created.parentId !== null && created._pushContext) {
             const pushPromise = dispatchCommentReplyPushNotification(
               env,
