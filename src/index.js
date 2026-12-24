@@ -98,19 +98,68 @@ import {
 const CORS_HEADERS = {
   "Access-Control-Allow-Origin": "*",
   "Access-Control-Allow-Methods": "GET, POST, PUT, PATCH, DELETE, OPTIONS",
-  "Access-Control-Allow-Headers": "Content-Type, Authorization, X-Admin-Token, X-User-Key",
+  "Access-Control-Allow-Headers":
+    "Content-Type, Authorization, X-Admin-Token, X-User-Key, If-None-Match",
+  "Access-Control-Expose-Headers": "ETag",
 };
 
 const BANK_TITLE = "365 퀴즈 · 주택 경매 권리분석 문제은행";
 const BANK_MODE = "365-day-cyclic-bank";
 
-function jsonResponse(data, status = 200) {
+function jsonResponse(data, status = 200, extraHeaders = {}) {
   return new Response(JSON.stringify(data), {
     status,
     headers: {
       "Content-Type": "application/json; charset=utf-8",
       ...CORS_HEADERS,
+      ...extraHeaders,
     },
+  });
+}
+
+function notModifiedResponse(etag, extraHeaders = {}) {
+  return new Response(null, {
+    status: 304,
+    headers: {
+      ...CORS_HEADERS,
+      ...(etag ? { ETag: etag } : {}),
+      ...extraHeaders,
+    },
+  });
+}
+
+function buildStrongEtag(seed) {
+  const str = String(seed ?? "");
+  let h1 = 0x811c9dc5;
+  let h2 = 0x9e3779b9;
+  for (let i = 0; i < str.length; i++) {
+    const ch = str.charCodeAt(i);
+    h1 ^= ch;
+    h1 = Math.imul(h1, 0x01000193);
+    h2 ^= ch + ((h1 >>> 1) & 0xff);
+    h2 = Math.imul(h2, 0x85ebca6b);
+  }
+  const part1 = (h1 >>> 0).toString(16).padStart(8, "0");
+  const part2 = (h2 >>> 0).toString(16).padStart(8, "0");
+  return `"${part1}${part2}"`;
+}
+
+function normalizeEtagValue(raw) {
+  return String(raw ?? "")
+    .trim()
+    .replace(/^W\//i, "");
+}
+
+function matchesIfNoneMatch(request, etag) {
+  if (!request || !etag) return false;
+  const header = request.headers.get("If-None-Match");
+  if (!header) return false;
+  const target = normalizeEtagValue(etag);
+  return header.split(",").some((token) => {
+    const candidate = token.trim();
+    if (!candidate) return false;
+    if (candidate === "*") return true;
+    return normalizeEtagValue(candidate) === target;
   });
 }
 
@@ -148,24 +197,177 @@ export function resolveKvBinding(env) {
   return { kv: null, bindingName: null };
 }
 
+const META_MEMORY_TTL_MS = 60 * 1000;
+const DELETED_LOG_MAX_ENTRIES = 500;
+const DELETED_LOG_RETENTION_MS = 90 * 24 * 60 * 60 * 1000;
+let cachedMetaSnapshot = null;
+
+function invalidateCacheMetaMemory() {
+  cachedMetaSnapshot = null;
+}
+
+function parseIsoOrSqliteMs(raw) {
+  if (!raw) return NaN;
+  const s = String(raw).trim();
+  if (!s) return NaN;
+  const normalized = s.includes("T")
+    ? s.endsWith("Z") || /[+-]\d{2}:\d{2}$/.test(s)
+      ? s
+      : `${s}Z`
+    : /^\d{4}-\d{2}-\d{2}$/.test(s)
+      ? `${s}T00:00:00.000Z`
+      : `${s.replace(" ", "T")}Z`;
+  return Date.parse(normalized);
+}
+
 function getLatestUpdatedAtIso(items, fallbackIso) {
   let maxMs = NaN;
   let maxRaw = null;
   for (const item of items || []) {
     const raw = item?.updatedAt || item?.updated_at || "";
-    if (!raw) continue;
-    const normalized = String(raw).includes("T")
-      ? String(raw).endsWith("Z")
-        ? String(raw)
-        : `${String(raw)}Z`
-      : `${String(raw).replace(" ", "T")}Z`;
-    const ms = Date.parse(normalized);
+    const ms = parseIsoOrSqliteMs(raw);
     if (Number.isFinite(ms) && (!Number.isFinite(maxMs) || ms > maxMs)) {
       maxMs = ms;
       maxRaw = new Date(ms).toISOString();
     }
   }
   return maxRaw || fallbackIso;
+}
+
+function stripUserSubmissionFields(question) {
+  if (!question || typeof question !== "object") return question;
+  const {
+    isSubmitted: _isSubmitted,
+    selectedOption: _selectedOption,
+    selectedOptionIndex: _selectedOptionIndex,
+    submittedAt: _submittedAt,
+    submissionIsCorrect: _submissionIsCorrect,
+    ...publicQuestion
+  } = question;
+  return publicQuestion;
+}
+
+function buildBundleEtag(meta, category = "all") {
+  const version = meta?.version || meta?.questionsServerUpdatedAt || meta?.updatedAt || "empty";
+  const count = meta?.questionsCount ?? 0;
+  const lastDeleted = meta?.lastDeletedAt || "";
+  return buildStrongEtag(`qbundle:${category}:${version}:${count}:${lastDeleted}`);
+}
+
+function buildMetaEtag(meta) {
+  if (!meta) return buildStrongEtag("cache_meta:empty");
+  return buildStrongEtag(
+    `meta:${meta.version || ""}:${meta.questionsServerUpdatedAt || ""}:${meta.glossaryServerUpdatedAt || ""}:${meta.lastDeletedAt || ""}:${meta.questionsCount ?? ""}:${meta.glossaryCount ?? ""}`
+  );
+}
+
+async function getCacheMetaFast(env, { forceFresh = false } = {}) {
+  const { kv, bindingName } = resolveKvBinding(env);
+  if (!kv || typeof kv.get !== "function") {
+    return { kv: null, bindingName: null, meta: null };
+  }
+
+  const nowMs = Date.now();
+  if (
+    !forceFresh &&
+    cachedMetaSnapshot &&
+    cachedMetaSnapshot.bindingName === bindingName &&
+    nowMs - cachedMetaSnapshot.fetchedAtMs < META_MEMORY_TTL_MS
+  ) {
+    return { kv, bindingName, meta: cachedMetaSnapshot.meta };
+  }
+
+  let meta = null;
+  try {
+    const metaRaw = await kv.get("cache_meta");
+    if (metaRaw) {
+      meta = JSON.parse(metaRaw);
+    }
+  } catch (err) {
+    console.error("[KV_CACHE] cache_meta read failed:", err);
+  }
+
+  cachedMetaSnapshot = { bindingName, meta, fetchedAtMs: nowMs };
+  return { kv, bindingName, meta };
+}
+
+async function readDeletedQuestionsLog(kv) {
+  if (!kv || typeof kv.get !== "function") return [];
+  try {
+    const raw = await kv.get("questions_deleted_log");
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed : [];
+  } catch (err) {
+    console.error("[KV_CACHE] questions_deleted_log read failed:", err);
+    return [];
+  }
+}
+
+async function appendDeletedQuestionsLog(kv, deletedIds, nowIso) {
+  if (!kv || typeof kv.put !== "function" || !Array.isArray(deletedIds) || deletedIds.length === 0) {
+    return { entries: [], lastDeletedAt: null };
+  }
+  const existing = await readDeletedQuestionsLog(kv);
+  const cutoffMs = Date.now() - DELETED_LOG_RETENTION_MS;
+  const byId = new Map();
+
+  for (const entry of existing) {
+    const id = String(entry?.id ?? "").trim();
+    const ms = parseIsoOrSqliteMs(entry?.deletedAt);
+    if (!id || !Number.isFinite(ms) || ms < cutoffMs) continue;
+    byId.set(id, { id, deletedAt: new Date(ms).toISOString() });
+  }
+  for (const rawId of deletedIds) {
+    const id = String(rawId ?? "").trim();
+    if (!id) continue;
+    byId.set(id, { id, deletedAt: nowIso });
+  }
+
+  const merged = Array.from(byId.values())
+    .sort((a, b) => parseIsoOrSqliteMs(a.deletedAt) - parseIsoOrSqliteMs(b.deletedAt))
+    .slice(-DELETED_LOG_MAX_ENTRIES);
+
+  await kv.put("questions_deleted_log", JSON.stringify(merged));
+  const lastDeletedAt = merged.length > 0 ? merged[merged.length - 1].deletedAt : nowIso;
+  return { entries: merged, lastDeletedAt };
+}
+
+function filterDeletedIdsSince(deletedEntries, sinceMs) {
+  if (!Array.isArray(deletedEntries) || deletedEntries.length === 0 || !Number.isFinite(sinceMs)) {
+    return [];
+  }
+  const ids = [];
+  const seen = new Set();
+  for (const entry of deletedEntries) {
+    const id = String(entry?.id ?? "").trim();
+    if (!id || seen.has(id)) continue;
+    const deletedMs = parseIsoOrSqliteMs(entry?.deletedAt);
+    if (Number.isFinite(deletedMs) && deletedMs >= sinceMs) {
+      seen.add(id);
+      ids.push(id);
+    }
+  }
+  return ids;
+}
+
+function filterQuestionsSince(questions, sinceMs) {
+  if (!Array.isArray(questions) || !Number.isFinite(sinceMs)) return questions || [];
+  return questions.filter((q) => {
+    const updatedMs = parseIsoOrSqliteMs(q?.updatedAt || q?.updated_at);
+    return !Number.isFinite(updatedMs) || updatedMs >= sinceMs;
+  });
+}
+
+function scheduleKvTask(ctx, promise) {
+  const safe = Promise.resolve(promise).catch((err) => {
+    console.error("[KV_CACHE] background task failed:", err);
+  });
+  if (ctx && typeof ctx.waitUntil === "function") {
+    ctx.waitUntil(safe);
+    return null;
+  }
+  return safe;
 }
 
 async function fetchAllGlossaryTermsForBundle(db) {
@@ -186,6 +388,176 @@ async function fetchAllGlossaryTermsForBundle(db) {
   return items;
 }
 
+async function recordQuestionsMutationInKv(
+  env,
+  ctx,
+  {
+    action = "update",
+    upsertedQuestions = [],
+    deletedIds = [],
+    studyInfoEntries = [],
+    fullRefresh = false,
+    totalCount = null,
+    syncedBy = "system",
+  } = {}
+) {
+  const { kv, bindingName } = resolveKvBinding(env);
+  if (!kv || typeof kv.put !== "function") return;
+
+  invalidateCacheMetaMemory();
+
+  const task = (async () => {
+    const nowMs = Date.now();
+    const nowIso = new Date(nowMs).toISOString();
+    const version = `q_${nowMs}`;
+
+    let existingMeta = null;
+    try {
+      const metaRaw = await kv.get("cache_meta");
+      if (metaRaw) existingMeta = JSON.parse(metaRaw);
+    } catch (err) {
+      console.error("[KV_CACHE] cache_meta read during mutation failed:", err);
+    }
+
+    let lastDeletedAt = existingMeta?.lastDeletedAt || null;
+    if (Array.isArray(deletedIds) && deletedIds.length > 0) {
+      const deletedRes = await appendDeletedQuestionsLog(kv, deletedIds, nowIso);
+      lastDeletedAt = deletedRes.lastDeletedAt || nowIso;
+    }
+
+    let finalQuestionsCount =
+      typeof totalCount === "number" && Number.isFinite(totalCount)
+        ? totalCount
+        : existingMeta?.questionsCount ?? null;
+
+    if (fullRefresh && env.DB) {
+      const rawQuestions = await getQuestionsFromDb(env.DB, {});
+      const publicQuestions = rawQuestions.map((q) => stripUserSubmissionFields(q));
+      finalQuestionsCount = publicQuestions.length;
+      const meta = {
+        ...(existingMeta || {}),
+        version,
+        updatedAt: nowIso,
+        serverUpdatedAt: nowIso,
+        questionsServerUpdatedAt: nowIso,
+        glossaryServerUpdatedAt: existingMeta?.glossaryServerUpdatedAt || null,
+        lastDeletedAt,
+        questionsCount: finalQuestionsCount,
+        glossaryCount: existingMeta?.glossaryCount ?? null,
+        syncedBy,
+        trigger: action,
+        bindingName,
+      };
+      meta.etag = buildBundleEtag(meta, "all");
+
+      await Promise.all([
+        kv.put(
+          "questions_bundle",
+          JSON.stringify({
+            version,
+            etag: meta.etag,
+            updatedAt: nowIso,
+            serverUpdatedAt: nowIso,
+            count: publicQuestions.length,
+            questions: publicQuestions,
+          })
+        ),
+        kv.put("cache_meta", JSON.stringify(meta)),
+      ]);
+      cachedMetaSnapshot = { bindingName, meta, fetchedAtMs: Date.now() };
+      return;
+    }
+
+    // Small targeted mutation: patch existing KV bundle in place if present (0 extra D1 reads)
+    const shouldPatchBundle =
+      (Array.isArray(upsertedQuestions) && upsertedQuestions.length > 0) ||
+      (Array.isArray(deletedIds) && deletedIds.length > 0) ||
+      (Array.isArray(studyInfoEntries) && studyInfoEntries.length > 0);
+
+    let bundlePutPromise = null;
+    if (shouldPatchBundle) {
+      try {
+        const cachedRaw = await kv.get("questions_bundle");
+        if (cachedRaw) {
+          const parsedBundle = JSON.parse(cachedRaw);
+          if (Array.isArray(parsedBundle?.questions)) {
+            const byId = new Map();
+            for (const q of parsedBundle.questions) {
+              if (q?.id !== undefined) byId.set(String(q.id), stripUserSubmissionFields(q));
+            }
+            for (const rawDelId of deletedIds || []) {
+              const delId = String(rawDelId ?? "").trim();
+              if (delId) byId.delete(delId);
+            }
+            for (const q of upsertedQuestions || []) {
+              if (q?.id !== undefined) {
+                const cleaned = stripUserSubmissionFields(q);
+                byId.set(String(cleaned.id), { ...cleaned, updatedAt: nowIso });
+              }
+            }
+            for (const entry of studyInfoEntries || []) {
+              const id = String(entry?.id ?? "").trim();
+              if (!id || !byId.has(id)) continue;
+              byId.set(id, {
+                ...byId.get(id),
+                studyInfo: String(entry.studyInfo ?? ""),
+                updatedAt: nowIso,
+              });
+            }
+
+            const patchedQuestions = Array.from(byId.values()).sort(
+              (a, b) => Number(a.no ?? 0) - Number(b.no ?? 0) || String(a.id).localeCompare(String(b.id))
+            );
+            finalQuestionsCount = patchedQuestions.length;
+
+            const nextEtag = buildBundleEtag(
+              { version, questionsCount: finalQuestionsCount, lastDeletedAt },
+              "all"
+            );
+            bundlePutPromise = kv.put(
+              "questions_bundle",
+              JSON.stringify({
+                version,
+                etag: nextEtag,
+                updatedAt: nowIso,
+                serverUpdatedAt: nowIso,
+                count: patchedQuestions.length,
+                questions: patchedQuestions,
+              })
+            );
+          }
+        }
+      } catch (patchErr) {
+        console.error("[KV_CACHE] questions_bundle patch failed:", patchErr);
+      }
+    }
+
+    const meta = {
+      ...(existingMeta || {}),
+      version,
+      updatedAt: nowIso,
+      serverUpdatedAt: nowIso,
+      questionsServerUpdatedAt: nowIso,
+      glossaryServerUpdatedAt: existingMeta?.glossaryServerUpdatedAt || null,
+      lastDeletedAt,
+      questionsCount: finalQuestionsCount,
+      glossaryCount: existingMeta?.glossaryCount ?? null,
+      syncedBy,
+      trigger: action,
+      bindingName,
+    };
+    meta.etag = buildBundleEtag(meta, "all");
+
+    const writes = [kv.put("cache_meta", JSON.stringify(meta))];
+    if (bundlePutPromise) writes.push(bundlePutPromise);
+    await Promise.all(writes);
+    cachedMetaSnapshot = { bindingName, meta, fetchedAtMs: Date.now() };
+  })();
+
+  const pending = scheduleKvTask(ctx, task);
+  if (pending) await pending;
+}
+
 async function syncAllBundlesToKv(env, { syncedBy = "system", trigger = "manual" } = {}) {
   const { kv: availableKv, bindingName } = resolveKvBinding(env);
   if (!availableKv || typeof availableKv.put !== "function") {
@@ -194,9 +566,13 @@ async function syncAllBundlesToKv(env, { syncedBy = "system", trigger = "manual"
       kvBound: false,
       bindingName: null,
       kvPutCount: 0,
+      version: null,
+      etag: null,
       syncedAt: null,
+      serverUpdatedAt: null,
       questionsServerUpdatedAt: null,
       glossaryServerUpdatedAt: null,
+      lastDeletedAt: null,
       questionsCount: 0,
       glossaryCount: 0,
       syncedBy,
@@ -204,30 +580,46 @@ async function syncAllBundlesToKv(env, { syncedBy = "system", trigger = "manual"
     };
   }
 
-  const nowIso = new Date().toISOString();
-  const [questions, glossaryItems] = await Promise.all([
+  invalidateCacheMetaMemory();
+  const nowMs = Date.now();
+  const nowIso = new Date(nowMs).toISOString();
+  const version = `v_${nowMs}`;
+
+  const [rawQuestions, glossaryItems, deletedEntries] = await Promise.all([
     getQuestionsFromDb(env.DB, {}),
     fetchAllGlossaryTermsForBundle(env.DB),
+    readDeletedQuestionsLog(availableKv),
   ]);
 
-  const questionsServerUpdatedAt = getLatestUpdatedAtIso(questions, nowIso);
+  const questions = rawQuestions.map((q) => stripUserSubmissionFields(q));
+  const latestQ = getLatestUpdatedAtIso(questions, nowIso);
+  const questionsServerUpdatedAt =
+    parseIsoOrSqliteMs(latestQ) >= nowMs ? latestQ : nowIso;
   const glossaryServerUpdatedAt = getLatestUpdatedAtIso(glossaryItems, nowIso);
+  const lastDeletedAt =
+    deletedEntries.length > 0 ? deletedEntries[deletedEntries.length - 1].deletedAt : null;
 
   const meta = {
+    version,
     updatedAt: nowIso,
+    serverUpdatedAt: questionsServerUpdatedAt,
     questionsServerUpdatedAt,
     glossaryServerUpdatedAt,
+    lastDeletedAt,
     questionsCount: questions.length,
     glossaryCount: glossaryItems.length,
     syncedBy,
     trigger,
     bindingName,
   };
+  meta.etag = buildBundleEtag(meta, "all");
 
   await Promise.all([
     availableKv.put(
       "questions_bundle",
       JSON.stringify({
+        version,
+        etag: meta.etag,
         updatedAt: nowIso,
         serverUpdatedAt: questionsServerUpdatedAt,
         count: questions.length,
@@ -237,6 +629,7 @@ async function syncAllBundlesToKv(env, { syncedBy = "system", trigger = "manual"
     availableKv.put(
       "glossary_bundle",
       JSON.stringify({
+        version,
         updatedAt: nowIso,
         serverUpdatedAt: glossaryServerUpdatedAt,
         count: glossaryItems.length,
@@ -246,14 +639,20 @@ async function syncAllBundlesToKv(env, { syncedBy = "system", trigger = "manual"
     availableKv.put("cache_meta", JSON.stringify(meta)),
   ]);
 
+  cachedMetaSnapshot = { bindingName, meta, fetchedAtMs: Date.now() };
+
   return {
     ok: true,
     kvBound: true,
     bindingName,
     kvPutCount: 3,
+    version,
+    etag: meta.etag,
     syncedAt: nowIso,
+    serverUpdatedAt: questionsServerUpdatedAt,
     questionsServerUpdatedAt,
     glossaryServerUpdatedAt,
+    lastDeletedAt,
     questionsCount: questions.length,
     glossaryCount: glossaryItems.length,
     syncedBy,
@@ -394,6 +793,25 @@ function parseQuestionsQuery(url) {
     startDay = parsedStart;
   }
 
+  const sinceRaw = (
+    url.searchParams.get("sinceUpdatedAt") ??
+    url.searchParams.get("since") ??
+    url.searchParams.get("modifiedAfter") ??
+    ""
+  ).trim();
+  let sinceUpdatedAt = null;
+  let sinceMs = NaN;
+  if (sinceRaw) {
+    const parsedMs = parseIsoOrSqliteMs(sinceRaw);
+    if (!Number.isFinite(parsedMs)) {
+      return {
+        error: "sinceUpdatedAt(또는 since) 파라미터는 유효한 ISO-8601 시각(예: 2026-12-24T00:00:00Z)이어야 합니다.",
+      };
+    }
+    sinceUpdatedAt = new Date(parsedMs).toISOString();
+    sinceMs = parsedMs;
+  }
+
   const filters = {};
   if (categoryFilter) filters.category = categoryFilter;
   if (search) filters.search = search;
@@ -401,6 +819,7 @@ function parseQuestionsQuery(url) {
   if (level) filters.level = level;
   if (authorKey) filters.authorKey = authorKey;
   if (sort !== "no_asc") filters.sort = sort;
+  if (sinceUpdatedAt) filters.sinceUpdatedAt = sinceUpdatedAt;
 
   return {
     dayNum,
@@ -414,6 +833,8 @@ function parseQuestionsQuery(url) {
     matchRank,
     tierOverride,
     startDay,
+    sinceUpdatedAt,
+    sinceMs,
     filters,
   };
 }
@@ -921,6 +1342,15 @@ async function generateAndInsertAiQuestions(db, env, options = {}) {
     throw err;
   }
 
+  if (createdQuestions.length > 0) {
+    await recordQuestionsMutationInKv(env, options.ctx || null, {
+      action: "ai_generate",
+      upsertedQuestions: createdQuestions,
+      totalCount: lastTotal,
+      syncedBy: defaultAuthorKey || "ai-generator",
+    });
+  }
+
   return {
     category: normalizedCategory,
     categoryLabel: getCategoryLabel(normalizedCategory),
@@ -1092,6 +1522,11 @@ ${questionsBlock}`;
   const entries = Array.from(entryMap.values());
   if (entries.length > 0) {
     await updateQuestionStudyInfoBatchInDb(db, entries);
+    await recordQuestionsMutationInKv(env, null, {
+      action: "study_info_update",
+      studyInfoEntries: entries,
+      syncedBy: "study-info-generator",
+    });
   }
 
   return {
@@ -1767,7 +2202,15 @@ export default {
       return new Response(null, { status: 204, headers: CORS_HEADERS });
     }
 
-    if (env.DB && url.pathname.startsWith("/api/")) {
+    const skipSchemaAutoInit =
+      url.pathname === "/api/cache/meta" ||
+      url.pathname === "/api/questions/bundle" ||
+      url.pathname === "/api/admin/cache/status" ||
+      url.pathname === "/api/openapi.json" ||
+      ((url.pathname === "/api/db/questions" || url.pathname === "/api/questions") &&
+        request.method === "GET");
+
+    if (env.DB && url.pathname.startsWith("/api/") && !skipSchemaAutoInit) {
       try {
         await ensureQuestionsSchema(env.DB);
       } catch (err) {
@@ -2155,6 +2598,11 @@ export default {
         let seededCount = 0;
         if (shouldSeed) {
           seededCount = await seedQuestionsToDb(env.DB, seedQuestions);
+          await recordQuestionsMutationInKv(env, ctx, {
+            action: "seed",
+            fullRefresh: true,
+            syncedBy: adminAuth?.sub || "admin",
+          });
         } else {
           await ensureQuestionsSchema(env.DB, { force: true });
         }
@@ -2230,6 +2678,319 @@ export default {
       }
     }
 
+    if (url.pathname === "/api/cache/meta" && request.method === "GET") {
+      try {
+        const { kv, meta } = await getCacheMetaFast(env);
+        const etag = buildMetaEtag(meta);
+        const cacheHeaders = {
+          "Cache-Control": "public, max-age=30, stale-while-revalidate=60",
+          ETag: etag,
+        };
+
+        if (matchesIfNoneMatch(request, etag)) {
+          return notModifiedResponse(etag, {
+            "Cache-Control": cacheHeaders["Cache-Control"],
+          });
+        }
+
+        if (!kv) {
+          return jsonResponse(
+            {
+              ok: true,
+              kvBound: false,
+              synced: false,
+              version: null,
+              serverUpdatedAt: null,
+              questionsServerUpdatedAt: null,
+              glossaryServerUpdatedAt: null,
+              lastDeletedAt: null,
+              questionsCount: null,
+              glossaryCount: null,
+              updatedAt: null,
+              etag,
+            },
+            200,
+            cacheHeaders
+          );
+        }
+
+        return jsonResponse(
+          {
+            ok: true,
+            kvBound: true,
+            synced: Boolean(meta),
+            version: meta?.version || null,
+            serverUpdatedAt: meta?.questionsServerUpdatedAt || meta?.serverUpdatedAt || meta?.updatedAt || null,
+            questionsServerUpdatedAt: meta?.questionsServerUpdatedAt || null,
+            glossaryServerUpdatedAt: meta?.glossaryServerUpdatedAt || null,
+            lastDeletedAt: meta?.lastDeletedAt || null,
+            questionsCount: typeof meta?.questionsCount === "number" ? meta.questionsCount : null,
+            glossaryCount: typeof meta?.glossaryCount === "number" ? meta.glossaryCount : null,
+            updatedAt: meta?.updatedAt || null,
+            etag,
+          },
+          200,
+          cacheHeaders
+        );
+      } catch (err) {
+        return jsonResponse(
+          {
+            ok: false,
+            error: "캐시 메타 정보를 조회하는 중 오류가 발생했습니다.",
+            detail: err instanceof Error ? err.message : String(err),
+          },
+          500
+        );
+      }
+    }
+
+    if (url.pathname === "/api/questions/bundle" && request.method === "GET") {
+      try {
+        const categoryParam = (url.searchParams.get("category") ?? "").trim();
+        let categoryFilter = null;
+        if (categoryParam) {
+          const normalized = normalizeCategoryValue(categoryParam);
+          if (normalized === undefined) {
+            return jsonResponse(
+              {
+                ok: false,
+                error: "category 파라미터는 essential(필수 문제), anyone(누구나 문제) 또는 all 이어야 합니다.",
+              },
+              400
+            );
+          }
+          categoryFilter = normalized === "essential" || normalized === "anyone" ? normalized : null;
+        }
+        const categoryKey = categoryFilter || "all";
+
+        const sinceRaw = (
+          url.searchParams.get("sinceUpdatedAt") ??
+          url.searchParams.get("since") ??
+          url.searchParams.get("modifiedAfter") ??
+          ""
+        ).trim();
+        let sinceUpdatedAt = null;
+        let sinceMs = NaN;
+        if (sinceRaw) {
+          const parsedMs = parseIsoOrSqliteMs(sinceRaw);
+          if (!Number.isFinite(parsedMs)) {
+            return jsonResponse(
+              {
+                ok: false,
+                error: "sinceUpdatedAt(또는 since) 파라미터는 유효한 ISO-8601 시각(예: 2026-12-24T00:00:00Z)이어야 합니다.",
+              },
+              400
+            );
+          }
+          sinceUpdatedAt = new Date(parsedMs).toISOString();
+          sinceMs = parsedMs;
+        }
+
+        const { kv, bindingName, meta } = await getCacheMetaFast(env);
+        const metaUpdatedMs = parseIsoOrSqliteMs(
+          meta?.questionsServerUpdatedAt || meta?.serverUpdatedAt || meta?.updatedAt
+        );
+        const metaLastDeletedMs = parseIsoOrSqliteMs(meta?.lastDeletedAt);
+
+        if (!sinceUpdatedAt && meta) {
+          const fastEtag = buildBundleEtag(meta, categoryKey);
+          if (matchesIfNoneMatch(request, fastEtag)) {
+            return notModifiedResponse(fastEtag, {
+              "Cache-Control": "public, max-age=60, stale-while-revalidate=300",
+            });
+          }
+        }
+
+        if (
+          sinceUpdatedAt &&
+          meta &&
+          Number.isFinite(metaUpdatedMs) &&
+          sinceMs >= metaUpdatedMs &&
+          (!Number.isFinite(metaLastDeletedMs) || sinceMs >= metaLastDeletedMs)
+        ) {
+          const noChangeHeaders = {
+            "Cache-Control": "public, max-age=30, stale-while-revalidate=60",
+            ETag: buildBundleEtag(meta, categoryKey),
+          };
+          return jsonResponse(
+            {
+              ok: true,
+              dataSource: "kv",
+              version: meta.version || null,
+              serverUpdatedAt: meta.questionsServerUpdatedAt || meta.updatedAt || null,
+              sinceUpdatedAt,
+              category: categoryKey,
+              incremental: true,
+              noChanges: true,
+              total: typeof meta.questionsCount === "number" ? meta.questionsCount : null,
+              count: 0,
+              deletedIds: [],
+              questions: [],
+            },
+            200,
+            noChangeHeaders
+          );
+        }
+
+        let allPublicQuestions = null;
+        let bundleSource = "db";
+        let serverUpdatedAt = meta?.questionsServerUpdatedAt || null;
+        let version = meta?.version || null;
+
+        if (kv && typeof kv.get === "function") {
+          try {
+            const cachedRaw = await kv.get("questions_bundle");
+            if (cachedRaw) {
+              const parsedCache = JSON.parse(cachedRaw);
+              if (Array.isArray(parsedCache?.questions)) {
+                allPublicQuestions = parsedCache.questions.map((q) => stripUserSubmissionFields(q));
+                bundleSource = "kv";
+                serverUpdatedAt =
+                  parsedCache.serverUpdatedAt || parsedCache.updatedAt || serverUpdatedAt;
+                version = parsedCache.version || version;
+              }
+            }
+          } catch (kvErr) {
+            console.error("[KV_CACHE] questions_bundle read failed:", kvErr);
+          }
+        }
+
+        if (!allPublicQuestions) {
+          if (!env.DB) {
+            return jsonResponse(
+              { ok: false, error: "D1 바인딩(DB) 및 KV 번들을 모두 사용할 수 없습니다." },
+              500
+            );
+          }
+          const rawQuestions = await getQuestionsFromDb(env.DB, {});
+          allPublicQuestions = rawQuestions.map((q) => stripUserSubmissionFields(q));
+          serverUpdatedAt = getLatestUpdatedAtIso(allPublicQuestions, null);
+
+          if (kv && typeof kv.put === "function") {
+            const nowMs = Date.now();
+            const nowIso = new Date(nowMs).toISOString();
+            const writeUpdatedAt = serverUpdatedAt || nowIso;
+            version = version || `q_${nowMs}`;
+            const nextMeta = {
+              ...(meta || {}),
+              version,
+              updatedAt: nowIso,
+              serverUpdatedAt: writeUpdatedAt,
+              questionsServerUpdatedAt: writeUpdatedAt,
+              glossaryServerUpdatedAt: meta?.glossaryServerUpdatedAt || null,
+              lastDeletedAt: meta?.lastDeletedAt || null,
+              questionsCount: allPublicQuestions.length,
+              glossaryCount: meta?.glossaryCount ?? null,
+              bindingName,
+              trigger: "read_through",
+            };
+            nextMeta.etag = buildBundleEtag(nextMeta, "all");
+            cachedMetaSnapshot = { bindingName, meta: nextMeta, fetchedAtMs: nowMs };
+            scheduleKvTask(
+              ctx,
+              Promise.all([
+                kv.put(
+                  "questions_bundle",
+                  JSON.stringify({
+                    version,
+                    etag: nextMeta.etag,
+                    updatedAt: nowIso,
+                    serverUpdatedAt: writeUpdatedAt,
+                    count: allPublicQuestions.length,
+                    questions: allPublicQuestions,
+                  })
+                ),
+                kv.put("cache_meta", JSON.stringify(nextMeta)),
+              ])
+            );
+          }
+        }
+
+        let filtered = allPublicQuestions;
+        if (categoryFilter === "essential" || categoryFilter === "anyone") {
+          filtered = filtered.filter((q) => q.category === categoryFilter);
+        }
+
+        if (sinceUpdatedAt) {
+          const changed = filterQuestionsSince(filtered, sinceMs);
+          let deletedIds = [];
+          const shouldReadDeletedLog =
+            kv && (!Number.isFinite(metaLastDeletedMs) || metaLastDeletedMs >= sinceMs);
+          if (shouldReadDeletedLog) {
+            const deletedLog = await readDeletedQuestionsLog(kv);
+            deletedIds = filterDeletedIdsSince(deletedLog, sinceMs);
+          }
+          const deltaEtag = buildStrongEtag(
+            `qdelta:${categoryKey}:${version || ""}:${serverUpdatedAt || ""}:${sinceUpdatedAt}:${changed.length}:${deletedIds.length}`
+          );
+          return jsonResponse(
+            {
+              ok: true,
+              dataSource: bundleSource,
+              version,
+              serverUpdatedAt,
+              sinceUpdatedAt,
+              category: categoryKey,
+              incremental: true,
+              noChanges: changed.length === 0 && deletedIds.length === 0,
+              total: filtered.length,
+              count: changed.length,
+              deletedIds,
+              questions: changed,
+            },
+            200,
+            {
+              "Cache-Control": "public, max-age=30, stale-while-revalidate=60",
+              ETag: deltaEtag,
+            }
+          );
+        }
+
+        const bundleEtag = buildBundleEtag(
+          {
+            version,
+            questionsServerUpdatedAt: serverUpdatedAt,
+            questionsCount: allPublicQuestions.length,
+            lastDeletedAt: meta?.lastDeletedAt || null,
+          },
+          categoryKey
+        );
+        const cacheControl = "public, max-age=60, stale-while-revalidate=300";
+        if (matchesIfNoneMatch(request, bundleEtag)) {
+          return notModifiedResponse(bundleEtag, { "Cache-Control": cacheControl });
+        }
+
+        return jsonResponse(
+          {
+            ok: true,
+            dataSource: bundleSource,
+            version,
+            serverUpdatedAt,
+            category: categoryKey,
+            incremental: false,
+            total: filtered.length,
+            count: filtered.length,
+            deletedIds: [],
+            questions: filtered,
+          },
+          200,
+          {
+            "Cache-Control": cacheControl,
+            ETag: bundleEtag,
+          }
+        );
+      } catch (err) {
+        return jsonResponse(
+          {
+            ok: false,
+            error: "공용 문제 번들을 조회하는 중 오류가 발생했습니다.",
+            detail: err instanceof Error ? err.message : String(err),
+          },
+          500
+        );
+      }
+    }
+
     if ((url.pathname === "/api/db/questions" || url.pathname === "/api/questions") && request.method === "GET") {
       if (!env.DB) {
         return jsonResponse(
@@ -2257,12 +3018,82 @@ export default {
           : {};
         const filterMeta = Object.keys(parsed.filters).length > 0 ? { filters: parsed.filters } : {};
 
-        const selectionAuth = await resolveRequestAuth(request, env);
+        const hasAuthHeader = Boolean((request.headers.get("Authorization") || "").trim());
         const selectionQueryUserKey = (
           url.searchParams.get("userKey") ||
           url.searchParams.get("user_key") ||
           ""
         ).trim();
+        const headerUserKey = (request.headers.get("X-User-Key") || "").trim();
+        const isAnonymousStandardRequest =
+          !hasAuthHeader &&
+          !selectionQueryUserKey &&
+          !headerUserKey &&
+          !statsParsed.includeStats &&
+          parsed.dayNum === null &&
+          parsed.limitNum === null &&
+          !parsed.search &&
+          !parsed.topic &&
+          !parsed.level &&
+          !parsed.authorKey &&
+          (!parsed.sort || parsed.sort === "no_asc") &&
+          !parsed.tierOverride &&
+          parsed.matchRank !== true;
+
+        const categoryKey = parsed.categoryFilter || "all";
+        let cachedMetaInfo = null;
+        if (isAnonymousStandardRequest) {
+          cachedMetaInfo = await getCacheMetaFast(env);
+          const meta = cachedMetaInfo.meta;
+          if (meta && !parsed.sinceUpdatedAt) {
+            const fastEtag = buildBundleEtag(meta, categoryKey);
+            if (matchesIfNoneMatch(request, fastEtag)) {
+              return notModifiedResponse(fastEtag, {
+                "Cache-Control": "public, max-age=30, stale-while-revalidate=60",
+              });
+            }
+          }
+          if (meta && parsed.sinceUpdatedAt) {
+            const metaUpdatedMs = parseIsoOrSqliteMs(
+              meta.questionsServerUpdatedAt || meta.serverUpdatedAt || meta.updatedAt
+            );
+            const metaLastDeletedMs = parseIsoOrSqliteMs(meta.lastDeletedAt);
+            if (
+              Number.isFinite(metaUpdatedMs) &&
+              parsed.sinceMs >= metaUpdatedMs &&
+              (!Number.isFinite(metaLastDeletedMs) || parsed.sinceMs >= metaLastDeletedMs)
+            ) {
+              return jsonResponse(
+                {
+                  ok: true,
+                  dataSource: "kv",
+                  title: BANK_TITLE,
+                  mode: BANK_MODE,
+                  version: meta.version || null,
+                  serverUpdatedAt: meta.questionsServerUpdatedAt || meta.updatedAt || null,
+                  sinceUpdatedAt: parsed.sinceUpdatedAt,
+                  incremental: true,
+                  noChanges: true,
+                  total: typeof meta.questionsCount === "number" ? meta.questionsCount : 0,
+                  count: 0,
+                  deletedIds: [],
+                  questions: [],
+                  ...categoryMeta,
+                  ...filterMeta,
+                },
+                200,
+                {
+                  "Cache-Control": "public, max-age=30, stale-while-revalidate=60",
+                  ETag: buildBundleEtag(meta, categoryKey),
+                }
+              );
+            }
+          }
+        }
+
+        const selectionAuth = hasAuthHeader
+          ? await resolveRequestAuth(request, env)
+          : { authenticated: false, isAdmin: false, sub: null, bearerRaw: null, error: null };
         const resolvedSelectionUserKey = selectionAuth.error
           ? selectionQueryUserKey
           : extractUserKey(request, { userKey: selectionQueryUserKey }, "", selectionAuth);
@@ -2442,13 +3273,15 @@ export default {
         let dbQuestions = null;
         let cachedFromKv = false;
         let serverUpdatedAt = null;
+        let bundleVersion = null;
         const isStandardQuery =
           !parsed.search &&
           !parsed.topic &&
           !parsed.level &&
           !parsed.authorKey &&
           (!parsed.sort || parsed.sort === "no_asc");
-        const { kv } = resolveKvBinding(env);
+        const metaResolved = cachedMetaInfo || (isStandardQuery ? await getCacheMetaFast(env) : { kv: null, bindingName: null, meta: null });
+        const { kv, bindingName: kvBindingName, meta: activeMeta } = metaResolved;
 
         if (isStandardQuery && kv) {
           try {
@@ -2463,29 +3296,48 @@ export default {
                 dbQuestions = list;
                 cachedFromKv = true;
                 serverUpdatedAt = parsedCache.serverUpdatedAt || parsedCache.updatedAt || null;
+                bundleVersion = parsedCache.version || activeMeta?.version || null;
               }
             } else if (env.DB) {
               // KV에 아직 데이터가 없으면 D1에서 로드해 응답하고 백그라운드로 KV에 자동 적재
-              const allQuestions = await getQuestionsFromDb(env.DB, {});
-              const nowIso = new Date().toISOString();
+              const allQuestions = (await getQuestionsFromDb(env.DB, {})).map((q) =>
+                stripUserSubmissionFields(q)
+              );
+              const nowMs = Date.now();
+              const nowIso = new Date(nowMs).toISOString();
               const bundleUpdatedAt = getLatestUpdatedAtIso(allQuestions, nowIso);
               serverUpdatedAt = bundleUpdatedAt;
+              bundleVersion = activeMeta?.version || `q_${nowMs}`;
+              const nextMeta = {
+                ...(activeMeta || {}),
+                version: bundleVersion,
+                updatedAt: nowIso,
+                serverUpdatedAt: bundleUpdatedAt,
+                questionsServerUpdatedAt: bundleUpdatedAt,
+                glossaryServerUpdatedAt: activeMeta?.glossaryServerUpdatedAt || null,
+                lastDeletedAt: activeMeta?.lastDeletedAt || null,
+                questionsCount: allQuestions.length,
+                glossaryCount: activeMeta?.glossaryCount ?? null,
+                bindingName: kvBindingName,
+                trigger: "read_through",
+              };
+              nextMeta.etag = buildBundleEtag(nextMeta, "all");
+              cachedMetaSnapshot = { bindingName: kvBindingName, meta: nextMeta, fetchedAtMs: nowMs };
               const bundle = {
+                version: bundleVersion,
+                etag: nextMeta.etag,
                 updatedAt: nowIso,
                 serverUpdatedAt: bundleUpdatedAt,
                 count: allQuestions.length,
                 questions: allQuestions,
               };
-              const putPromise = kv
-                .put("questions_bundle", JSON.stringify(bundle))
-                .catch((kvErr) => {
-                  console.error("[KV_CACHE] questions_bundle write failed:", kvErr);
-                });
-              if (ctx && typeof ctx.waitUntil === "function") {
-                ctx.waitUntil(putPromise);
-              } else {
-                await putPromise;
-              }
+              scheduleKvTask(
+                ctx,
+                Promise.all([
+                  kv.put("questions_bundle", JSON.stringify(bundle)),
+                  kv.put("cache_meta", JSON.stringify(nextMeta)),
+                ])
+              );
               let list = allQuestions;
               if (parsed.categoryFilter === "essential" || parsed.categoryFilter === "anyone") {
                 list = list.filter((q) => q.category === parsed.categoryFilter);
@@ -2506,11 +3358,25 @@ export default {
             level: parsed.level,
             authorKey: parsed.authorKey,
             sort: parsed.sort,
+            ...(parsed.sinceUpdatedAt && !kv ? { sinceUpdatedAt: parsed.sinceUpdatedAt } : {}),
           });
         }
 
         if (!serverUpdatedAt) {
-          serverUpdatedAt = getLatestUpdatedAtIso(dbQuestions, new Date().toISOString());
+          serverUpdatedAt = getLatestUpdatedAtIso(dbQuestions, null);
+        }
+
+        const totalBeforeSince = dbQuestions.length;
+        let deletedIds = [];
+        if (parsed.sinceUpdatedAt) {
+          dbQuestions = filterQuestionsSince(dbQuestions, parsed.sinceMs);
+          if (kv) {
+            const metaLastDeletedMs = parseIsoOrSqliteMs(activeMeta?.lastDeletedAt);
+            if (!Number.isFinite(metaLastDeletedMs) || metaLastDeletedMs >= parsed.sinceMs) {
+              const deletedLog = await readDeletedQuestionsLog(kv);
+              deletedIds = filterDeletedIdsSince(deletedLog, parsed.sinceMs);
+            }
+          }
         }
 
         const payload = buildAdaptiveOrStandardPayload(dbQuestions);
@@ -2522,13 +3388,60 @@ export default {
         ) {
           payload.questions = await enrichQuestionsWithStudyInfo(env.DB, env, payload.questions);
         }
-        return jsonResponse({
-          ...payload,
-          ...categoryMeta,
-          ...filterMeta,
-          serverUpdatedAt,
-          dataSource: cachedFromKv ? "kv" : "db",
-        });
+
+        const responseEtag = isAnonymousStandardRequest
+          ? parsed.sinceUpdatedAt
+            ? buildStrongEtag(
+                `qdb-delta:${categoryKey}:${bundleVersion || ""}:${serverUpdatedAt || ""}:${parsed.sinceUpdatedAt}:${dbQuestions.length}:${deletedIds.length}`
+              )
+            : buildBundleEtag(
+                {
+                  version: bundleVersion,
+                  questionsServerUpdatedAt: serverUpdatedAt,
+                  questionsCount: totalBeforeSince,
+                  lastDeletedAt: activeMeta?.lastDeletedAt || null,
+                },
+                categoryKey
+              )
+          : null;
+
+        const extraHeaders = isAnonymousStandardRequest
+          ? {
+              "Cache-Control": "public, max-age=30, stale-while-revalidate=60",
+              ...(responseEtag ? { ETag: responseEtag } : {}),
+            }
+          : {
+              "Cache-Control": "private, no-cache",
+            };
+
+        if (isAnonymousStandardRequest && !parsed.sinceUpdatedAt && responseEtag && matchesIfNoneMatch(request, responseEtag)) {
+          return notModifiedResponse(responseEtag, {
+            "Cache-Control": extraHeaders["Cache-Control"],
+          });
+        }
+
+        return jsonResponse(
+          {
+            ...payload,
+            ...categoryMeta,
+            ...filterMeta,
+            ...(bundleVersion ? { version: bundleVersion } : {}),
+            serverUpdatedAt,
+            ...(parsed.sinceUpdatedAt
+              ? {
+                  sinceUpdatedAt: parsed.sinceUpdatedAt,
+                  incremental: true,
+                  noChanges: dbQuestions.length === 0 && deletedIds.length === 0,
+                  total: totalBeforeSince,
+                  count: dbQuestions.length,
+                  deletedIds,
+                }
+              : {}),
+            dataSource: cachedFromKv ? "kv" : "db",
+          },
+          200,
+          extraHeaders
+        );
       } catch (err) {
         return jsonResponse(
           {
@@ -2573,6 +3486,12 @@ export default {
         }
 
         const created = await insertQuestionToDb(env.DB, validated.data);
+        await recordQuestionsMutationInKv(env, ctx, {
+          action: "create",
+          upsertedQuestions: [created.question],
+          totalCount: created.total,
+          syncedBy: auth?.sub || validated.data?.authorKey || "user",
+        });
         return jsonResponse(
           {
             ok: true,
@@ -4535,26 +5454,16 @@ export default {
 
     if (url.pathname === "/api/admin/cache/status" && request.method === "GET") {
       try {
-        const { kv: availableKv, bindingName } = resolveKvBinding(env);
-        if (!availableKv || typeof availableKv.get !== "function") {
+        const { kv: availableKv, bindingName, meta } = await getCacheMetaFast(env, { forceFresh: true });
+        if (!availableKv) {
           return jsonResponse({
             ok: true,
             kvBound: false,
             bindingName: null,
             synced: false,
             meta: null,
-            keys: ["questions_bundle", "glossary_bundle", "cache_meta"],
+            keys: ["questions_bundle", "glossary_bundle", "cache_meta", "questions_deleted_log"],
           });
-        }
-
-        const metaRaw = await availableKv.get("cache_meta");
-        let meta = null;
-        if (metaRaw) {
-          try {
-            meta = JSON.parse(metaRaw);
-          } catch {
-            meta = null;
-          }
         }
 
         return jsonResponse({
@@ -4563,7 +5472,7 @@ export default {
           bindingName,
           synced: Boolean(meta),
           meta,
-          keys: ["questions_bundle", "glossary_bundle", "cache_meta"],
+          keys: ["questions_bundle", "glossary_bundle", "cache_meta", "questions_deleted_log"],
         });
       } catch (err) {
         return jsonResponse(
@@ -4886,6 +5795,12 @@ export default {
         }
 
         const created = await insertQuestionToDb(env.DB, validated.data);
+        await recordQuestionsMutationInKv(env, ctx, {
+          action: "create",
+          upsertedQuestions: [created.question],
+          totalCount: created.total,
+          syncedBy: adminAuth?.sub || "admin",
+        });
         return jsonResponse(
           {
             ok: true,
@@ -4931,6 +5846,11 @@ export default {
         const seedQuestions = Array.isArray(body.questions) ? body.questions : [];
         const reseed = body.reseed === true && seedQuestions.length > 0;
         const result = await resetQuestionsInDb(env.DB, seedQuestions, { reseed });
+        await recordQuestionsMutationInKv(env, ctx, {
+          action: "reset",
+          fullRefresh: true,
+          syncedBy: adminAuth?.sub || "admin",
+        });
 
         return jsonResponse({
           ok: true,
@@ -4979,6 +5899,11 @@ export default {
           excludeZero,
           maxNo,
         });
+        await recordQuestionsMutationInKv(env, ctx, {
+          action: "shuffle_answers",
+          fullRefresh: true,
+          syncedBy: adminAuth?.sub || "admin",
+        });
 
         return jsonResponse({
           ok: true,
@@ -5009,6 +5934,12 @@ export default {
       try {
         if (request.method === "DELETE") {
           const deleted = await deleteQuestionFromDb(env.DB, targetId);
+          await recordQuestionsMutationInKv(env, ctx, {
+            action: "delete",
+            deletedIds: [targetId],
+            totalCount: deleted.total,
+            syncedBy: adminAuth?.sub || "admin",
+          });
           return jsonResponse({
             ok: true,
             dataSource: "db",
@@ -5023,6 +5954,11 @@ export default {
         }
 
         const updated = await updateQuestionInDb(env.DB, targetId, validated.data);
+        await recordQuestionsMutationInKv(env, ctx, {
+          action: "update",
+          upsertedQuestions: [updated],
+          syncedBy: adminAuth?.sub || "admin",
+        });
         const extractedTerms = extractGlossaryTermsFromQuestion({
           ...updated,
           terms: validated.data.terms,

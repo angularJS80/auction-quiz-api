@@ -4,9 +4,21 @@
  * so both `/openapi.json` and `/docs` stay in sync for frontend developers.
  */
 
-export const API_VERSION = "1.46.0";
+export const API_VERSION = "1.47.0";
 
 export const API_CHANGELOG = [
+  {
+    version: "1.47.0",
+    date: "2026-12-24",
+    summary: "D1·KV 읽기 최소화 캐싱(공개 메타 /api/cache/meta, 경량 공용 번들 /api/questions/bundle, ETag/304, 증분 동기화 sinceUpdatedAt + deletedIds) 추가",
+    changes: [
+      "GET /api/cache/meta 추가: D1 읽기 없이 KV cache_meta(인메모리 60초 캐시)에서 version, serverUpdatedAt, questionsServerUpdatedAt, glossaryServerUpdatedAt, lastDeletedAt, questionsCount, glossaryCount, etag를 공개 반환 (ETag/If-None-Match 304 지원)",
+      "GET /api/questions/bundle 추가: 사용자 제출 필드(isSubmitted, selectedOption*, submittedAt, submissionIsCorrect)를 제외한 순수 공용 문항 번들 제공. category(all/essential/anyone), sinceUpdatedAt(별칭 since, modifiedAfter) 증분 동기화, deletedIds, ETag/If-None-Match(304) 및 Cache-Control 지원",
+      "CORS 응답 헤더에 Access-Control-Allow-Headers: ..., If-None-Match 및 Access-Control-Expose-Headers: ETag 추가",
+      "GET /api/db/questions(및 /api/questions)에 비인증 표준 조회 시 fast-path ETag/304, Cache-Control, sinceUpdatedAt(별칭 since, modifiedAfter) + deletedIds 증분 동기화 지원",
+      "문항 추가·수정·삭제·시드·리셋·보기 섞기·AI 출제·학습 정보 생성 및 POST /api/admin/cache/sync-kv 실행 시 questionsServerUpdatedAt, version, etag, questions_deleted_log를 일관되게 갱신",
+    ],
+  },
   {
     version: "1.46.0",
     date: "2026-12-24",
@@ -776,13 +788,173 @@ export function getOpenApiSpec(serverOrigin = "") {
           },
         },
       },
+      "/api/cache/meta": {
+        get: {
+          tags: ["User"],
+          operationId: "getPublicCacheMeta",
+          summary: "공개 경량 캐시 메타 조회 (D1 읽기 없음, ETag/304 지원)",
+          description:
+            "프론트엔드 일 1회 자동 동기화 전 변경 여부를 초경량(수백 바이트)으로 확인하는 공개 API입니다. D1을 전혀 읽지 않으며, KV `cache_meta`(isolate 메모리 60초 TTL 캐시)에서 `version`, `serverUpdatedAt`, `questionsServerUpdatedAt`, `glossaryServerUpdatedAt`, `lastDeletedAt`, `questionsCount`, `glossaryCount`, `etag`를 반환합니다. 변경이 없으면 `GET /api/questions/bundle` 전체 다운로드를 건너뛰세요. `If-None-Match` 헤더가 일치하면 본문 없이 `304 Not Modified`를 반환합니다.",
+          parameters: [
+            {
+              name: "If-None-Match",
+              in: "header",
+              required: false,
+              description: "이전 응답에서 받은 ETag 값. 일치하면 304 Not Modified 반환",
+              schema: { type: "string", example: "\"a1b2c3d4e5f60718\"" },
+            },
+          ],
+          responses: {
+            200: {
+              description: "캐시 메타 조회 성공 (ETag, Cache-Control: public, max-age=30, stale-while-revalidate=60 포함)",
+              content: {
+                "application/json": {
+                  example: {
+                    ok: true,
+                    kvBound: true,
+                    synced: true,
+                    version: "v_1766576400000",
+                    serverUpdatedAt: "2026-12-24T09:00:00.000Z",
+                    questionsServerUpdatedAt: "2026-12-24T09:00:00.000Z",
+                    glossaryServerUpdatedAt: "2026-12-24T08:45:00.000Z",
+                    lastDeletedAt: "2026-12-24T08:55:00.000Z",
+                    questionsCount: 2000,
+                    glossaryCount: 350,
+                    updatedAt: "2026-12-24T09:00:00.000Z",
+                    etag: "\"a1b2c3d4e5f60718\"",
+                  },
+                },
+              },
+            },
+            304: { description: "Not Modified — 변경 사항 없음 (본문 없음, ETag 헤더 유지)" },
+            500: { description: "캐시 메타 조회 오류" },
+          },
+        },
+      },
+      "/api/questions/bundle": {
+        get: {
+          tags: ["User"],
+          operationId: "getPublicQuestionsBundle",
+          summary: "경량 공용 퀴즈 문제 번들 조회 (사용자 제출 필드 제외, 증분 동기화 및 ETag/304 지원)",
+          description:
+            "프론트엔드 로컬 캐싱(IndexedDB/localStorage)에 최적화된 공개 공용 번들 API입니다. 사용자별 제출 필드(`isSubmitted`, `selectedOption`, `selectedOptionIndex`, `submittedAt`, `submissionIsCorrect`)를 모두 제외하고 사용자 관련 D1 테이블을 전혀 조회하지 않습니다.\n\n**권장 동기화 흐름**:\n1. 먼저 `GET /api/cache/meta`로 `serverUpdatedAt`/`version`을 확인합니다.\n2. 변경이 없으면 다운로드 자체를 건너뜁니다.\n3. 변경이 있고 로컬 캐시가 있다면 `?sinceUpdatedAt=<이전 serverUpdatedAt>`로 변경된 문항 + `deletedIds`만 수 KB로 받아 병합(upsert/delete)하세요.\n4. 최초 적재이거나 전체 갱신이 필요하면 `If-None-Match` 헤더와 함께 호출해 변경 없을 시 `304 Not Modified`를 받으세요. (`Access-Control-Expose-Headers: ETag` 지원)",
+          parameters: [
+            {
+              name: "category",
+              in: "query",
+              required: false,
+              description: "문제 분류 필터: all(전체, 기본값), essential(필수 문제), anyone(누구나 문제)",
+              schema: {
+                type: "string",
+                enum: ["all", "essential", "anyone"],
+                default: "all",
+              },
+            },
+            {
+              name: "sinceUpdatedAt",
+              in: "query",
+              required: false,
+              description: "증분 동기화 기준 시각(ISO-8601, 예: 2026-12-24T00:00:00Z). 전달 시 해당 시각 이후 변경·추가된 문항과 삭제된 ID(`deletedIds`)만 반환합니다. 별칭: `since`, `modifiedAfter`",
+              schema: { type: "string", format: "date-time", example: "2026-12-24T00:00:00.000Z" },
+            },
+            {
+              name: "If-None-Match",
+              in: "header",
+              required: false,
+              description: "전체 번들 조회 시 이전 응답 ETag 값. KV `cache_meta` 기준으로 일치하면 대용량 번들을 읽지 않고 즉시 `304 Not Modified` 반환",
+              schema: { type: "string", example: "\"a1b2c3d4e5f60718\"" },
+            },
+          ],
+          responses: {
+            200: {
+              description: "공용 번들 또는 증분 델타 조회 성공 (`ETag`, `Cache-Control` 포함)",
+              content: {
+                "application/json": {
+                  examples: {
+                    fullBundle: {
+                      summary: "전체 공용 번들 응답",
+                      value: {
+                        ok: true,
+                        dataSource: "kv",
+                        version: "v_1766576400000",
+                        serverUpdatedAt: "2026-12-24T09:00:00.000Z",
+                        category: "all",
+                        incremental: false,
+                        total: 2000,
+                        count: 2000,
+                        deletedIds: [],
+                        questions: [
+                          {
+                            id: "q_1",
+                            no: 1,
+                            category: "essential",
+                            categoryLabel: "필수 문제",
+                            authorKey: "admin",
+                            level: "하",
+                            topic: "말소기준권리",
+                            q: "문제 본문",
+                            options: ["보기 1", "보기 2", "보기 3", "보기 4"],
+                            answer: 0,
+                            explain: "해설",
+                            studyInfo: "핵심 학습 정보",
+                            updatedAt: "2026-12-24 09:00:00",
+                            feedback: { likes: 3, dislikes: 0 },
+                            favoriteCount: 5,
+                          },
+                        ],
+                      },
+                    },
+                    incrementalDelta: {
+                      summary: "sinceUpdatedAt 증분 응답 (변경분 + deletedIds)",
+                      value: {
+                        ok: true,
+                        dataSource: "kv",
+                        version: "q_1766576500000",
+                        serverUpdatedAt: "2026-12-24T09:01:40.000Z",
+                        sinceUpdatedAt: "2026-12-24T09:00:00.000Z",
+                        category: "all",
+                        incremental: true,
+                        noChanges: false,
+                        total: 2000,
+                        count: 1,
+                        deletedIds: ["q_99"],
+                        questions: [],
+                      },
+                    },
+                    noChanges: {
+                      summary: "sinceUpdatedAt 이후 변경 없음 (대용량 KV 읽기 생략)",
+                      value: {
+                        ok: true,
+                        dataSource: "kv",
+                        version: "v_1766576400000",
+                        serverUpdatedAt: "2026-12-24T09:00:00.000Z",
+                        sinceUpdatedAt: "2026-12-24T09:00:00.000Z",
+                        category: "all",
+                        incremental: true,
+                        noChanges: true,
+                        total: 2000,
+                        count: 0,
+                        deletedIds: [],
+                        questions: [],
+                      },
+                    },
+                  },
+                },
+              },
+            },
+            304: { description: "Not Modified — ETag 일치 (본문 없음, D1/대용량 KV 읽기 0건)" },
+            400: { description: "유효하지 않은 category 또는 sinceUpdatedAt 파라미터" },
+            500: { description: "조회 오류" },
+          },
+        },
+      },
       "/api/db/questions": {
         get: {
           tags: ["User"],
           operationId: "getQuizQuestionsFromDb",
-          summary: "퀴즈 문제은행 조회 (D1 SQLite DB 기반)",
+          summary: "퀴즈 문제은행 조회 (KV 캐시 우선 + D1 fallback, ETag/304 및 증분 동기화 지원)",
           description:
-            "Cloudflare D1 `questions` 테이블에서 문제를 실시간 조회합니다(`ORDER BY no ASC`). `?category=essential`(필수 문제) 또는 `?category=anyone`(누구나 문제)로 분류별 필터링이 가능하며, `?day=1..365&limit=5` 및 `?includeStats=true` 옵션을 함께 조합할 수 있습니다. Bearer JWT 또는 userKey가 있을 때, `day`를 지정하면 제출 이력의 `quiz_day` 값을 기준으로 해당 일차에 이미 제출한 기록이 있는 경우 해당 일차의 제출 문항·답안(isSubmitted: true)을 반환하고, 제출 기록이 없는 일차는 미풀이(isSubmitted: false) 상태의 신규 문항만 출제합니다. 등록된 모든 문제를 이미 풀어서 남은 신규 문제가 없으면 중복 재출제하지 않고 `questions: []`, `hasNewQuestions: false`, `allSolved: true`, `message: '신규 문제가 없습니다...'`를 반환합니다.",
+            "KV 번들 캐시(`questions_bundle`) 또는 Cloudflare D1 `questions` 테이블에서 문제를 조회합니다(`ORDER BY no ASC`). `?category=all|essential|anyone` 필터링 및 `?sinceUpdatedAt=...`(별칭 `since`, `modifiedAfter`) 증분 동기화(`deletedIds` 포함)를 지원합니다. 비인증 표준 조회(`category=all` 등, `Authorization`/`userKey`/`day`/`search` 미지정) 시에는 `ETag`와 `Cache-Control: public, max-age=30, stale-while-revalidate=60` 헤더가 내려가며, `If-None-Match`가 일치하면 대용량 KV 번들 및 D1 읽기 없이 `304 Not Modified`를 반환합니다. (`Access-Control-Allow-Headers: ..., If-None-Match`, `Access-Control-Expose-Headers: ETag`). 사용자 제출 상태가 필요 없는 공용 로컬 캐싱 용도에는 `GET /api/questions/bundle` 사용을 권장합니다.",
           parameters: [
             {
               name: "category",
@@ -795,6 +967,20 @@ export function getOpenApiSpec(serverOrigin = "") {
                 default: "all",
                 example: "essential",
               },
+            },
+            {
+              name: "sinceUpdatedAt",
+              in: "query",
+              required: false,
+              description: "증분 동기화 기준 시각(ISO-8601). 전달 시 변경·추가 문항과 삭제 ID(`deletedIds`)만 반환합니다. 별칭: `since`, `modifiedAfter`",
+              schema: { type: "string", format: "date-time", example: "2026-12-24T00:00:00.000Z" },
+            },
+            {
+              name: "If-None-Match",
+              in: "header",
+              required: false,
+              description: "비인증 표준 조회 시 이전 응답 ETag 값. 일치하면 `304 Not Modified` 반환",
+              schema: { type: "string", example: "\"a1b2c3d4e5f60718\"" },
             },
             {
               name: "search",
@@ -963,8 +1149,11 @@ export function getOpenApiSpec(serverOrigin = "") {
                 },
               },
             },
+            304: {
+              description: "Not Modified — 비인증 표준 조회 시 If-None-Match ETag 일치 (본문 없음)",
+            },
             400: {
-              description: "유효하지 않은 day 또는 limit 쿼리 파라미터",
+              description: "유효하지 않은 day, limit 또는 sinceUpdatedAt 쿼리 파라미터",
               content: {
                 "application/json": {
                   schema: { $ref: "#/components/schemas/ErrorResponse" },
@@ -2927,7 +3116,7 @@ export function getOpenApiSpec(serverOrigin = "") {
           operationId: "adminGetKvCacheStatus",
           summary: "[관리자] Cloudflare KV 캐시 바인딩 및 마지막 적재 상태 조회",
           description:
-            "프론트엔드 관리자 화면에서 KV 바인딩 연결 여부(`kvBound`, `bindingName`)와 마지막 적재 정보(`cache_meta`: 적재 시각, 문제/용어 건수, 실행자)를 D1 읽기 없이 확인합니다. (`Authorization: Bearer <Supabase JWT>` 관리자 토큰 필수)",
+            "프론트엔드 관리자 화면에서 KV 바인딩 연결 여부(`kvBound`, `bindingName`)와 마지막 적재 정보(`cache_meta`: `version`, `etag`, `serverUpdatedAt`, `questionsServerUpdatedAt`, `glossaryServerUpdatedAt`, `lastDeletedAt`, 문제/용어 건수, 실행자)를 D1 읽기 없이 확인합니다. (`Authorization: Bearer <Supabase JWT>` 관리자 토큰 필수). 일반 사용자 공개 메타 조회는 `GET /api/cache/meta`를 사용하세요.",
           responses: {
             200: {
               description: "KV 캐시 상태 조회 성공",
@@ -2938,11 +3127,15 @@ export function getOpenApiSpec(serverOrigin = "") {
                     kvBound: true,
                     bindingName: "CACHE_KV",
                     synced: true,
-                    keys: ["questions_bundle", "glossary_bundle", "cache_meta"],
+                    keys: ["questions_bundle", "glossary_bundle", "cache_meta", "questions_deleted_log"],
                     meta: {
+                      version: "v_1766576400000",
+                      etag: "\"a1b2c3d4e5f60718\"",
                       updatedAt: "2026-12-24T09:00:00.000Z",
-                      questionsServerUpdatedAt: "2026-12-24T08:50:00.000Z",
+                      serverUpdatedAt: "2026-12-24T09:00:00.000Z",
+                      questionsServerUpdatedAt: "2026-12-24T09:00:00.000Z",
                       glossaryServerUpdatedAt: "2026-12-24T08:45:00.000Z",
+                      lastDeletedAt: "2026-12-24T08:55:00.000Z",
                       questionsCount: 2000,
                       glossaryCount: 350,
                       syncedBy: "admin-user-uuid",
@@ -2965,7 +3158,7 @@ export function getOpenApiSpec(serverOrigin = "") {
           operationId: "adminSyncKvCache",
           summary: "[관리자] D1 문제·용어 전체 번들을 Cloudflare KV에 수동 적재",
           description:
-            "프론트엔드 관리자 화면에서 호출하는 수동 KV 캐시 동기화 API입니다. D1의 전체 퀴즈 문제와 전체 용어 사전(200건 단위 자동 페이지네이션)을 읽어 연결된 KV 네임스페이스(`CACHE_KV` 등 자동 감지)에 `questions_bundle`, `glossary_bundle`, `cache_meta` 키로 적재합니다. (`Authorization: Bearer <Supabase JWT>` 관리자 토큰 필수)",
+            "프론트엔드 관리자 화면에서 호출하는 수동 KV 캐시 동기화 API입니다. D1의 전체 퀴즈 문제(사용자 제출 필드 제외)와 전체 용어 사전(200건 단위 자동 페이지네이션)을 읽어 연결된 KV 네임스페이스(`CACHE_KV` 등 자동 감지)에 `questions_bundle`, `glossary_bundle`, `cache_meta` 키로 적재하며 기존 `questions_deleted_log`의 `lastDeletedAt`도 보존합니다. (`Authorization: Bearer <Supabase JWT>` 관리자 토큰 필수)",
           responses: {
             200: {
               description: "KV 캐시 적재 성공",
@@ -2977,9 +3170,13 @@ export function getOpenApiSpec(serverOrigin = "") {
                     kvBound: true,
                     bindingName: "CACHE_KV",
                     kvPutCount: 3,
+                    version: "v_1766576400000",
+                    etag: "\"a1b2c3d4e5f60718\"",
                     syncedAt: "2026-12-24T09:00:00.000Z",
-                    questionsServerUpdatedAt: "2026-12-24T08:50:00.000Z",
+                    serverUpdatedAt: "2026-12-24T09:00:00.000Z",
+                    questionsServerUpdatedAt: "2026-12-24T09:00:00.000Z",
                     glossaryServerUpdatedAt: "2026-12-24T08:45:00.000Z",
+                    lastDeletedAt: "2026-12-24T08:55:00.000Z",
                     questionsCount: 2000,
                     glossaryCount: 350,
                     syncedBy: "admin-user-uuid",
