@@ -203,16 +203,19 @@ export function resolveKvBinding(env) {
 const META_MEMORY_TTL_MS = 60 * 1000;
 const QUESTIONS_BUNDLE_MEMORY_TTL_MS = 60 * 1000;
 const GLOSSARY_BUNDLE_MEMORY_TTL_MS = 60 * 1000;
+const AUTO_CONFIGS_MEMORY_TTL_MS = 60 * 1000;
 const DELETED_LOG_MAX_ENTRIES = 500;
 const DELETED_LOG_RETENTION_MS = 90 * 24 * 60 * 60 * 1000;
 let cachedMetaSnapshot = null;
 let cachedQuestionsBundleSnapshot = null;
 let cachedGlossaryBundleSnapshot = null;
+let cachedAutoConfigsSnapshot = null;
 
 function invalidateCacheMetaMemory() {
   cachedMetaSnapshot = null;
   cachedQuestionsBundleSnapshot = null;
   cachedGlossaryBundleSnapshot = null;
+  cachedAutoConfigsSnapshot = null;
 }
 
 function parseIsoOrSqliteMs(raw) {
@@ -682,6 +685,258 @@ async function getKvGlossaryBundleCached(env, ctx = null) {
     version,
     source: Array.isArray(items) ? source : "db",
   };
+}
+
+async function getExistingGlossaryNormalizedSetFromKv(env, ctx = null) {
+  try {
+    const bundleRes = await getKvGlossaryBundleCached(env, ctx);
+    if (!Array.isArray(bundleRes?.items)) return null;
+    const set = new Set();
+    for (const item of bundleRes.items) {
+      const norm = normalizeGlossaryTermKey(
+        item?.normalizedTerm ?? item?.term_normalized ?? item?.term ?? ""
+      );
+      if (norm) set.add(norm);
+    }
+    return set;
+  } catch {
+    return null;
+  }
+}
+
+export function computeStudyInfoStatsFromQuestions(questions) {
+  const list = Array.isArray(questions) ? questions : [];
+  let missingCount = 0;
+  let filledCount = 0;
+  for (const q of list) {
+    if (String(q?.studyInfo ?? q?.study_info ?? "").trim()) {
+      filledCount += 1;
+    } else {
+      missingCount += 1;
+    }
+  }
+  return {
+    totalQuestions: list.length,
+    missingCount,
+    filledCount,
+  };
+}
+
+async function getQuestionsMissingStudyInfoFromKvOrDb(
+  env,
+  limit = 10,
+  ctx = null,
+  { fresh = false } = {}
+) {
+  const safeLimit = Math.min(Math.max(Number(limit) || 10, 1), 20);
+  if (!fresh) {
+    const bundleRes = await getKvQuestionsBundleCached(env, ctx);
+    if (Array.isArray(bundleRes?.questions)) {
+      return bundleRes.questions
+        .filter((q) => q && !String(q.studyInfo ?? q.study_info ?? "").trim())
+        .sort(
+          (a, b) =>
+            Number(a?.no ?? 0) - Number(b?.no ?? 0) ||
+            String(a?.id ?? "").localeCompare(String(b?.id ?? ""))
+        )
+        .slice(0, safeLimit);
+    }
+  }
+  return getQuestionsMissingStudyInfoFromDb(env.DB, safeLimit);
+}
+
+async function getGlossaryTermsMissingDescriptionFromKvOrDb(
+  env,
+  limit = 5,
+  ctx = null,
+  { fresh = false } = {}
+) {
+  const safeLimit = Math.min(50, Math.max(1, Math.trunc(Number(limit) || 5)));
+  if (!fresh) {
+    const bundleRes = await getKvGlossaryBundleCached(env, ctx);
+    if (Array.isArray(bundleRes?.items)) {
+      return bundleRes.items
+        .filter((item) => item && !glossaryItemHasDescription(item))
+        .sort((a, b) => {
+          const lookupDiff = Number(b?.lookupCount ?? 0) - Number(a?.lookupCount ?? 0);
+          if (lookupDiff !== 0) return lookupDiff;
+          return Number(a?.id ?? 0) - Number(b?.id ?? 0);
+        })
+        .slice(0, safeLimit);
+    }
+  }
+  return getGlossaryTermsMissingDescriptionFromDb(env.DB, safeLimit);
+}
+
+async function getAutoConfigsBundleCached(env, ctx = null, { forceFresh = false } = {}) {
+  const { kv, bindingName } = resolveKvBinding(env);
+  if (!kv || typeof kv.get !== "function") {
+    const [ai, studyInfo, glossary] = env?.DB
+      ? await Promise.all([
+          getAiAutoConfigFromDb(env.DB),
+          getStudyInfoAutoConfigFromDb(env.DB),
+          getGlossaryAutoConfigFromDb(env.DB),
+        ])
+      : [null, null, null];
+    return {
+      kv: null,
+      bindingName: null,
+      configs: { ai, studyInfo, glossary },
+      source: "db",
+    };
+  }
+
+  const nowMs = Date.now();
+  if (
+    !forceFresh &&
+    cachedAutoConfigsSnapshot &&
+    cachedAutoConfigsSnapshot.bindingName === bindingName &&
+    nowMs - cachedAutoConfigsSnapshot.fetchedAtMs < AUTO_CONFIGS_MEMORY_TTL_MS &&
+    cachedAutoConfigsSnapshot.configs?.ai &&
+    cachedAutoConfigsSnapshot.configs?.studyInfo &&
+    cachedAutoConfigsSnapshot.configs?.glossary
+  ) {
+    return {
+      kv,
+      bindingName,
+      configs: cachedAutoConfigsSnapshot.configs,
+      source: "kv_memory",
+    };
+  }
+
+  let configs = null;
+  let source = "kv";
+  if (!forceFresh) {
+    try {
+      const raw = await kv.get("auto_configs_bundle");
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        if (parsed?.ai && parsed?.studyInfo && parsed?.glossary) {
+          configs = {
+            ai: parsed.ai,
+            studyInfo: parsed.studyInfo,
+            glossary: parsed.glossary,
+          };
+          source = "kv";
+        }
+      }
+    } catch (err) {
+      console.error("[KV_CACHE] auto_configs_bundle read failed:", err);
+    }
+  }
+
+  if (!configs && env?.DB) {
+    const [ai, studyInfo, glossary] = await Promise.all([
+      getAiAutoConfigFromDb(env.DB),
+      getStudyInfoAutoConfigFromDb(env.DB),
+      getGlossaryAutoConfigFromDb(env.DB),
+    ]);
+    configs = { ai, studyInfo, glossary };
+    source = "db";
+    if (typeof kv.put === "function") {
+      const putPromise = kv.put(
+        "auto_configs_bundle",
+        JSON.stringify({
+          updatedAt: new Date(nowMs).toISOString(),
+          ai,
+          studyInfo,
+          glossary,
+        })
+      );
+      if (ctx && typeof ctx.waitUntil === "function") {
+        scheduleKvTask(ctx, putPromise);
+      } else {
+        await putPromise.catch((err) =>
+          console.error("[KV_CACHE] auto_configs_bundle write failed:", err)
+        );
+      }
+    }
+  }
+
+  if (configs) {
+    cachedAutoConfigsSnapshot = {
+      bindingName,
+      configs,
+      fetchedAtMs: Date.now(),
+    };
+  }
+
+  return {
+    kv,
+    bindingName,
+    configs: configs || { ai: null, studyInfo: null, glossary: null },
+    source: configs ? source : "db",
+  };
+}
+
+async function updateAutoConfigsBundleInKv(env, ctx = null, partial = {}) {
+  const { kv, bindingName } = resolveKvBinding(env);
+  if (!kv || typeof kv.put !== "function") return null;
+
+  let base = null;
+  if (
+    cachedAutoConfigsSnapshot &&
+    cachedAutoConfigsSnapshot.bindingName === bindingName &&
+    cachedAutoConfigsSnapshot.configs
+  ) {
+    base = cachedAutoConfigsSnapshot.configs;
+  } else if (typeof kv.get === "function") {
+    try {
+      const raw = await kv.get("auto_configs_bundle");
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        if (parsed && typeof parsed === "object") {
+          base = {
+            ai: parsed.ai || null,
+            studyInfo: parsed.studyInfo || null,
+            glossary: parsed.glossary || null,
+          };
+        }
+      }
+    } catch {
+      // ignore
+    }
+  }
+
+  const nextAi = partial.ai !== undefined ? partial.ai : base?.ai || null;
+  const nextStudyInfo = partial.studyInfo !== undefined ? partial.studyInfo : base?.studyInfo || null;
+  const nextGlossary = partial.glossary !== undefined ? partial.glossary : base?.glossary || null;
+
+  const missingPromises = [];
+  if (!nextAi && env?.DB) missingPromises.push(getAiAutoConfigFromDb(env.DB).then((v) => ["ai", v]));
+  if (!nextStudyInfo && env?.DB) {
+    missingPromises.push(getStudyInfoAutoConfigFromDb(env.DB).then((v) => ["studyInfo", v]));
+  }
+  if (!nextGlossary && env?.DB) {
+    missingPromises.push(getGlossaryAutoConfigFromDb(env.DB).then((v) => ["glossary", v]));
+  }
+  const resolvedConfigs = {
+    ai: nextAi,
+    studyInfo: nextStudyInfo,
+    glossary: nextGlossary,
+  };
+  if (missingPromises.length > 0) {
+    const entries = await Promise.all(missingPromises).catch(() => []);
+    for (const [k, v] of entries) {
+      resolvedConfigs[k] = v;
+    }
+  }
+
+  cachedAutoConfigsSnapshot = {
+    bindingName,
+    configs: resolvedConfigs,
+    fetchedAtMs: Date.now(),
+  };
+
+  await kv.put(
+    "auto_configs_bundle",
+    JSON.stringify({
+      updatedAt: new Date().toISOString(),
+      ...resolvedConfigs,
+    })
+  );
+
+  return resolvedConfigs;
 }
 
 function getLatestUpdatedAtIso(items, fallbackIso) {
@@ -1259,10 +1514,13 @@ async function syncAllBundlesToKv(env, { syncedBy = "system", trigger = "manual"
   const nowIso = new Date(nowMs).toISOString();
   const version = `v_${nowMs}`;
 
-  const [rawQuestions, glossaryItems, deletedEntries] = await Promise.all([
+  const [rawQuestions, glossaryItems, deletedEntries, aiCfg, studyCfg, glossaryCfg] = await Promise.all([
     getQuestionsFromDb(env.DB, {}),
     fetchAllGlossaryTermsForBundle(env.DB),
     readDeletedQuestionsLog(availableKv),
+    getAiAutoConfigFromDb(env.DB),
+    getStudyInfoAutoConfigFromDb(env.DB),
+    getGlossaryAutoConfigFromDb(env.DB),
   ]);
 
   const questions = rawQuestions.map((q) => stripUserSubmissionFields(q));
@@ -1288,6 +1546,12 @@ async function syncAllBundlesToKv(env, { syncedBy = "system", trigger = "manual"
   };
   meta.etag = buildBundleEtag(meta, "all");
 
+  const autoConfigs = {
+    ai: aiCfg,
+    studyInfo: studyCfg,
+    glossary: glossaryCfg,
+  };
+
   await Promise.all([
     availableKv.put(
       "questions_bundle",
@@ -1310,6 +1574,13 @@ async function syncAllBundlesToKv(env, { syncedBy = "system", trigger = "manual"
         items: glossaryItems,
       })
     ),
+    availableKv.put(
+      "auto_configs_bundle",
+      JSON.stringify({
+        updatedAt: nowIso,
+        ...autoConfigs,
+      })
+    ),
     availableKv.put("cache_meta", JSON.stringify(meta)),
   ]);
 
@@ -1328,12 +1599,17 @@ async function syncAllBundlesToKv(env, { syncedBy = "system", trigger = "manual"
     version,
     fetchedAtMs: Date.now(),
   };
+  cachedAutoConfigsSnapshot = {
+    bindingName,
+    configs: autoConfigs,
+    fetchedAtMs: Date.now(),
+  };
 
   return {
     ok: true,
     kvBound: true,
     bindingName,
-    kvPutCount: 3,
+    kvPutCount: 4,
     version,
     etag: meta.etag,
     syncedAt: nowIso,
@@ -1825,7 +2101,8 @@ async function generateAiQuestionsWithGemini(
   optionalTopic,
   optionalLevel,
   count = 5,
-  model = DEFAULT_AI_MODEL
+  model = DEFAULT_AI_MODEL,
+  options = {}
 ) {
   const apiKey = env.GEMINI_API_KEY || env.GOOGLE_API_KEY;
   if (!apiKey) {
@@ -1836,8 +2113,11 @@ async function generateAiQuestionsWithGemini(
 
   let existingSummary = "";
   try {
-    const existing = await getQuestionsFromDb(db);
-    const recent = existing.slice(-30);
+    const bundleRes = await getKvQuestionsBundleCached(env, options?.ctx || null);
+    const existing = Array.isArray(bundleRes?.questions)
+      ? bundleRes.questions
+      : await getQuestionsFromDb(db);
+    const recent = (Array.isArray(existing) ? existing : []).slice(-30);
     existingSummary = recent.map((q) => `- [${q.topic}] ${q.q}`).join("\n");
   } catch (e) {
     // ignore
@@ -1975,11 +2255,14 @@ async function generateAndInsertAiQuestions(db, env, options = {}) {
     optionalTopic,
     optionalLevel,
     normalizedCount,
-    targetModel
+    targetModel,
+    { ctx: options.ctx || null }
   );
 
+  const existingGlossarySet = await getExistingGlossaryNormalizedSetFromKv(env, options.ctx || null);
   const createdQuestions = [];
   let lastTotal = 0;
+  let totalNewlyRegisteredGlossary = 0;
 
   for (let idx = 0; idx < generatedList.length; idx++) {
     const genItem = generatedList[idx];
@@ -2017,9 +2300,12 @@ async function generateAndInsertAiQuestions(db, env, options = {}) {
           );
         }
       }
-      const created = await insertQuestionToDb(db, qData);
+      const created = await insertQuestionToDb(db, qData, {
+        existingGlossaryNormalizedSet: existingGlossarySet,
+      });
       createdQuestions.push(created.question);
       lastTotal = created.total;
+      totalNewlyRegisteredGlossary += Number(created.newlyRegisteredTermsCount ?? 0);
     }
   }
 
@@ -2037,6 +2323,13 @@ async function generateAndInsertAiQuestions(db, env, options = {}) {
       totalCount: lastTotal,
       syncedBy: defaultAuthorKey || "ai-generator",
     });
+    if (totalNewlyRegisteredGlossary > 0) {
+      await recordGlossaryMutationInKv(env, options.ctx || null, {
+        action: "ai_question_glossary_extract",
+        fullRefresh: true,
+        syncedBy: defaultAuthorKey || "ai-generator",
+      });
+    }
   }
 
   return {
@@ -2049,7 +2342,13 @@ async function generateAndInsertAiQuestions(db, env, options = {}) {
   };
 }
 
-async function generateStudyInfoWithGemini(db, env, questionsMissingStudyInfo, model = null) {
+async function generateStudyInfoWithGemini(
+  db,
+  env,
+  questionsMissingStudyInfo,
+  model = null,
+  options = {}
+) {
   const apiKey = env.GEMINI_API_KEY || env.GOOGLE_API_KEY;
   if (!apiKey) {
     const err = new Error("GEMINI_API_KEY 또는 GOOGLE_API_KEY 환경 변수가 설정되어 있지 않습니다.");
@@ -2064,12 +2363,11 @@ async function generateStudyInfoWithGemini(db, env, questionsMissingStudyInfo, m
   const explicitModel = String(model || "").trim();
   let targetModel = explicitModel ? normalizeAiModel(explicitModel, DEFAULT_AI_MODEL) : "";
   if (!targetModel) {
-    const studyConfig = await getStudyInfoAutoConfigFromDb(db).catch(() => null);
-    targetModel = normalizeAiModel(studyConfig?.model, "");
-  }
-  if (!targetModel) {
-    const autoConfig = await getAiAutoConfigFromDb(db).catch(() => null);
-    targetModel = normalizeAiModel(autoConfig?.model, DEFAULT_AI_MODEL);
+    const cfgRes = await getAutoConfigsBundleCached(env, options?.ctx || null).catch(() => null);
+    targetModel = normalizeAiModel(cfgRes?.configs?.studyInfo?.model, "");
+    if (!targetModel) {
+      targetModel = normalizeAiModel(cfgRes?.configs?.ai?.model, DEFAULT_AI_MODEL);
+    }
   }
   targetModel = normalizeAiModel(targetModel, DEFAULT_AI_MODEL);
 
@@ -2209,12 +2507,26 @@ ${questionsBlock}`;
 
   const entries = Array.from(entryMap.values());
   if (entries.length > 0) {
-    await updateQuestionStudyInfoBatchInDb(db, entries);
-    await recordQuestionsMutationInKv(env, null, {
+    const existingGlossarySet = await getExistingGlossaryNormalizedSetFromKv(env, options?.ctx || null);
+    let newlyRegisteredGlossaryCount = 0;
+    await updateQuestionStudyInfoBatchInDb(db, entries, {
+      existingGlossaryNormalizedSet: existingGlossarySet,
+      onGlossaryInserted: (reg) => {
+        newlyRegisteredGlossaryCount += Number(reg?.insertedCount ?? 0);
+      },
+    });
+    await recordQuestionsMutationInKv(env, options?.ctx || null, {
       action: "study_info_update",
       studyInfoEntries: entries,
       syncedBy: "study-info-generator",
     });
+    if (newlyRegisteredGlossaryCount > 0) {
+      await recordGlossaryMutationInKv(env, options?.ctx || null, {
+        action: "study_info_glossary_extract",
+        fullRefresh: true,
+        syncedBy: "study-info-generator",
+      });
+    }
   }
 
   return {
@@ -2243,7 +2555,9 @@ async function enrichQuestionsWithStudyInfo(db, env, questions, options = {}) {
   }
 
   try {
-    const result = await generateStudyInfoWithGemini(db, env, missing, options.model || null);
+    const result = await generateStudyInfoWithGemini(db, env, missing, options.model || null, {
+      ctx: options.ctx || null,
+    });
     if (!result.entries || result.entries.length === 0) {
       return questions;
     }
@@ -2391,7 +2705,13 @@ ${cleanContext ? `함께 전달된 문맥/문제: ${cleanContext}` : ""}
   return saved;
 }
 
-async function generateGlossaryDescriptionsBatchWithGemini(db, env, missingTermRows, model = null) {
+async function generateGlossaryDescriptionsBatchWithGemini(
+  db,
+  env,
+  missingTermRows,
+  model = null,
+  options = {}
+) {
   const apiKey = env.GEMINI_API_KEY || env.GOOGLE_API_KEY;
   if (!apiKey) {
     const err = new Error("GEMINI_API_KEY 또는 GOOGLE_API_KEY 환경 변수가 설정되어 있지 않습니다.");
@@ -2406,8 +2726,8 @@ async function generateGlossaryDescriptionsBatchWithGemini(db, env, missingTermR
   const explicitModel = String(model || "").trim();
   let targetModel = explicitModel ? normalizeAiModel(explicitModel, DEFAULT_AI_MODEL) : "";
   if (!targetModel) {
-    const glossaryConfig = await getGlossaryAutoConfigFromDb(db).catch(() => null);
-    targetModel = normalizeAiModel(glossaryConfig?.model, DEFAULT_AI_MODEL);
+    const cfgRes = await getAutoConfigsBundleCached(env, options?.ctx || null).catch(() => null);
+    targetModel = normalizeAiModel(cfgRes?.configs?.glossary?.model, DEFAULT_AI_MODEL);
   }
   targetModel = normalizeAiModel(targetModel, DEFAULT_AI_MODEL);
 
@@ -2580,12 +2900,28 @@ ${termsBlock}
 async function executeGlossaryAutoCollectionTask(
   db,
   env,
-  { batchSize = 5, model = DEFAULT_AI_MODEL, extractFromQuestions = true, sinceUpdatedAt = null } = {}
+  {
+    batchSize = 5,
+    model = DEFAULT_AI_MODEL,
+    extractFromQuestions = true,
+    sinceUpdatedAt = null,
+    ctx = null,
+    fresh = false,
+  } = {}
 ) {
   let extractedCount = 0;
   let scannedQuestions = 0;
 
   if (extractFromQuestions !== false) {
+    const [questionsRes, existingGlossarySet] = !fresh
+      ? await Promise.all([
+          getKvQuestionsBundleCached(env, ctx),
+          getExistingGlossaryNormalizedSetFromKv(env, ctx),
+        ])
+      : [null, null];
+    const preloadedQuestions =
+      !fresh && Array.isArray(questionsRes?.questions) ? questionsRes.questions : null;
+
     let offset = 0;
     const pageLimit = 1000;
     while (offset < 10000) {
@@ -2594,6 +2930,8 @@ async function executeGlossaryAutoCollectionTask(
         offset,
         dryRun: false,
         sinceUpdatedAt,
+        preloadedQuestions,
+        existingNormalizedSet: !fresh ? existingGlossarySet : null,
       });
       scannedQuestions += scanRes.scannedQuestions;
       extractedCount += scanRes.newlyRegisteredCount;
@@ -2602,7 +2940,7 @@ async function executeGlossaryAutoCollectionTask(
     }
   }
 
-  const targets = await getGlossaryTermsMissingDescriptionFromDb(db, batchSize);
+  const targets = await getGlossaryTermsMissingDescriptionFromKvOrDb(env, batchSize, ctx, { fresh });
   if (targets.length === 0) {
     return {
       extractedCount,
@@ -2614,7 +2952,7 @@ async function executeGlossaryAutoCollectionTask(
     };
   }
 
-  const genRes = await generateGlossaryDescriptionsBatchWithGemini(db, env, targets, model);
+  const genRes = await generateGlossaryDescriptionsBatchWithGemini(db, env, targets, model, { ctx });
   return {
     extractedCount,
     scannedQuestions,
@@ -2967,11 +3305,16 @@ export default {
       url.pathname === "/api/questions/bundle" ||
       url.pathname === "/api/admin/cache/status" ||
       url.pathname === "/api/openapi.json" ||
+      (request.method === "POST" &&
+        (url.pathname === "/api/admin/glossary/extract-from-questions" ||
+          /^\/api\/questions\/[^/]+\/study-info$/.test(url.pathname))) ||
       (request.method === "GET" &&
         (url.pathname === "/api/db/questions" ||
           url.pathname === "/api/questions" ||
           url.pathname === "/api/admin/questions" ||
           url.pathname === "/api/admin/questions/stats" ||
+          url.pathname === "/api/admin/questions/ai-auto-config" ||
+          url.pathname === "/api/admin/questions/study-info-auto-config" ||
           url.pathname === "/api/glossary" ||
           url.pathname === "/api/admin/glossary" ||
           url.pathname === "/api/admin/glossary/auto-config" ||
@@ -3608,12 +3951,26 @@ export default {
 
         let seededCount = 0;
         if (shouldSeed) {
-          seededCount = await seedQuestionsToDb(env.DB, seedQuestions);
+          const existingGlossarySet = await getExistingGlossaryNormalizedSetFromKv(env, ctx);
+          let newlyRegisteredGlossaryCount = 0;
+          seededCount = await seedQuestionsToDb(env.DB, seedQuestions, {
+            existingGlossaryNormalizedSet: existingGlossarySet,
+            onGlossaryInserted: (reg) => {
+              newlyRegisteredGlossaryCount += Number(reg?.insertedCount ?? 0);
+            },
+          });
           await recordQuestionsMutationInKv(env, ctx, {
             action: "seed",
             fullRefresh: true,
             syncedBy: adminAuth?.sub || "admin",
           });
+          if (newlyRegisteredGlossaryCount > 0) {
+            await recordGlossaryMutationInKv(env, ctx, {
+              action: "seed_glossary_extract",
+              fullRefresh: true,
+              syncedBy: adminAuth?.sub || "admin",
+            });
+          }
         } else {
           await ensureQuestionsSchema(env.DB, { force: true });
         }
@@ -4459,7 +4816,10 @@ export default {
           return jsonResponse({ ok: false, error: validated.error }, 400);
         }
 
-        const created = await insertQuestionToDb(env.DB, validated.data);
+        const existingGlossarySet = await getExistingGlossaryNormalizedSetFromKv(env, ctx);
+        const created = await insertQuestionToDb(env.DB, validated.data, {
+          existingGlossaryNormalizedSet: existingGlossarySet,
+        });
         await recordQuestionsMutationInKv(env, ctx, {
           action: "create",
           upsertedQuestions: [created.question],
@@ -5405,15 +5765,28 @@ export default {
           return jsonResponse({ ok: false, error: "문항 ID가 필요합니다." }, 400);
         }
 
-        const question = await getQuestionByIdFromDb(env.DB, questionId);
-        if (!question) {
-          return jsonResponse({ ok: false, error: "해당 ID의 문제를 찾을 수 없습니다." }, 404);
-        }
-
         const body = await request.json().catch(() => ({}));
         const forceRegenerate = Boolean(
           body && typeof body === "object" && body.force === true && auth.isAdmin
         );
+        const fresh = Boolean(
+          (body && typeof body === "object" && body.fresh === true) ||
+            url.searchParams.get("fresh") === "true"
+        );
+
+        let question = null;
+        if (!fresh) {
+          const bundleRes = await getKvQuestionsBundleCached(env, ctx);
+          if (Array.isArray(bundleRes?.questions)) {
+            question = bundleRes.questions.find((q) => String(q.id) === questionId) || null;
+          }
+        }
+        if (!question) {
+          question = await getQuestionByIdFromDb(env.DB, questionId);
+        }
+        if (!question) {
+          return jsonResponse({ ok: false, error: "해당 ID의 문제를 찾을 수 없습니다." }, 404);
+        }
 
         if (question.studyInfo && question.studyInfo.trim() && !forceRegenerate) {
           return jsonResponse({
@@ -5427,7 +5800,9 @@ export default {
 
         const requestedModel =
           body && typeof body === "object" && body.model ? String(body.model).trim() : null;
-        const result = await generateStudyInfoWithGemini(env.DB, env, [question], requestedModel);
+        const result = await generateStudyInfoWithGemini(env.DB, env, [question], requestedModel, {
+          ctx,
+        });
         const generatedEntry = result.entries?.[0];
         if (!generatedEntry || !generatedEntry.studyInfo) {
           return jsonResponse(
@@ -5866,6 +6241,19 @@ export default {
         }
 
         const isDryRun = body?.dryRun === true || url.searchParams.get("dryRun") === "true";
+        const fresh =
+          body?.fresh === true ||
+          url.searchParams.get("fresh") === "true" ||
+          url.searchParams.get("bypassKv") === "true";
+        const [questionsRes, existingGlossarySet] = !fresh
+          ? await Promise.all([
+              getKvQuestionsBundleCached(env, ctx),
+              getExistingGlossaryNormalizedSetFromKv(env, ctx),
+            ])
+          : [null, null];
+        const preloadedQuestions =
+          !fresh && Array.isArray(questionsRes?.questions) ? questionsRes.questions : null;
+
         const result = await extractAndRegisterGlossaryTermsFromAllQuestionsInDb(env.DB, {
           questionId: body?.questionId ?? body?.id ?? url.searchParams.get("questionId") ?? null,
           questionIds: Array.isArray(body?.questionIds) ? body.questionIds : [],
@@ -5877,6 +6265,8 @@ export default {
           limit: parsedLimit,
           offset: parsedOffset,
           dryRun: isDryRun,
+          preloadedQuestions,
+          existingNormalizedSet: !fresh ? existingGlossarySet : null,
         });
         if (!isDryRun && Number(result?.newlyRegisteredCount ?? 0) > 0) {
           await recordGlossaryMutationInKv(env, ctx, {
@@ -5887,6 +6277,13 @@ export default {
         }
         return jsonResponse({
           ok: true,
+          dataSource:
+            !fresh &&
+            Array.isArray(preloadedQuestions) &&
+            questionsRes?.source?.startsWith("kv") &&
+            existingGlossarySet instanceof Set
+              ? "kv"
+              : "db",
           ...result,
         });
       } catch (err) {
@@ -5916,9 +6313,11 @@ export default {
         }
 
         if (Array.isArray(body.terms)) {
+          const existingGlossarySet = await getExistingGlossaryNormalizedSetFromKv(env, ctx);
           const result = await registerGlossaryTermNamesInDb(env.DB, body.terms, {
             defaultCategory: body.category || "부동산 경매",
             source: body.source || "admin",
+            existingNormalizedSet: existingGlossarySet,
           });
           if (Number(result?.insertedCount ?? 0) > 0) {
             await recordGlossaryMutationInKv(env, ctx, {
@@ -6128,7 +6527,30 @@ export default {
 
     if (url.pathname === "/api/admin/questions/ai-auto-config" && request.method === "GET") {
       try {
+        const freshParam = (
+          url.searchParams.get("fresh") ??
+          url.searchParams.get("bypassKv") ??
+          ""
+        )
+          .trim()
+          .toLowerCase();
+        const fresh = freshParam === "true" || freshParam === "1";
+
+        if (!fresh) {
+          const cfgRes = await getAutoConfigsBundleCached(env, ctx);
+          if (cfgRes?.configs?.ai) {
+            return jsonResponse({
+              ok: true,
+              dataSource: cfgRes.source.startsWith("kv") ? "kv" : "db",
+              cronSchedule: "* * * * *",
+              config: cfgRes.configs.ai,
+              availableModels: SUPPORTED_AI_MODELS,
+            });
+          }
+        }
+
         const config = await getAiAutoConfigFromDb(env.DB);
+        await updateAutoConfigsBundleInKv(env, ctx, { ai: config }).catch(() => {});
         return jsonResponse({
           ok: true,
           dataSource: "db",
@@ -6160,6 +6582,7 @@ export default {
 
         const updatedBy = adminAuth?.sub || adminAuth?.userKey || "admin";
         let config = await updateAiAutoConfigInDb(env.DB, body, updatedBy);
+        await updateAutoConfigsBundleInKv(env, ctx, { ai: config }).catch(() => {});
 
         let immediateResult = null;
         if (body.runImmediately === true || body.runNow === true) {
@@ -6179,6 +6602,7 @@ export default {
               defaultAuthorKey: adminAuth?.sub ? `ai-auto-${adminAuth.sub}` : "ai-auto",
               request,
               auth: adminAuth,
+              ctx,
             });
             config = await recordAiAutoRunResultInDb(env.DB, {
               lastRunAt: nowIso,
@@ -6187,6 +6611,7 @@ export default {
               lastGeneratedCount: immediateResult.generatedCount,
               lastError: null,
             });
+            await updateAutoConfigsBundleInKv(env, ctx, { ai: config }).catch(() => {});
           } catch (runErr) {
             config = await recordAiAutoRunResultInDb(env.DB, {
               lastRunAt: nowIso,
@@ -6195,6 +6620,7 @@ export default {
               lastGeneratedCount: 0,
               lastError: runErr instanceof Error ? runErr.message : String(runErr),
             });
+            await updateAutoConfigsBundleInKv(env, ctx, { ai: config }).catch(() => {});
             throw runErr;
           }
         }
@@ -6223,7 +6649,8 @@ export default {
     if (url.pathname === "/api/admin/questions/ai-auto-config/run-now" && request.method === "POST") {
       const nowMs = Date.now();
       const nowIso = new Date(nowMs).toISOString();
-      let config = await getAiAutoConfigFromDb(env.DB);
+      const cfgRes = await getAutoConfigsBundleCached(env, ctx).catch(() => null);
+      let config = cfgRes?.configs?.ai || (await getAiAutoConfigFromDb(env.DB));
       const nextRunAt = config.enabled
         ? new Date(nowMs + config.intervalMinutes * 60 * 1000).toISOString()
         : null;
@@ -6244,6 +6671,7 @@ export default {
           defaultAuthorKey: adminAuth?.sub ? `ai-auto-${adminAuth.sub}` : "ai-auto",
           request,
           auth: adminAuth,
+          ctx,
         });
 
         config = await recordAiAutoRunResultInDb(env.DB, {
@@ -6253,6 +6681,7 @@ export default {
           lastGeneratedCount: result.generatedCount,
           lastError: null,
         });
+        await updateAutoConfigsBundleInKv(env, ctx, { ai: config }).catch(() => {});
 
         return jsonResponse(
           {
@@ -6264,13 +6693,16 @@ export default {
           201
         );
       } catch (err) {
-        await recordAiAutoRunResultInDb(env.DB, {
+        const errCfg = await recordAiAutoRunResultInDb(env.DB, {
           lastRunAt: nowIso,
           nextRunAt,
           lastStatus: "error",
           lastGeneratedCount: 0,
           lastError: err instanceof Error ? err.message : String(err),
-        }).catch(() => {});
+        }).catch(() => null);
+        if (errCfg) {
+          await updateAutoConfigsBundleInKv(env, ctx, { ai: errCfg }).catch(() => {});
+        }
 
         const status = err && typeof err === "object" && typeof err.status === "number" ? err.status : 500;
         return jsonResponse(
@@ -6286,10 +6718,40 @@ export default {
 
     if (url.pathname === "/api/admin/questions/study-info-auto-config" && request.method === "GET") {
       try {
+        const freshParam = (
+          url.searchParams.get("fresh") ??
+          url.searchParams.get("bypassKv") ??
+          ""
+        )
+          .trim()
+          .toLowerCase();
+        const fresh = freshParam === "true" || freshParam === "1";
+
+        if (!fresh) {
+          const [cfgRes, questionsRes] = await Promise.all([
+            getAutoConfigsBundleCached(env, ctx),
+            getKvQuestionsBundleCached(env, ctx),
+          ]);
+          if (cfgRes?.configs?.studyInfo && Array.isArray(questionsRes?.questions)) {
+            const stats = computeStudyInfoStatsFromQuestions(questionsRes.questions);
+            const dataSource =
+              cfgRes.source.startsWith("kv") && questionsRes.source.startsWith("kv") ? "kv" : "db";
+            return jsonResponse({
+              ok: true,
+              dataSource,
+              cronSchedule: "* * * * *",
+              config: cfgRes.configs.studyInfo,
+              stats,
+              availableModels: SUPPORTED_AI_MODELS,
+            });
+          }
+        }
+
         const [config, stats] = await Promise.all([
           getStudyInfoAutoConfigFromDb(env.DB),
           getStudyInfoStatsFromDb(env.DB),
         ]);
+        await updateAutoConfigsBundleInKv(env, ctx, { studyInfo: config }).catch(() => {});
         return jsonResponse({
           ok: true,
           dataSource: "db",
@@ -6322,6 +6784,7 @@ export default {
 
         const updatedBy = adminAuth?.sub || adminAuth?.userKey || "admin";
         let config = await updateStudyInfoAutoConfigInDb(env.DB, body, updatedBy);
+        await updateAutoConfigsBundleInKv(env, ctx, { studyInfo: config }).catch(() => {});
 
         let immediateResult = null;
         if (body.runImmediately === true || body.runNow === true) {
@@ -6332,7 +6795,7 @@ export default {
             : null;
 
           try {
-            const targets = await getQuestionsMissingStudyInfoFromDb(env.DB, config.batchSize);
+            const targets = await getQuestionsMissingStudyInfoFromKvOrDb(env, config.batchSize, ctx);
             if (targets.length === 0) {
               immediateResult = {
                 generatedCount: 0,
@@ -6341,7 +6804,9 @@ export default {
                 message: "학습 정보가 비어 있는 문제가 없습니다.",
               };
             } else {
-              const genRes = await generateStudyInfoWithGemini(env.DB, env, targets, config.model);
+              const genRes = await generateStudyInfoWithGemini(env.DB, env, targets, config.model, {
+                ctx,
+              });
               immediateResult = {
                 generatedCount: genRes.generatedCount,
                 items: genRes.entries,
@@ -6355,6 +6820,7 @@ export default {
               lastUpdatedCount: immediateResult.generatedCount,
               lastError: null,
             });
+            await updateAutoConfigsBundleInKv(env, ctx, { studyInfo: config }).catch(() => {});
           } catch (runErr) {
             config = await recordStudyInfoAutoRunResultInDb(env.DB, {
               lastRunAt: nowIso,
@@ -6363,11 +6829,15 @@ export default {
               lastUpdatedCount: 0,
               lastError: runErr instanceof Error ? runErr.message : String(runErr),
             });
+            await updateAutoConfigsBundleInKv(env, ctx, { studyInfo: config }).catch(() => {});
             throw runErr;
           }
         }
 
-        const stats = await getStudyInfoStatsFromDb(env.DB);
+        const qRes = await getKvQuestionsBundleCached(env, ctx).catch(() => null);
+        const stats = Array.isArray(qRes?.questions)
+          ? computeStudyInfoStatsFromQuestions(qRes.questions)
+          : await getStudyInfoStatsFromDb(env.DB);
         return jsonResponse({
           ok: true,
           dataSource: "db",
@@ -6393,7 +6863,8 @@ export default {
     if (url.pathname === "/api/admin/questions/study-info-auto-config/run-now" && request.method === "POST") {
       const nowMs = Date.now();
       const nowIso = new Date(nowMs).toISOString();
-      let config = await getStudyInfoAutoConfigFromDb(env.DB);
+      const cfgRes = await getAutoConfigsBundleCached(env, ctx).catch(() => null);
+      let config = cfgRes?.configs?.studyInfo || (await getStudyInfoAutoConfigFromDb(env.DB));
       const nextRunAt = config.enabled
         ? new Date(nowMs + config.intervalMinutes * 60 * 1000).toISOString()
         : null;
@@ -6413,7 +6884,7 @@ export default {
           : config.batchSize;
 
       try {
-        const targets = await getQuestionsMissingStudyInfoFromDb(env.DB, runBatchSize);
+        const targets = await getQuestionsMissingStudyInfoFromKvOrDb(env, runBatchSize, ctx);
         let result;
         if (targets.length === 0) {
           result = {
@@ -6427,7 +6898,8 @@ export default {
             env.DB,
             env,
             targets,
-            runModel || config.model
+            runModel || config.model,
+            { ctx }
           );
           result = {
             generatedCount: genRes.generatedCount,
@@ -6436,34 +6908,37 @@ export default {
           };
         }
 
-        const [savedConfig, stats] = await Promise.all([
-          recordStudyInfoAutoRunResultInDb(env.DB, {
-            lastRunAt: nowIso,
-            nextRunAt,
-            lastStatus: "success",
-            lastUpdatedCount: result.generatedCount,
-            lastError: null,
-          }),
-          getStudyInfoStatsFromDb(env.DB),
-        ]);
+        const savedConfig = await recordStudyInfoAutoRunResultInDb(env.DB, {
+          lastRunAt: nowIso,
+          nextRunAt,
+          lastStatus: "success",
+          lastUpdatedCount: result.generatedCount,
+          lastError: null,
+        });
+        await updateAutoConfigsBundleInKv(env, ctx, { studyInfo: savedConfig }).catch(() => {});
+        const qRes = await getKvQuestionsBundleCached(env, ctx).catch(() => null);
+        const stats = Array.isArray(qRes?.questions)
+          ? computeStudyInfoStatsFromQuestions(qRes.questions)
+          : await getStudyInfoStatsFromDb(env.DB);
         config = savedConfig;
 
         return jsonResponse({
           ok: true,
-          dataSource: "db",
+          dataSource: targets.length === 0 ? "kv" : "db",
           config,
           stats,
           ...result,
         });
       } catch (err) {
         try {
-          await recordStudyInfoAutoRunResultInDb(env.DB, {
+          const errCfg = await recordStudyInfoAutoRunResultInDb(env.DB, {
             lastRunAt: nowIso,
             nextRunAt,
             lastStatus: "error",
             lastUpdatedCount: 0,
             lastError: err instanceof Error ? err.message : String(err),
           });
+          await updateAutoConfigsBundleInKv(env, ctx, { studyInfo: errCfg }).catch(() => {});
         } catch {
           // ignore secondary error recording failure
         }
@@ -6496,12 +6971,16 @@ export default {
         const fresh = freshParam === "true" || freshParam === "1";
 
         if (!fresh) {
-          const [config, glossaryRes, questionsRes] = await Promise.all([
-            getGlossaryAutoConfigFromDb(env.DB),
+          const [cfgRes, glossaryRes, questionsRes] = await Promise.all([
+            getAutoConfigsBundleCached(env, ctx),
             getKvGlossaryBundleCached(env, ctx),
             getKvQuestionsBundleCached(env, ctx),
           ]);
-          if (Array.isArray(glossaryRes.items) && Array.isArray(questionsRes.questions)) {
+          if (
+            cfgRes?.configs?.glossary &&
+            Array.isArray(glossaryRes.items) &&
+            Array.isArray(questionsRes.questions)
+          ) {
             const gStats = computeGlossaryStatsFromItems(glossaryRes.items);
             const stats = {
               totalTerms: gStats.total,
@@ -6512,14 +6991,16 @@ export default {
               totalQuestions: questionsRes.questions.length,
             };
             const dataSource =
-              glossaryRes.source.startsWith("kv") && questionsRes.source.startsWith("kv")
+              cfgRes.source.startsWith("kv") &&
+              glossaryRes.source.startsWith("kv") &&
+              questionsRes.source.startsWith("kv")
                 ? "kv"
                 : "db";
             return jsonResponse({
               ok: true,
               dataSource,
               cronSchedule: "* * * * *",
-              config,
+              config: cfgRes.configs.glossary,
               stats,
               availableModels: SUPPORTED_AI_MODELS,
             });
@@ -6530,6 +7011,7 @@ export default {
           getGlossaryAutoConfigFromDb(env.DB),
           getGlossaryAutoStatsFromDb(env.DB),
         ]);
+        await updateAutoConfigsBundleInKv(env, ctx, { glossary: config }).catch(() => {});
         return jsonResponse({
           ok: true,
           dataSource: "db",
@@ -6563,6 +7045,7 @@ export default {
 
         const updatedBy = adminAuth?.sub || adminAuth?.userKey || "admin";
         let config = await updateGlossaryAutoConfigInDb(env.DB, body, updatedBy);
+        await updateAutoConfigsBundleInKv(env, ctx, { glossary: config }).catch(() => {});
 
         let immediateResult = null;
         if (body.runImmediately === true || body.runNow === true) {
@@ -6577,6 +7060,7 @@ export default {
               batchSize: config.batchSize,
               model: config.model,
               extractFromQuestions: config.extractFromQuestions,
+              ctx,
             });
             config = await recordGlossaryAutoRunResultInDb(env.DB, {
               lastRunAt: nowIso,
@@ -6586,6 +7070,7 @@ export default {
               lastUpdatedCount: immediateResult.generatedCount,
               lastError: null,
             });
+            await updateAutoConfigsBundleInKv(env, ctx, { glossary: config }).catch(() => {});
             if (
               Number(immediateResult.extractedCount ?? 0) > 0 ||
               Number(immediateResult.generatedCount ?? 0) > 0
@@ -6605,11 +7090,30 @@ export default {
               lastUpdatedCount: 0,
               lastError: runErr instanceof Error ? runErr.message : String(runErr),
             });
+            await updateAutoConfigsBundleInKv(env, ctx, { glossary: config }).catch(() => {});
             throw runErr;
           }
         }
 
-        const stats = await getGlossaryAutoStatsFromDb(env.DB);
+        const [glossaryRes, questionsRes] = await Promise.all([
+          getKvGlossaryBundleCached(env, ctx),
+          getKvQuestionsBundleCached(env, ctx),
+        ]);
+        let stats;
+        if (Array.isArray(glossaryRes?.items) && Array.isArray(questionsRes?.questions)) {
+          const gStats = computeGlossaryStatsFromItems(glossaryRes.items);
+          stats = {
+            totalTerms: gStats.total,
+            missingCount: gStats.termOnlyCount,
+            filledCount: gStats.readyCount,
+            readyCount: gStats.readyCount,
+            termOnlyCount: gStats.termOnlyCount,
+            totalQuestions: questionsRes.questions.length,
+          };
+        } else {
+          stats = await getGlossaryAutoStatsFromDb(env.DB);
+        }
+
         return jsonResponse({
           ok: true,
           dataSource: "db",
@@ -6642,7 +7146,13 @@ export default {
             bindingName: null,
             synced: false,
             meta: null,
-            keys: ["questions_bundle", "glossary_bundle", "cache_meta", "questions_deleted_log"],
+            keys: [
+              "questions_bundle",
+              "glossary_bundle",
+              "auto_configs_bundle",
+              "cache_meta",
+              "questions_deleted_log",
+            ],
           });
         }
 
@@ -6652,7 +7162,13 @@ export default {
           bindingName,
           synced: Boolean(meta),
           meta,
-          keys: ["questions_bundle", "glossary_bundle", "cache_meta", "questions_deleted_log"],
+          keys: [
+            "questions_bundle",
+            "glossary_bundle",
+            "auto_configs_bundle",
+            "cache_meta",
+            "questions_deleted_log",
+          ],
         });
       } catch (err) {
         return jsonResponse(
@@ -6714,7 +7230,8 @@ export default {
     ) {
       const nowMs = Date.now();
       const nowIso = new Date(nowMs).toISOString();
-      let config = await getGlossaryAutoConfigFromDb(env.DB);
+      const cfgRes = await getAutoConfigsBundleCached(env, ctx).catch(() => null);
+      let config = cfgRes?.configs?.glossary || (await getGlossaryAutoConfigFromDb(env.DB));
       const nextRunAt = config.enabled
         ? new Date(nowMs + config.intervalMinutes * 60 * 1000).toISOString()
         : null;
@@ -6742,6 +7259,7 @@ export default {
           batchSize: runBatchSize,
           model: runModel || config.model,
           extractFromQuestions: runExtractFromQuestions,
+          ctx,
         });
 
         if (
@@ -6755,17 +7273,34 @@ export default {
           });
         }
 
-        const [savedConfig, stats] = await Promise.all([
-          recordGlossaryAutoRunResultInDb(env.DB, {
-            lastRunAt: nowIso,
-            nextRunAt,
-            lastStatus: "success",
-            lastExtractedCount: result.extractedCount,
-            lastUpdatedCount: result.generatedCount,
-            lastError: null,
-          }),
-          getGlossaryAutoStatsFromDb(env.DB),
+        const savedConfig = await recordGlossaryAutoRunResultInDb(env.DB, {
+          lastRunAt: nowIso,
+          nextRunAt,
+          lastStatus: "success",
+          lastExtractedCount: result.extractedCount,
+          lastUpdatedCount: result.generatedCount,
+          lastError: null,
+        });
+        await updateAutoConfigsBundleInKv(env, ctx, { glossary: savedConfig }).catch(() => {});
+
+        const [glossaryRes, questionsRes] = await Promise.all([
+          getKvGlossaryBundleCached(env, ctx),
+          getKvQuestionsBundleCached(env, ctx),
         ]);
+        let stats;
+        if (Array.isArray(glossaryRes?.items) && Array.isArray(questionsRes?.questions)) {
+          const gStats = computeGlossaryStatsFromItems(glossaryRes.items);
+          stats = {
+            totalTerms: gStats.total,
+            missingCount: gStats.termOnlyCount,
+            filledCount: gStats.readyCount,
+            readyCount: gStats.readyCount,
+            termOnlyCount: gStats.termOnlyCount,
+            totalQuestions: questionsRes.questions.length,
+          };
+        } else {
+          stats = await getGlossaryAutoStatsFromDb(env.DB);
+        }
         config = savedConfig;
 
         return jsonResponse({
@@ -6777,7 +7312,7 @@ export default {
         });
       } catch (err) {
         try {
-          await recordGlossaryAutoRunResultInDb(env.DB, {
+          const errCfg = await recordGlossaryAutoRunResultInDb(env.DB, {
             lastRunAt: nowIso,
             nextRunAt,
             lastStatus: "error",
@@ -6785,6 +7320,7 @@ export default {
             lastUpdatedCount: 0,
             lastError: err instanceof Error ? err.message : String(err),
           });
+          await updateAutoConfigsBundleInKv(env, ctx, { glossary: errCfg }).catch(() => {});
         } catch {
           // ignore secondary error recording failure
         }
@@ -6826,6 +7362,7 @@ export default {
           defaultAuthorKey: adminAuth?.sub ? `ai-admin-${adminAuth.sub}` : "ai-admin",
           request,
           auth: adminAuth,
+          ctx,
         });
 
         return jsonResponse(
@@ -6855,28 +7392,66 @@ export default {
         const body = await request.json().catch(() => ({}));
         const limit = Math.min(Math.max(Number(body?.limit ?? 10) || 10, 1), 20);
         const force = Boolean(body?.force === true);
+        const fresh = Boolean(
+          body?.fresh === true ||
+            url.searchParams.get("fresh") === "true" ||
+            url.searchParams.get("bypassKv") === "true"
+        );
         const requestedModel = body?.model ? normalizeAiModel(body.model, DEFAULT_AI_MODEL) : null;
 
         let targets = [];
+        let targetSource = "db";
         if (Array.isArray(body?.questionIds) && body.questionIds.length > 0) {
           const uniqueIds = [...new Set(body.questionIds.map((id) => String(id ?? "").trim()).filter(Boolean))].slice(0, 20);
-          const fetched = await Promise.all(uniqueIds.map((id) => getQuestionByIdFromDb(env.DB, id)));
+          let bundleMap = null;
+          if (!fresh) {
+            const bundleRes = await getKvQuestionsBundleCached(env, ctx);
+            if (Array.isArray(bundleRes?.questions)) {
+              bundleMap = new Map(bundleRes.questions.map((q) => [String(q.id), q]));
+              if (bundleRes.source?.startsWith("kv")) targetSource = "kv";
+            }
+          }
+          const fetched = await Promise.all(
+            uniqueIds.map((id) => {
+              const kvHit = bundleMap?.get(id);
+              return kvHit ? Promise.resolve(kvHit) : getQuestionByIdFromDb(env.DB, id);
+            })
+          );
           targets = fetched.filter((q) => q && (force || !String(q.studyInfo ?? "").trim()));
         } else {
-          targets = await getQuestionsMissingStudyInfoFromDb(env.DB, limit);
+          if (!fresh) {
+            const bundleRes = await getKvQuestionsBundleCached(env, ctx);
+            if (Array.isArray(bundleRes?.questions)) {
+              if (bundleRes.source?.startsWith("kv")) targetSource = "kv";
+              targets = bundleRes.questions
+                .filter((q) => q && !String(q.studyInfo ?? q.study_info ?? "").trim())
+                .sort(
+                  (a, b) =>
+                    Number(a?.no ?? 0) - Number(b?.no ?? 0) ||
+                    String(a?.id ?? "").localeCompare(String(b?.id ?? ""))
+                )
+                .slice(0, limit);
+            } else {
+              targets = await getQuestionsMissingStudyInfoFromDb(env.DB, limit);
+            }
+          } else {
+            targets = await getQuestionsMissingStudyInfoFromDb(env.DB, limit);
+          }
         }
 
         if (targets.length === 0) {
           return jsonResponse({
             ok: true,
-            dataSource: "db",
+            dataSource: targetSource,
             generatedCount: 0,
             items: [],
             message: "학습 정보가 비어 있는 문제가 없습니다.",
           });
         }
 
-        const result = await generateStudyInfoWithGemini(env.DB, env, targets, requestedModel);
+        const result = await generateStudyInfoWithGemini(env.DB, env, targets, requestedModel, {
+          ctx,
+        });
         return jsonResponse({
           ok: true,
           dataSource: "db",
@@ -7041,7 +7616,10 @@ export default {
           return jsonResponse({ ok: false, error: validated.error }, 400);
         }
 
-        const created = await insertQuestionToDb(env.DB, validated.data);
+        const existingGlossarySet = await getExistingGlossaryNormalizedSetFromKv(env, ctx);
+        const created = await insertQuestionToDb(env.DB, validated.data, {
+          existingGlossaryNormalizedSet: existingGlossarySet,
+        });
         await recordQuestionsMutationInKv(env, ctx, {
           action: "create",
           upsertedQuestions: [created.question],
@@ -7207,12 +7785,26 @@ export default {
           return jsonResponse({ ok: false, error: validated.error }, 400);
         }
 
-        const updated = await updateQuestionInDb(env.DB, targetId, validated.data);
+        const existingGlossarySet = await getExistingGlossaryNormalizedSetFromKv(env, ctx);
+        let newlyRegisteredGlossaryCount = 0;
+        const updated = await updateQuestionInDb(env.DB, targetId, validated.data, {
+          existingGlossaryNormalizedSet: existingGlossarySet,
+          onGlossaryInserted: (reg) => {
+            newlyRegisteredGlossaryCount += Number(reg?.insertedCount ?? 0);
+          },
+        });
         await recordQuestionsMutationInKv(env, ctx, {
           action: "update",
           upsertedQuestions: [updated],
           syncedBy: adminAuth?.sub || "admin",
         });
+        if (newlyRegisteredGlossaryCount > 0) {
+          await recordGlossaryMutationInKv(env, ctx, {
+            action: "question_glossary_extract",
+            fullRefresh: true,
+            syncedBy: adminAuth?.sub || "admin",
+          });
+        }
         const extractedTerms = extractGlossaryTermsFromQuestion({
           ...updated,
           terms: validated.data.terms,
@@ -7856,11 +8448,19 @@ export default {
       return !(Number.isFinite(nextRunMs) && nowMs + graceMs < nextRunMs);
     };
 
-    const runAiQuestionAutoTask = async () => {
-      const config = await getAiAutoConfigFromDb(env.DB);
+    const isLockedRunning = (config, nowMs) => {
+      if (config?.lastStatus !== "running" || !config?.updatedAt) return false;
+      const updatedMs = Date.parse(
+        config.updatedAt.endsWith("Z") ? config.updatedAt : `${config.updatedAt.replace(" ", "T")}Z`
+      );
+      return Number.isFinite(updatedMs) && nowMs - updatedMs < 10 * 60 * 1000;
+    };
+
+    const runAiQuestionAutoTask = async (config) => {
       const nowMs = Date.now();
       if (!isDue(config, nowMs)) return;
 
+      await ensureQuestionsSchema(env.DB);
       const lock = await tryAcquireAiAutoRunLock(env.DB);
       if (!lock.acquired) return;
 
@@ -7875,36 +8475,32 @@ export default {
           category: config.category,
           model: config.model,
           defaultAuthorKey: "ai-auto-scheduler",
+          ctx,
         });
 
-        await recordAiAutoRunResultInDb(env.DB, {
+        const savedCfg = await recordAiAutoRunResultInDb(env.DB, {
           lastRunAt: nowIso,
           nextRunAt,
           lastStatus: "success",
           lastGeneratedCount: result.generatedCount,
           lastError: null,
         });
+        await updateAutoConfigsBundleInKv(env, ctx, { ai: savedCfg }).catch(() => {});
       } catch (err) {
-        await recordAiAutoRunResultInDb(env.DB, {
+        const errCfg = await recordAiAutoRunResultInDb(env.DB, {
           lastRunAt: nowIso,
           nextRunAt,
           lastStatus: "error",
           lastGeneratedCount: 0,
           lastError: err instanceof Error ? err.message : String(err),
-        });
+        }).catch(() => null);
+        if (errCfg) {
+          await updateAutoConfigsBundleInKv(env, ctx, { ai: errCfg }).catch(() => {});
+        }
       }
     };
 
-    const isLockedRunning = (config, nowMs) => {
-      if (config?.lastStatus !== "running" || !config?.updatedAt) return false;
-      const updatedMs = Date.parse(
-        config.updatedAt.endsWith("Z") ? config.updatedAt : `${config.updatedAt.replace(" ", "T")}Z`
-      );
-      return Number.isFinite(updatedMs) && nowMs - updatedMs < 10 * 60 * 1000;
-    };
-
-    const runStudyInfoAutoTask = async () => {
-      const config = await getStudyInfoAutoConfigFromDb(env.DB);
+    const runStudyInfoAutoTask = async (config) => {
       const nowMs = Date.now();
       if (!isDue(config, nowMs) || isLockedRunning(config, nowMs)) return;
 
@@ -7912,42 +8508,50 @@ export default {
       const nextRunAt = new Date(nowMs + config.intervalMinutes * 60 * 1000).toISOString();
 
       try {
-        const targets = await getQuestionsMissingStudyInfoFromDb(env.DB, config.batchSize);
+        const targets = await getQuestionsMissingStudyInfoFromKvOrDb(env, config.batchSize, ctx);
         if (targets.length === 0) {
-          await recordStudyInfoAutoRunResultInDb(env.DB, {
+          await ensureQuestionsSchema(env.DB);
+          const savedCfg = await recordStudyInfoAutoRunResultInDb(env.DB, {
             lastRunAt: nowIso,
             nextRunAt,
             lastStatus: "success",
             lastUpdatedCount: 0,
             lastError: null,
           });
+          await updateAutoConfigsBundleInKv(env, ctx, { studyInfo: savedCfg }).catch(() => {});
           return;
         }
 
+        await ensureQuestionsSchema(env.DB);
         const lock = await tryAcquireStudyInfoAutoRunLock(env.DB);
         if (!lock.acquired) return;
 
-        const result = await generateStudyInfoWithGemini(env.DB, env, targets, config.model);
-        await recordStudyInfoAutoRunResultInDb(env.DB, {
+        const result = await generateStudyInfoWithGemini(env.DB, env, targets, config.model, {
+          ctx,
+        });
+        const savedCfg = await recordStudyInfoAutoRunResultInDb(env.DB, {
           lastRunAt: nowIso,
           nextRunAt,
           lastStatus: "success",
           lastUpdatedCount: result.generatedCount,
           lastError: null,
         });
+        await updateAutoConfigsBundleInKv(env, ctx, { studyInfo: savedCfg }).catch(() => {});
       } catch (err) {
-        await recordStudyInfoAutoRunResultInDb(env.DB, {
+        const errCfg = await recordStudyInfoAutoRunResultInDb(env.DB, {
           lastRunAt: nowIso,
           nextRunAt,
           lastStatus: "error",
           lastUpdatedCount: 0,
           lastError: err instanceof Error ? err.message : String(err),
-        });
+        }).catch(() => null);
+        if (errCfg) {
+          await updateAutoConfigsBundleInKv(env, ctx, { studyInfo: errCfg }).catch(() => {});
+        }
       }
     };
 
-    const runGlossaryAutoTask = async () => {
-      const config = await getGlossaryAutoConfigFromDb(env.DB);
+    const runGlossaryAutoTask = async (config) => {
       const nowMs = Date.now();
       if (!isDue(config, nowMs) || isLockedRunning(config, nowMs)) return;
 
@@ -7962,6 +8566,13 @@ export default {
       try {
         let extractedCount = 0;
         if (config.extractFromQuestions !== false) {
+          const [questionsRes, existingGlossarySet] = await Promise.all([
+            getKvQuestionsBundleCached(env, ctx),
+            getExistingGlossaryNormalizedSetFromKv(env, ctx),
+          ]);
+          const preloadedQuestions = Array.isArray(questionsRes?.questions)
+            ? questionsRes.questions
+            : null;
           let offset = 0;
           const pageLimit = 1000;
           while (offset < 10000) {
@@ -7970,6 +8581,8 @@ export default {
               offset,
               dryRun: false,
               sinceUpdatedAt,
+              preloadedQuestions,
+              existingNormalizedSet: existingGlossarySet,
             });
             extractedCount += scanRes.newlyRegisteredCount;
             if (scanRes.scannedQuestions < pageLimit) break;
@@ -7977,7 +8590,11 @@ export default {
           }
         }
 
-        const targets = await getGlossaryTermsMissingDescriptionFromDb(env.DB, config.batchSize);
+        const targets = await getGlossaryTermsMissingDescriptionFromKvOrDb(
+          env,
+          config.batchSize,
+          ctx
+        );
         if (targets.length === 0) {
           if (extractedCount > 0) {
             await recordGlossaryMutationInKv(env, ctx, {
@@ -7986,7 +8603,8 @@ export default {
               syncedBy: "cron",
             });
           }
-          await recordGlossaryAutoRunResultInDb(env.DB, {
+          await ensureQuestionsSchema(env.DB);
+          const savedCfg = await recordGlossaryAutoRunResultInDb(env.DB, {
             lastRunAt: nowIso,
             nextRunAt,
             lastStatus: "success",
@@ -7994,9 +8612,11 @@ export default {
             lastUpdatedCount: 0,
             lastError: null,
           });
+          await updateAutoConfigsBundleInKv(env, ctx, { glossary: savedCfg }).catch(() => {});
           return;
         }
 
+        await ensureQuestionsSchema(env.DB);
         const lock = await tryAcquireGlossaryAutoRunLock(env.DB);
         if (!lock.acquired) return;
 
@@ -8004,7 +8624,8 @@ export default {
           env.DB,
           env,
           targets,
-          config.model
+          config.model,
+          { ctx }
         );
         if (extractedCount > 0 || Number(genRes.generatedCount ?? 0) > 0) {
           await recordGlossaryMutationInKv(env, ctx, {
@@ -8013,7 +8634,7 @@ export default {
             syncedBy: "cron",
           });
         }
-        await recordGlossaryAutoRunResultInDb(env.DB, {
+        const savedCfg = await recordGlossaryAutoRunResultInDb(env.DB, {
           lastRunAt: nowIso,
           nextRunAt,
           lastStatus: "success",
@@ -8021,27 +8642,66 @@ export default {
           lastUpdatedCount: genRes.generatedCount,
           lastError: null,
         });
+        await updateAutoConfigsBundleInKv(env, ctx, { glossary: savedCfg }).catch(() => {});
       } catch (err) {
-        await recordGlossaryAutoRunResultInDb(env.DB, {
+        const errCfg = await recordGlossaryAutoRunResultInDb(env.DB, {
           lastRunAt: nowIso,
           nextRunAt,
           lastStatus: "error",
           lastExtractedCount: 0,
           lastUpdatedCount: 0,
           lastError: err instanceof Error ? err.message : String(err),
-        });
+        }).catch(() => null);
+        if (errCfg) {
+          await updateAutoConfigsBundleInKv(env, ctx, { glossary: errCfg }).catch(() => {});
+        }
       }
     };
 
     const runTask = async () => {
       if (!env.DB) return;
-      await ensureQuestionsSchema(env.DB);
-      await Promise.allSettled([
-        runAiQuestionAutoTask(),
-        runStudyInfoAutoTask(),
-        runGlossaryAutoTask(),
-        executeDailyQuizReminderPushTask(env),
-      ]);
+      const nowMs = Date.now();
+      const cfgRes = await getAutoConfigsBundleCached(env, ctx);
+      const configs = cfgRes?.configs || {};
+
+      const aiDue = Boolean(configs.ai && isDue(configs.ai, nowMs) && !isLockedRunning(configs.ai, nowMs));
+      const studyDue = Boolean(
+        configs.studyInfo &&
+          isDue(configs.studyInfo, nowMs) &&
+          !isLockedRunning(configs.studyInfo, nowMs)
+      );
+      const glossaryDue = Boolean(
+        configs.glossary &&
+          isDue(configs.glossary, nowMs) &&
+          !isLockedRunning(configs.glossary, nowMs)
+      );
+
+      const rawHour = Number(env?.FCM_REMINDER_KST_HOUR ?? 19);
+      const reminderHour = Number.isFinite(rawHour)
+        ? Math.min(23, Math.max(0, Math.trunc(rawHour)))
+        : 19;
+      const kst = getKstDateAndHourInfo(nowMs);
+      const shouldPollReminder =
+        isFcmConfigured(env) &&
+        kst.kstHour >= reminderHour &&
+        kst.kstHour < 23 &&
+        nowMs - lastDailyReminderCronPollAtMs >= 15 * 60 * 1000;
+
+      if (!aiDue && !studyDue && !glossaryDue && !shouldPollReminder) {
+        return;
+      }
+
+      const tasks = [];
+      if (aiDue) tasks.push(runAiQuestionAutoTask(configs.ai));
+      if (studyDue) tasks.push(runStudyInfoAutoTask(configs.studyInfo));
+      if (glossaryDue) tasks.push(runGlossaryAutoTask(configs.glossary));
+      if (shouldPollReminder) {
+        tasks.push(
+          ensureQuestionsSchema(env.DB).then(() => executeDailyQuizReminderPushTask(env))
+        );
+      }
+
+      await Promise.allSettled(tasks);
     };
 
     if (ctx && typeof ctx.waitUntil === "function") {

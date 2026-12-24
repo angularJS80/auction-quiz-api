@@ -699,9 +699,13 @@ export function extractGlossaryTermsFromQuestion(questionLike = {}, options = {}
 export async function registerGlossaryTermNamesInDb(
   db,
   terms,
-  { defaultCategory = "부동산 경매", source = "extracted" } = {}
+  {
+    defaultCategory = "부동산 경매",
+    source = "extracted",
+    existingNormalizedSet = null,
+    skipExistingLookup = false,
+  } = {}
 ) {
-  await ensureQuestionsSchema(db);
   const items = Array.isArray(terms) ? terms : [];
   if (items.length === 0) {
     return { totalProcessed: 0, insertedCount: 0, terms: [] };
@@ -732,24 +736,30 @@ export async function registerGlossaryTermNamesInDb(
     return { totalProcessed: 0, insertedCount: 0, terms: [] };
   }
 
-  // Skip INSERT OR IGNORE for terms that already exist in glossary_terms
-  const existingNormalized = new Set();
-  const LOOKUP_BATCH = 90;
-  for (let i = 0; i < entries.length; i += LOOKUP_BATCH) {
-    const chunk = entries.slice(i, i + LOOKUP_BATCH);
-    const placeholders = chunk.map((_, idx) => `?${idx + 1}`).join(", ");
-    const res = await db
-      .prepare(`SELECT term_normalized FROM glossary_terms WHERE term_normalized IN (${placeholders})`)
-      .bind(...chunk.map((e) => e.normalized))
-      .all();
-    for (const row of res?.results || []) {
-      if (row?.term_normalized) {
-        existingNormalized.add(String(row.term_normalized));
+  let newEntries = entries;
+  if (existingNormalizedSet instanceof Set) {
+    newEntries = entries.filter((entry) => !existingNormalizedSet.has(entry.normalized));
+  } else if (!skipExistingLookup) {
+    await ensureQuestionsSchema(db);
+    // Skip INSERT OR IGNORE for terms that already exist in glossary_terms
+    const existingNormalized = new Set();
+    const LOOKUP_BATCH = 90;
+    for (let i = 0; i < entries.length; i += LOOKUP_BATCH) {
+      const chunk = entries.slice(i, i + LOOKUP_BATCH);
+      const placeholders = chunk.map((_, idx) => `?${idx + 1}`).join(", ");
+      const res = await db
+        .prepare(`SELECT term_normalized FROM glossary_terms WHERE term_normalized IN (${placeholders})`)
+        .bind(...chunk.map((e) => e.normalized))
+        .all();
+      for (const row of res?.results || []) {
+        if (row?.term_normalized) {
+          existingNormalized.add(String(row.term_normalized));
+        }
       }
     }
+    newEntries = entries.filter((entry) => !existingNormalized.has(entry.normalized));
   }
 
-  const newEntries = entries.filter((entry) => !existingNormalized.has(entry.normalized));
   if (newEntries.length === 0) {
     return {
       totalProcessed: entries.length,
@@ -757,6 +767,8 @@ export async function registerGlossaryTermNamesInDb(
       terms: entries.map((entry) => entry.term),
     };
   }
+
+  await ensureQuestionsSchema(db);
 
   const insertSql = `
     INSERT OR IGNORE INTO glossary_terms (
@@ -775,6 +787,12 @@ export async function registerGlossaryTermNamesInDb(
     const results = await db.batch(statements.slice(i, i + BATCH_SIZE));
     for (const res of results || []) {
       insertedCount += Number(res?.meta?.changes ?? 0);
+    }
+  }
+
+  if (existingNormalizedSet instanceof Set) {
+    for (const entry of newEntries) {
+      existingNormalizedSet.add(entry.normalized);
     }
   }
 
@@ -946,7 +964,7 @@ async function migrateAutoConfigModelsIfNeeded(db) {
   }
 }
 
-export async function seedQuestionsToDb(db, questions) {
+export async function seedQuestionsToDb(db, questions, options = {}) {
   await ensureQuestionsSchema(db, { force: true });
 
   const upsertSql = `
@@ -1000,7 +1018,13 @@ export async function seedQuestionsToDb(db, questions) {
       }
     }
     if (allTerms.length > 0) {
-      await registerGlossaryTermNamesInDb(db, allTerms, { source: "extracted" });
+      const reg = await registerGlossaryTermNamesInDb(db, allTerms, {
+        source: "extracted",
+        existingNormalizedSet: options?.existingGlossaryNormalizedSet || null,
+      });
+      if (reg.insertedCount > 0 && typeof options?.onGlossaryInserted === "function") {
+        await options.onGlossaryInserted(reg);
+      }
     }
   } catch (err) {
     console.warn("seedQuestions glossary term extraction warning:", err);
@@ -1272,7 +1296,7 @@ export async function getQuestionsMissingStudyInfoFromDb(db, limit = 10) {
   });
 }
 
-export async function updateQuestionStudyInfoBatchInDb(db, entries) {
+export async function updateQuestionStudyInfoBatchInDb(db, entries, options = {}) {
   await ensureQuestionsSchema(db);
   const validEntries = (Array.isArray(entries) ? entries : [])
     .map((entry) => ({
@@ -1306,7 +1330,13 @@ export async function updateQuestionStudyInfoBatchInDb(db, entries) {
       }
     }
     if (extractedTerms.length > 0) {
-      await registerGlossaryTermNamesInDb(db, extractedTerms, { source: "extracted" });
+      const reg = await registerGlossaryTermNamesInDb(db, extractedTerms, {
+        source: "extracted",
+        existingNormalizedSet: options?.existingGlossaryNormalizedSet || null,
+      });
+      if (reg.insertedCount > 0 && typeof options?.onGlossaryInserted === "function") {
+        await options.onGlossaryInserted(reg);
+      }
     }
   } catch (err) {
     console.warn("updateQuestionStudyInfoBatch glossary term extraction warning:", err);
@@ -1315,7 +1345,7 @@ export async function updateQuestionStudyInfoBatchInDb(db, entries) {
   return validEntries.length;
 }
 
-export async function insertQuestionToDb(db, input) {
+export async function insertQuestionToDb(db, input, options = {}) {
   await ensureQuestionsSchema(db);
 
   const maxRow = await db.prepare("SELECT COALESCE(MAX(no), 0) AS maxNo FROM questions").first();
@@ -1387,7 +1417,10 @@ export async function insertQuestionToDb(db, input) {
       terms: input.terms ?? input.glossaryTerms,
     });
     if (extracted.length > 0) {
-      const reg = await registerGlossaryTermNamesInDb(db, extracted, { source: "extracted" });
+      const reg = await registerGlossaryTermNamesInDb(db, extracted, {
+        source: "extracted",
+        existingNormalizedSet: options?.existingGlossaryNormalizedSet || null,
+      });
       registeredGlossaryTerms = reg.terms;
       newlyRegisteredGlossaryCount = reg.insertedCount;
     }
@@ -1416,7 +1449,7 @@ export async function insertQuestionToDb(db, input) {
   };
 }
 
-export async function updateQuestionInDb(db, id, patch) {
+export async function updateQuestionInDb(db, id, patch, options = {}) {
   await ensureQuestionsSchema(db);
 
   const existing = await db
@@ -1509,7 +1542,13 @@ export async function updateQuestionInDb(db, id, patch) {
       terms: patch.terms ?? patch.glossaryTerms,
     });
     if (extracted.length > 0) {
-      await registerGlossaryTermNamesInDb(db, extracted, { source: "extracted" });
+      const reg = await registerGlossaryTermNamesInDb(db, extracted, {
+        source: "extracted",
+        existingNormalizedSet: options?.existingGlossaryNormalizedSet || null,
+      });
+      if (reg.insertedCount > 0 && typeof options?.onGlossaryInserted === "function") {
+        await options.onGlossaryInserted(reg);
+      }
     }
   } catch (err) {
     console.warn("updateQuestion glossary term extraction warning:", err);
@@ -6448,6 +6487,20 @@ function normalizeSqliteUtcDateTime(raw) {
   return new Date(parsedMs).toISOString().slice(0, 19).replace("T", " ");
 }
 
+function parseDbTimestampMs(raw) {
+  if (!raw) return NaN;
+  const s = String(raw).trim();
+  if (!s) return NaN;
+  const normalized = s.includes("T")
+    ? s.endsWith("Z") || /[+-]\d{2}:\d{2}$/.test(s)
+      ? s
+      : `${s}Z`
+    : /^\d{4}-\d{2}-\d{2}$/.test(s)
+      ? `${s}T00:00:00.000Z`
+      : `${s.replace(" ", "T")}Z`;
+  return Date.parse(normalized);
+}
+
 export async function extractAndRegisterGlossaryTermsFromAllQuestionsInDb(
   db,
   {
@@ -6461,9 +6514,10 @@ export async function extractAndRegisterGlossaryTermsFromAllQuestionsInDb(
     offset = 0,
     dryRun = false,
     sinceUpdatedAt = null,
+    preloadedQuestions = null,
+    existingNormalizedSet = null,
   } = {}
 ) {
-  await ensureQuestionsSchema(db);
   const parsedLimit = Number(limit);
   const safeLimit = Number.isFinite(parsedLimit)
     ? Math.min(2000, Math.max(1, Math.trunc(parsedLimit)))
@@ -6528,7 +6582,48 @@ export async function extractAndRegisterGlossaryTermsFromAllQuestionsInDb(
   let rows = [];
   let totalTargetQuestions = 0;
 
-  if (uniqueIds.length > 0) {
+  if (Array.isArray(preloadedQuestions)) {
+    const uniqueIdSet = uniqueIds.length > 0 ? new Set(uniqueIds) : null;
+    const sinceMs = normalizedSince ? parseDbTimestampMs(normalizedSince) : NaN;
+    let filtered = preloadedQuestions.filter((item) => {
+      if (!item || typeof item !== "object") return false;
+      const itemId = String(item.id ?? "");
+      if (uniqueIdSet && !uniqueIdSet.has(itemId)) return false;
+      if (!uniqueIdSet && Number.isFinite(sinceMs)) {
+        const updatedMs = parseDbTimestampMs(item.updatedAt ?? item.updated_at);
+        if (!Number.isFinite(updatedMs) || updatedMs < sinceMs) return false;
+      }
+      const itemNo = Number(item.no);
+      if (effectiveFromNo !== null && (!Number.isFinite(itemNo) || itemNo < effectiveFromNo)) return false;
+      if (effectiveToNo !== null && (!Number.isFinite(itemNo) || itemNo > effectiveToNo)) return false;
+      if (effectiveCategory) {
+        const itemCat = item.category === "anyone" ? "anyone" : "essential";
+        if (itemCat !== effectiveCategory) return false;
+      }
+      return true;
+    });
+
+    filtered.sort((a, b) => {
+      if (!uniqueIdSet && normalizedSince) {
+        const aMs = parseDbTimestampMs(a.updatedAt ?? a.updated_at) || 0;
+        const bMs = parseDbTimestampMs(b.updatedAt ?? b.updated_at) || 0;
+        if (aMs !== bMs) return aMs - bMs;
+      }
+      return Number(a.no ?? 0) - Number(b.no ?? 0);
+    });
+
+    totalTargetQuestions = filtered.length;
+    rows = filtered.slice(safeOffset, safeOffset + safeLimit).map((item) => ({
+      id: item.id,
+      no: item.no,
+      topic: item.topic,
+      q: item.q,
+      options: Array.isArray(item.options) ? item.options : item.options || "[]",
+      explain: item.explain,
+      study_info: item.studyInfo ?? item.study_info ?? "",
+    }));
+  } else if (uniqueIds.length > 0) {
+    await ensureQuestionsSchema(db);
     const placeholders = uniqueIds.map((_, idx) => `?${idx + 1}`).join(", ");
     const conditions = [`id IN (${placeholders})`];
     const bindings = [...uniqueIds];
@@ -6562,6 +6657,7 @@ export async function extractAndRegisterGlossaryTermsFromAllQuestionsInDb(
     totalTargetQuestions = Number(countRow?.cnt ?? 0);
     rows = res?.results || [];
   } else {
+    await ensureQuestionsSchema(db);
     const conditions = [];
     const bindings = [];
     let pIdx = 1;
@@ -6637,11 +6733,15 @@ export async function extractAndRegisterGlossaryTermsFromAllQuestionsInDb(
   const uniqueMap = new Map();
   for (const row of rows) {
     let parsedOptions = [];
-    try {
-      const parsed = JSON.parse(row.options || "[]");
-      parsedOptions = Array.isArray(parsed) ? parsed : [];
-    } catch {
-      parsedOptions = [];
+    if (Array.isArray(row.options)) {
+      parsedOptions = row.options;
+    } else {
+      try {
+        const parsed = JSON.parse(row.options || "[]");
+        parsedOptions = Array.isArray(parsed) ? parsed : [];
+      } catch {
+        parsedOptions = [];
+      }
     }
     const extracted = extractGlossaryTermsFromQuestion({
       topic: row.topic,
@@ -6659,28 +6759,38 @@ export async function extractAndRegisterGlossaryTermsFromAllQuestionsInDb(
 
   const uniqueTerms = Array.from(uniqueMap.values());
   let newlyRegisteredCount = 0;
-  const existingNormalized = new Set();
+  let newUniqueTerms = [];
+
   if (uniqueTerms.length > 0) {
-    const LOOKUP_BATCH = 90;
-    for (let i = 0; i < uniqueTerms.length; i += LOOKUP_BATCH) {
-      const chunk = uniqueTerms.slice(i, i + LOOKUP_BATCH);
-      const placeholders = chunk.map((_, idx) => `?${idx + 1}`).join(", ");
-      const res = await db
-        .prepare(`SELECT term_normalized FROM glossary_terms WHERE term_normalized IN (${placeholders})`)
-        .bind(...chunk.map((e) => e.normalizedTerm))
-        .all();
-      for (const row of res?.results || []) {
-        if (row?.term_normalized) {
-          existingNormalized.add(String(row.term_normalized));
+    if (existingNormalizedSet instanceof Set) {
+      newUniqueTerms = uniqueTerms.filter((item) => !existingNormalizedSet.has(item.normalizedTerm));
+    } else {
+      await ensureQuestionsSchema(db);
+      const existingNormalized = new Set();
+      const LOOKUP_BATCH = 90;
+      for (let i = 0; i < uniqueTerms.length; i += LOOKUP_BATCH) {
+        const chunk = uniqueTerms.slice(i, i + LOOKUP_BATCH);
+        const placeholders = chunk.map((_, idx) => `?${idx + 1}`).join(", ");
+        const res = await db
+          .prepare(`SELECT term_normalized FROM glossary_terms WHERE term_normalized IN (${placeholders})`)
+          .bind(...chunk.map((e) => e.normalizedTerm))
+          .all();
+        for (const row of res?.results || []) {
+          if (row?.term_normalized) {
+            existingNormalized.add(String(row.term_normalized));
+          }
         }
       }
+      newUniqueTerms = uniqueTerms.filter((item) => !existingNormalized.has(item.normalizedTerm));
     }
   }
 
-  const newUniqueTerms = uniqueTerms.filter((item) => !existingNormalized.has(item.normalizedTerm));
-
   if (!dryRun && newUniqueTerms.length > 0) {
-    const regRes = await registerGlossaryTermNamesInDb(db, newUniqueTerms, { source: "extracted" });
+    const regRes = await registerGlossaryTermNamesInDb(db, newUniqueTerms, {
+      source: "extracted",
+      skipExistingLookup: true,
+      existingNormalizedSet,
+    });
     newlyRegisteredCount = regRes.insertedCount;
   }
 

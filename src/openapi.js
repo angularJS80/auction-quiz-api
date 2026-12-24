@@ -4,9 +4,19 @@
  * so both `/openapi.json` and `/docs` stay in sync for frontend developers.
  */
 
-export const API_VERSION = "1.52.0";
+export const API_VERSION = "1.53.0";
 
 export const API_CHANGELOG = [
+  {
+    version: "1.53.0",
+    date: "2026-12-24",
+    summary: "스케줄 배치 작업 및 questions·study_info·glossary_terms 존재/누락/통계 확인 전면 KV 우선화 (auto_configs_bundle 도입)",
+    changes: [
+      "매분 실행되는 Cron 스케줄러(scheduled)가 KV auto_configs_bundle(60초 워커 인메모리 캐시 포함)을 먼저 확인해 실행 대상이 없는 유휴 분(minute)에는 D1 스키마 점검 및 설정 SELECT 쿼리를 0건으로 유지",
+      "AI 문제 생성 중복 방지 문맥, 학습 정보(study_info) 누락 문항 탐색/통계, 용어 사전 미설명 항목 탐색, 문제·해설 내 용어 추출(extract-from-questions) 및 기존 용어 존재 여부 확인을 모두 KV(questions_bundle, glossary_bundle)에서 선행 처리하고 실제 신규 삽입·갱신이 있을 때만 D1 쓰기 수행",
+      "GET /api/admin/questions/ai-auto-config, GET /api/admin/questions/study-info-auto-config, GET /api/admin/glossary/auto-config 모두 KV 우선 서빙 전환(D1 직접 조회가 필요하면 ?fresh=true 지원) 및 설정 변경·실행 결과·POST /api/admin/cache/sync-kv 시 auto_configs_bundle 즉시 동기화",
+    ],
+  },
   {
     version: "1.52.0",
     date: "2026-12-24",
@@ -3438,6 +3448,7 @@ export function getOpenApiSpec(serverOrigin = "") {
                     limit: { type: "integer", default: 5, minimum: 1, maximum: 500, description: "한 번에 처리할 문항 수 (예: 1개씩 또는 5개씩, 기본값 5)" },
                     offset: { type: "integer", default: 0, minimum: 0, description: "조회 시작 오프셋 (이전 응답의 nextOffset 사용)" },
                     dryRun: { type: "boolean", default: false, description: "true 시 DB에 저장하지 않고 추출된 용어 목록만 미리보기" },
+                    fresh: { type: "boolean", default: false, description: "true 시 KV(questions_bundle/glossary_bundle)를 우회하고 D1을 직접 스캔" },
                   },
                 },
               },
@@ -3507,6 +3518,11 @@ export function getOpenApiSpec(serverOrigin = "") {
                       type: "string",
                       description: "생성에 사용할 Gemini AI 모델 (선택)",
                       example: "gemini-3.5-flash-lite",
+                    },
+                    fresh: {
+                      type: "boolean",
+                      default: false,
+                      description: "true 시 KV questions_bundle을 우회하고 D1에서 누락 문항을 직접 조회",
                     },
                   },
                 },
@@ -3678,7 +3694,16 @@ export function getOpenApiSpec(serverOrigin = "") {
           operationId: "getAiAutoGenerateConfig",
           summary: "[관리자] 서버 AI 자동 문제 생성 스케줄러 설정 및 실행 상태 조회",
           description:
-            "프론트엔드 관리자 화면에서 자동 등록 모드 ON/OFF, 실행 주기(몇 시간마다 실행), 회당 생성 문제 수(기본 5문제), 마지막 실행 시각, 다음 예정 실행 시각 등을 조회합니다. (관리자 인증 및 권한 필요)",
+            "프론트엔드 관리자 화면에서 자동 등록 모드 ON/OFF, 실행 주기(몇 시간마다 실행), 회당 생성 문제 수(기본 5문제), 마지막 실행 시각, 다음 예정 실행 시각 등을 조회합니다. 기본적으로 KV `auto_configs_bundle`을 우선 조회하며 `?fresh=true`로 D1 직접 조회가 가능합니다. (관리자 인증 및 권한 필요)",
+          parameters: [
+            {
+              name: "fresh",
+              in: "query",
+              required: false,
+              schema: { type: "boolean", default: false },
+              description: "true 시 KV 캐시를 우회하고 D1에서 직접 조회",
+            },
+          ],
           responses: {
             200: {
               description: "자동 등록 설정 조회 성공",
@@ -3686,7 +3711,7 @@ export function getOpenApiSpec(serverOrigin = "") {
                 "application/json": {
                   example: {
                     ok: true,
-                    dataSource: "db",
+                    dataSource: "kv",
                     cronSchedule: "* * * * *",
                     availableModels: [
                       { id: "gemini-3.5-flash-lite", name: "Gemini 3.5 Flash-Lite", description: "빠른 응답 속도와 경제적인 비용, 4지선다 경매 퀴즈 및 학습 정보 생성 최적화 (기본 권장)", isDefault: true },
@@ -3908,7 +3933,16 @@ export function getOpenApiSpec(serverOrigin = "") {
           operationId: "getStudyInfoAutoConfig",
           summary: "[관리자] 학습 정보(studyInfo) AI 자동 업데이트 스케줄러 설정 및 현황 조회",
           description:
-            "자동 문제 출제 설정(`/api/admin/questions/ai-auto-config`)과 동일한 형태로 학습 정보 자동 업데이트 ON/OFF, 실행 주기(분/시간), 1회 처리 문항 수(`batchSize`/`count`), AI 모델(`model`), 마지막/다음 실행 시각, 그리고 전체·누락·완료 통계(`stats`)를 조회합니다. (관리자 인증 및 권한 필요)",
+            "자동 문제 출제 설정(`/api/admin/questions/ai-auto-config`)과 동일한 형태로 학습 정보 자동 업데이트 ON/OFF, 실행 주기(분/시간), 1회 처리 문항 수(`batchSize`/`count`), AI 모델(`model`), 마지막/다음 실행 시각, 그리고 전체·누락·완료 통계(`stats`)를 조회합니다. 기본적으로 KV `auto_configs_bundle`·`questions_bundle`을 우선 조회하며 `?fresh=true`로 D1 직접 조회가 가능합니다. (관리자 인증 및 권한 필요)",
+          parameters: [
+            {
+              name: "fresh",
+              in: "query",
+              required: false,
+              schema: { type: "boolean", default: false },
+              description: "true 시 KV 캐시를 우회하고 D1에서 직접 조회",
+            },
+          ],
           responses: {
             200: {
               description: "학습 정보 자동 업데이트 설정 조회 성공",
@@ -3916,7 +3950,7 @@ export function getOpenApiSpec(serverOrigin = "") {
                 "application/json": {
                   example: {
                     ok: true,
-                    dataSource: "db",
+                    dataSource: "kv",
                     cronSchedule: "* * * * *",
                     config: {
                       enabled: true,
