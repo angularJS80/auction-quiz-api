@@ -4,9 +4,30 @@
  * so both `/openapi.json` and `/docs` stay in sync for frontend developers.
  */
 
-export const API_VERSION = "1.50.0";
+export const API_VERSION = "1.52.0";
 
 export const API_CHANGELOG = [
+  {
+    version: "1.52.0",
+    date: "2026-12-24",
+    summary: "용어 사전 목록·단건·관리자·자동화 통계 조회 KV(glossary_bundle) 우선 서빙으로 D1 glossary_terms 읽기·집계 스캔 제거",
+    changes: [
+      "GET /api/glossary(목록·검색·단건 ?term=), GET /api/glossary/{term}, POST /api/glossary/lookup 및 GET /api/admin/glossary가 KV glossary_bundle(60초 워커 인메모리 캐시 포함)을 우선 조회하도록 전환해 매 호출마다 실행되던 D1 glossary_terms COUNT/SUM 집계 쿼리 제거 (직접 D1 조회가 필요하면 ?fresh=true 지원)",
+      "GET /api/admin/glossary/auto-config 통계(stats) 역시 KV glossary_bundle·questions_bundle에서 계산하며, KV 적재(sync-kv) 시에도 페이지별 불필요한 SUM(CASE ...) 통계 쿼리를 생략",
+      "용어 추가·수정·삭제·추출·AI 자동 생성 및 문제 등록 시 KV glossary_bundle과 cache_meta(glossaryCount, glossaryServerUpdatedAt)를 즉시 갱신",
+    ],
+  },
+  {
+    version: "1.51.0",
+    date: "2026-12-24",
+    summary: "모든 문제 조회(검색·필터·정렬·통계 포함, 단건 조회, 관리자 목록/통계) KV 우선 서빙으로 D1 questions 읽기 완전 제거",
+    changes: [
+      "GET /api/db/questions(및 /api/questions)에서 category뿐만 아니라 search, topic, level, authorKey, sort, includeStats=true 조건까지 모두 KV questions_bundle(60초 인메모리 캐시 포함)에서 메모리 필터·정렬 처리(includeStats=true 시에도 submissions 집계만 D1 조회)",
+      "GET /api/admin/questions 및 GET /api/admin/questions/stats 역시 관리자 동기화(POST /api/admin/cache/sync-kv 및 변경 자동 반영)와 연동된 KV 번들을 우선 사용하도록 전환 (D1 직접 조회가 필요한 경우에만 ?fresh=true 지원)",
+      "GET /api/questions/{id}(및 /api/db/questions/{id}) 단건 조회도 KV 번들 캐시 우선 조회로 D1 읽기 절감",
+      "POST /api/admin/cache/sync-kv 및 문제 추가·수정·삭제 후 워커 인메모리 번들 스냅샷 즉시 갱신",
+    ],
+  },
   {
     version: "1.50.0",
     date: "2026-12-24",
@@ -990,7 +1011,7 @@ export function getOpenApiSpec(serverOrigin = "") {
           operationId: "getQuizQuestionsFromDb",
           summary: "퀴즈 문제은행 조회 (KV 캐시 우선 + D1 fallback, ETag/304 및 증분 동기화 지원)",
           description:
-            "KV 번들 캐시(`questions_bundle`) 또는 Cloudflare D1 `questions` 테이블에서 문제를 조회합니다(`ORDER BY no ASC`). `?category=all|essential|anyone` 필터링 및 `?sinceUpdatedAt=...`(별칭 `since`, `modifiedAfter`) 증분 동기화(`deletedIds` 포함)를 지원합니다. 비인증 표준 조회(`category=all` 등, `Authorization`/`userKey`/`day`/`search` 미지정) 시에는 `ETag`와 `Cache-Control: public, max-age=30, stale-while-revalidate=60` 헤더가 내려가며, `If-None-Match`가 일치하면 대용량 KV 번들 및 D1 읽기 없이 `304 Not Modified`를 반환합니다. (`Access-Control-Allow-Headers: ..., If-None-Match`, `Access-Control-Expose-Headers: ETag`). 사용자 제출 상태가 필요 없는 공용 로컬 캐싱 용도에는 `GET /api/questions/bundle` 사용을 권장합니다.",
+            "KV 번들 캐시(`questions_bundle`, 60초 워커 인메모리 캐시 포함) 또는 Cloudflare D1 `questions` 테이블에서 문제를 조회합니다. `?category=all|essential|anyone`, `?search`, `?topic`, `?level`, `?authorKey`, `?sort`, `?includeStats=true`, `?sinceUpdatedAt=...` 등 모든 조회 조건을 KV 번들에서 우선 처리하므로 **D1 `questions` 테이블 읽기가 발생하지 않습니다**(`includeStats=true`일 때만 `submissions` 집계만 D1 조회, D1 원본 강제 조회 필요 시 `?fresh=true`). 비인증 표준 조회 시에는 `ETag`와 `Cache-Control` 헤더가 내려가며, `If-None-Match`가 일치하면 `304 Not Modified`를 반환합니다.",
           parameters: [
             {
               name: "category",
@@ -2838,9 +2859,9 @@ export function getOpenApiSpec(serverOrigin = "") {
         get: {
           tags: ["User"],
           operationId: "listOrLookupGlossary",
-          summary: "경매·법률 용어 사전 목록 조회 또는 용어 단건 검색(미등록 시 AI 자동 생성·저장)",
+          summary: "경매·법률 용어 사전 목록 조회 또는 용어 단건 검색(KV 우선·미등록 시 AI 자동 생성·저장)",
           description:
-            "쿼리 파라미터 `term`을 전달하면 해당 용어를 DB에서 조회하고, 저장된 설명이 없으면 즉시 Gemini AI로 학습용 해설(핵심 요약, 개념 설명, 쉬운 풀이, 경매 실전 포인트, 사례, 연관 용어)을 생성해 D1 `glossary_terms` 테이블에 저장한 뒤 반환합니다. `term` 없이 호출하면 저장된 전체 용어 사전 목록을 검색(`search`, `category`, `source`, `limit`, `offset`)합니다.",
+            "기본적으로 KV `glossary_bundle`(워커 60초 인메모리 캐시 포함)에서 즉시 조회·검색·페이지네이션 및 상태 통계를 계산하므로 D1 `glossary_terms` 읽기 없이 응답합니다(`?fresh=true` 전달 시 D1 직접 조회). 쿼리 파라미터 `term`을 전달했을 때 저장된 설명이 없으면 Gemini AI로 해설을 생성해 D1과 KV 번들에 함께 저장한 뒤 반환합니다.",
           parameters: [
             {
               name: "term",
@@ -2911,6 +2932,13 @@ export function getOpenApiSpec(serverOrigin = "") {
               required: false,
               description: "목록 조회 시작 오프셋 (기본 0)",
               schema: { type: "integer", default: 0, minimum: 0 },
+            },
+            {
+              name: "fresh",
+              in: "query",
+              required: false,
+              description: "true 전달 시 KV 캐시를 건너뛰고 D1을 직접 조회합니다.",
+              schema: { type: "boolean", default: false },
             },
           ],
           responses: {
@@ -3334,7 +3362,8 @@ export function getOpenApiSpec(serverOrigin = "") {
         get: {
           tags: ["Admin"],
           operationId: "adminListGlossaryTerms",
-          summary: "[관리자] 저장된 용어 사전 전체 목록 조회 및 검색",
+          summary: "[관리자] 저장된 용어 사전 전체 목록 조회 및 검색 (KV 우선)",
+          description: "기본적으로 KV `glossary_bundle`(60초 인메모리 캐시 포함)에서 목록과 통계를 계산하며, `?fresh=true` 전달 시 D1을 직접 조회합니다.",
           parameters: [
             { name: "search", in: "query", required: false, schema: { type: "string" } },
             { name: "category", in: "query", required: false, schema: { type: "string" } },
@@ -3343,6 +3372,7 @@ export function getOpenApiSpec(serverOrigin = "") {
             { name: "hasDescription", in: "query", required: false, schema: { type: "boolean" } },
             { name: "limit", in: "query", required: false, schema: { type: "integer", default: 50 } },
             { name: "offset", in: "query", required: false, schema: { type: "integer", default: 0 } },
+            { name: "fresh", in: "query", required: false, schema: { type: "boolean", default: false }, description: "true 시 KV 건너뛰고 D1 직접 조회" },
           ],
           responses: {
             200: { description: "용어 사전 목록 및 상태 통계(stats) 조회 성공" },
@@ -4010,7 +4040,10 @@ export function getOpenApiSpec(serverOrigin = "") {
           operationId: "getGlossaryAutoConfig",
           summary: "[관리자] 용어 수집·해설 AI 자동화 스케줄러 설정 및 현황 조회",
           description:
-            "자동 문제 출제(`/api/admin/questions/ai-auto-config`) 및 학습 정보 자동 업데이트(`/api/admin/questions/study-info-auto-config`)와 동일한 형태로 용어 수집 자동화 ON/OFF, 실행 주기(분/시간), 회당 처리 용어 수(`batchSize`/`count`), 문항 자동 스캔 여부(`extractFromQuestions`), AI 모델(`model`), 최근/다음 실행 시각, 그리고 전체·누락·완료 통계(`stats`)를 조회합니다. (`/api/admin/questions/glossary-auto-config` 별칭도 동일 지원, 관리자 인증 필요)",
+            "자동 문제 출제(`/api/admin/questions/ai-auto-config`) 및 학습 정보 자동 업데이트(`/api/admin/questions/study-info-auto-config`)와 동일한 형태로 용어 수집 자동화 ON/OFF, 실행 주기(분/시간), 회당 처리 용어 수(`batchSize`/`count`), 문항 자동 스캔 여부(`extractFromQuestions`), AI 모델(`model`), 최근/다음 실행 시각, 그리고 전체·누락·완료 통계(`stats`)를 조회합니다. 통계(`stats`)는 기본적으로 KV `glossary_bundle`·`questions_bundle`에서 계산해 D1 전체 테이블 스캔을 방지하며, `?fresh=true` 시 D1을 직접 조회합니다. (`/api/admin/questions/glossary-auto-config` 별칭도 동일 지원, 관리자 인증 필요)",
+          parameters: [
+            { name: "fresh", in: "query", required: false, schema: { type: "boolean", default: false }, description: "true 시 통계를 D1에서 직접 집계" },
+          ],
           responses: {
             200: {
               description: "용어 수집 자동화 설정 조회 성공",

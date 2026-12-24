@@ -6217,10 +6217,24 @@ export async function getGlossaryTermFromDb(db, rawTerm, { incrementLookup = fal
 
 export async function listGlossaryTermsFromDb(
   db,
-  { search = "", category = "", source = "", status = "", hasDescription = null, limit = 50, offset = 0, since = null, modifiedAfter = null, sinceUpdatedAt = null } = {}
+  {
+    search = "",
+    category = "",
+    source = "",
+    status = "",
+    hasDescription = null,
+    limit = 50,
+    offset = 0,
+    since = null,
+    modifiedAfter = null,
+    sinceUpdatedAt = null,
+    includeStats = true,
+    includeTotal = true,
+  } = {}
 ) {
   await ensureQuestionsSchema(db);
-  const safeLimit = Math.min(200, Math.max(1, Math.trunc(Number(limit) || 50)));
+  const maxPageLimit = includeStats === false && includeTotal === false ? 500 : 200;
+  const safeLimit = Math.min(maxPageLimit, Math.max(1, Math.trunc(Number(limit) || 50)));
   const safeOffset = Math.max(0, Math.trunc(Number(offset) || 0));
 
   const conditions = [];
@@ -6277,47 +6291,60 @@ export async function listGlossaryTermsFromDb(
 
   const whereClause = conditions.length > 0 ? `WHERE ${conditions.join(" AND ")}` : "";
 
-  const [countRow, statsRow] = await Promise.all([
-    bindings.length > 0
+  const countPromise = includeTotal
+    ? bindings.length > 0
       ? db.prepare(`SELECT COUNT(*) AS cnt FROM glossary_terms ${whereClause}`).bind(...bindings).first()
-      : db.prepare(`SELECT COUNT(*) AS cnt FROM glossary_terms ${whereClause}`).first(),
-    db
-      .prepare(
-        `SELECT COUNT(*) AS totalCount,
-                SUM(CASE WHEN TRIM(summary) != '' AND TRIM(meaning) != '' THEN 1 ELSE 0 END) AS readyCount,
-                SUM(CASE WHEN TRIM(summary) = '' OR TRIM(meaning) = '' THEN 1 ELSE 0 END) AS termOnlyCount
-         FROM glossary_terms`
-      )
-      .first(),
-  ]);
-  const total = Number(countRow?.cnt ?? 0);
+      : db.prepare(`SELECT COUNT(*) AS cnt FROM glossary_terms ${whereClause}`).first()
+    : Promise.resolve(null);
+
+  const statsPromise = includeStats
+    ? db
+        .prepare(
+          `SELECT COUNT(*) AS totalCount,
+                  SUM(CASE WHEN TRIM(summary) != '' AND TRIM(meaning) != '' THEN 1 ELSE 0 END) AS readyCount,
+                  SUM(CASE WHEN TRIM(summary) = '' OR TRIM(meaning) = '' THEN 1 ELSE 0 END) AS termOnlyCount
+           FROM glossary_terms`
+        )
+        .first()
+    : Promise.resolve(null);
 
   const listBindings = [...bindings, safeLimit, safeOffset];
   const limitParam = `?${bindings.length + 1}`;
   const offsetParam = `?${bindings.length + 2}`;
 
-  const listRes = await db
-    .prepare(
-      `SELECT id, term, term_normalized, category, summary, meaning, easy_explanation,
-              auction_point, example, related_terms, source, model, lookup_count, created_at, updated_at
-       FROM glossary_terms
-       ${whereClause}
-       ORDER BY lookup_count DESC, (CASE WHEN TRIM(summary) != '' AND TRIM(meaning) != '' THEN 0 ELSE 1 END) ASC, id ASC
-       LIMIT ${limitParam} OFFSET ${offsetParam}`
-    )
-    .bind(...listBindings)
-    .all();
+  const [countRow, statsRow, listRes] = await Promise.all([
+    countPromise,
+    statsPromise,
+    db
+      .prepare(
+        `SELECT id, term, term_normalized, category, summary, meaning, easy_explanation,
+                auction_point, example, related_terms, source, model, lookup_count, created_at, updated_at
+         FROM glossary_terms
+         ${whereClause}
+         ORDER BY lookup_count DESC, (CASE WHEN TRIM(summary) != '' AND TRIM(meaning) != '' THEN 0 ELSE 1 END) ASC, id ASC
+         LIMIT ${limitParam} OFFSET ${offsetParam}`
+      )
+      .bind(...listBindings)
+      .all(),
+  ]);
+
+  const items = (listRes?.results || []).map(formatGlossaryRow);
+  const total = countRow ? Number(countRow.cnt ?? 0) : items.length;
 
   return {
     total,
     limit: safeLimit,
     offset: safeOffset,
-    stats: {
-      total: Number(statsRow?.totalCount ?? 0),
-      readyCount: Number(statsRow?.readyCount ?? 0),
-      termOnlyCount: Number(statsRow?.termOnlyCount ?? 0),
-    },
-    items: (listRes?.results || []).map(formatGlossaryRow),
+    ...(statsRow
+      ? {
+          stats: {
+            total: Number(statsRow.totalCount ?? 0),
+            readyCount: Number(statsRow.readyCount ?? 0),
+            termOnlyCount: Number(statsRow.termOnlyCount ?? 0),
+          },
+        }
+      : { stats: null }),
+    items,
   };
 }
 

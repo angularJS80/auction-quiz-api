@@ -4,6 +4,7 @@ import { renderDocsHtml } from "./docsPage.js";
 import { deleteSupabaseAuthUser, isAdminSub, resolveRequestAuth } from "./auth.js";
 import {
   DEFAULT_AI_MODEL,
+  applyStatsToQuestions,
   deleteQuestionFromDb,
   ensureQuestionsSchema,
   getAiAutoConfigFromDb,
@@ -15,6 +16,7 @@ import {
   getQuestionsMissingStudyInfoFromDb,
   getQuestionsSchemaStatus,
   getQuestionsWithStatsFromDb,
+  getSubmissionAggregatesFromDb,
   getStudyInfoAutoConfigFromDb,
   getStudyInfoStatsFromDb,
   gradeQuizSetInDb,
@@ -199,12 +201,18 @@ export function resolveKvBinding(env) {
 }
 
 const META_MEMORY_TTL_MS = 60 * 1000;
+const QUESTIONS_BUNDLE_MEMORY_TTL_MS = 60 * 1000;
+const GLOSSARY_BUNDLE_MEMORY_TTL_MS = 60 * 1000;
 const DELETED_LOG_MAX_ENTRIES = 500;
 const DELETED_LOG_RETENTION_MS = 90 * 24 * 60 * 60 * 1000;
 let cachedMetaSnapshot = null;
+let cachedQuestionsBundleSnapshot = null;
+let cachedGlossaryBundleSnapshot = null;
 
 function invalidateCacheMetaMemory() {
   cachedMetaSnapshot = null;
+  cachedQuestionsBundleSnapshot = null;
+  cachedGlossaryBundleSnapshot = null;
 }
 
 function parseIsoOrSqliteMs(raw) {
@@ -219,6 +227,461 @@ function parseIsoOrSqliteMs(raw) {
       ? `${s}T00:00:00.000Z`
       : `${s.replace(" ", "T")}Z`;
   return Date.parse(normalized);
+}
+
+export function filterAndSortQuestionsInMemory(questions, options = {}) {
+  if (!Array.isArray(questions)) return [];
+  const {
+    category = null,
+    search = "",
+    topic = "",
+    level = "",
+    authorKey = "",
+    sort = "no_asc",
+    sinceUpdatedAt = null,
+    since = null,
+    modifiedAfter = null,
+  } = options;
+
+  let list = [...questions];
+
+  if (category === "essential" || category === "anyone") {
+    list = list.filter((q) => q.category === category);
+  }
+
+  const sinceParam = since || modifiedAfter || sinceUpdatedAt;
+  const sinceMs = sinceParam ? parseIsoOrSqliteMs(sinceParam) : NaN;
+  if (Number.isFinite(sinceMs)) {
+    list = list.filter((q) => {
+      const qMs = parseIsoOrSqliteMs(q.updatedAt || q.updated_at);
+      return Number.isFinite(qMs) && qMs >= sinceMs;
+    });
+  }
+
+  const trimmedSearch = String(search ?? "").trim().toLowerCase();
+  if (trimmedSearch) {
+    list = list.filter((q) => {
+      const idMatch = String(q.id ?? "").toLowerCase().includes(trimmedSearch);
+      const noMatch = String(q.no ?? "").includes(trimmedSearch);
+      const qMatch = String(q.q ?? "").toLowerCase().includes(trimmedSearch);
+      const topicMatch = String(q.topic ?? "").toLowerCase().includes(trimmedSearch);
+      const explainMatch = String(q.explain ?? "").toLowerCase().includes(trimmedSearch);
+      const authorMatch = String(q.authorKey ?? q.author_key ?? "").toLowerCase().includes(trimmedSearch);
+      const optionsMatch = Array.isArray(q.options)
+        ? q.options.some((opt) => String(opt ?? "").toLowerCase().includes(trimmedSearch))
+        : String(q.options ?? "").toLowerCase().includes(trimmedSearch);
+      return idMatch || noMatch || qMatch || topicMatch || explainMatch || authorMatch || optionsMatch;
+    });
+  }
+
+  const trimmedTopic = String(topic ?? "").trim().toLowerCase();
+  if (trimmedTopic) {
+    list = list.filter((q) => String(q.topic ?? "").toLowerCase().includes(trimmedTopic));
+  }
+
+  const trimmedLevel = String(level ?? "").trim().toLowerCase();
+  if (trimmedLevel) {
+    list = list.filter((q) => String(q.level ?? "").trim().toLowerCase() === trimmedLevel);
+  }
+
+  const trimmedAuthorKey = String(authorKey ?? "").trim().toLowerCase();
+  if (trimmedAuthorKey) {
+    list = list.filter(
+      (q) => String(q.authorKey ?? q.author_key ?? "").trim().toLowerCase() === trimmedAuthorKey
+    );
+  }
+
+  const getDifficultyScore = (lvl) => {
+    const raw = String(lvl ?? "").trim().toLowerCase();
+    if (["하", "초", "초급", "입문", "쉬움", "easy", "low"].includes(raw)) return 1;
+    if (["상", "고", "고급", "심화", "어려움", "hard", "high"].includes(raw)) return 3;
+    return 2;
+  };
+
+  list.sort((a, b) => {
+    if (sort === "no_desc") {
+      return (
+        Number(b.no ?? 0) - Number(a.no ?? 0) ||
+        String(b.id ?? "").localeCompare(String(a.id ?? ""))
+      );
+    }
+    if (sort === "newest") {
+      const bMs = parseIsoOrSqliteMs(b.updatedAt || b.updated_at) || 0;
+      const aMs = parseIsoOrSqliteMs(a.updatedAt || a.updated_at) || 0;
+      return (
+        bMs - aMs ||
+        Number(b.no ?? 0) - Number(a.no ?? 0) ||
+        String(b.id ?? "").localeCompare(String(a.id ?? ""))
+      );
+    }
+    if (sort === "difficulty_asc" || sort === "difficulty_desc") {
+      const diff = getDifficultyScore(a.level) - getDifficultyScore(b.level);
+      if (diff !== 0) return sort === "difficulty_desc" ? -diff : diff;
+      return (
+        Number(a.no ?? 0) - Number(b.no ?? 0) ||
+        String(a.id ?? "").localeCompare(String(b.id ?? ""))
+      );
+    }
+    return (
+      Number(a.no ?? 0) - Number(b.no ?? 0) ||
+      String(a.id ?? "").localeCompare(String(b.id ?? ""))
+    );
+  });
+
+  return list;
+}
+
+async function getKvQuestionsBundleCached(env, ctx = null) {
+  const { kv, bindingName } = resolveKvBinding(env);
+  if (!kv || typeof kv.get !== "function") {
+    return {
+      kv: null,
+      bindingName: null,
+      questions: null,
+      serverUpdatedAt: null,
+      version: null,
+      source: "db",
+    };
+  }
+
+  const nowMs = Date.now();
+  if (
+    cachedQuestionsBundleSnapshot &&
+    cachedQuestionsBundleSnapshot.bindingName === bindingName &&
+    nowMs - cachedQuestionsBundleSnapshot.fetchedAtMs < QUESTIONS_BUNDLE_MEMORY_TTL_MS &&
+    Array.isArray(cachedQuestionsBundleSnapshot.questions)
+  ) {
+    return {
+      kv,
+      bindingName,
+      questions: cachedQuestionsBundleSnapshot.questions,
+      serverUpdatedAt: cachedQuestionsBundleSnapshot.serverUpdatedAt,
+      version: cachedQuestionsBundleSnapshot.version,
+      source: "kv_memory",
+    };
+  }
+
+  let questions = null;
+  let serverUpdatedAt = null;
+  let version = null;
+  let source = "kv";
+
+  try {
+    const raw = await kv.get("questions_bundle");
+    if (raw) {
+      const parsed = JSON.parse(raw);
+      if (Array.isArray(parsed?.questions)) {
+        questions = parsed.questions.map((q) => stripUserSubmissionFields(q));
+        serverUpdatedAt = parsed.serverUpdatedAt || parsed.updatedAt || null;
+        version = parsed.version || null;
+        source = "kv";
+      }
+    }
+  } catch (err) {
+    console.error("[KV_CACHE] questions_bundle read failed:", err);
+  }
+
+  if (!questions && env.DB) {
+    try {
+      const { meta: existingMeta } = await getCacheMetaFast(env);
+      const rawQuestions = await getQuestionsFromDb(env.DB, {});
+      questions = rawQuestions.map((q) => stripUserSubmissionFields(q));
+      source = "db";
+      const nowIso = new Date(nowMs).toISOString();
+      serverUpdatedAt = getLatestUpdatedAtIso(questions, null);
+      const writeUpdatedAt = serverUpdatedAt || nowIso;
+      version = existingMeta?.version || `q_${nowMs}`;
+      const nextMeta = {
+        ...(existingMeta || {}),
+        version,
+        updatedAt: nowIso,
+        serverUpdatedAt: writeUpdatedAt,
+        questionsServerUpdatedAt: writeUpdatedAt,
+        glossaryServerUpdatedAt: existingMeta?.glossaryServerUpdatedAt || null,
+        lastDeletedAt: existingMeta?.lastDeletedAt || null,
+        questionsCount: questions.length,
+        glossaryCount: existingMeta?.glossaryCount ?? null,
+        bindingName,
+        trigger: "read_through",
+      };
+      nextMeta.etag = buildBundleEtag(nextMeta, "all");
+      cachedMetaSnapshot = { bindingName, meta: nextMeta, fetchedAtMs: nowMs };
+      const bundle = {
+        version,
+        etag: nextMeta.etag,
+        updatedAt: nowIso,
+        serverUpdatedAt: writeUpdatedAt,
+        count: questions.length,
+        questions,
+      };
+      const putPromise = Promise.all([
+        kv.put("questions_bundle", JSON.stringify(bundle)),
+        kv.put("cache_meta", JSON.stringify(nextMeta)),
+      ]);
+      if (ctx && typeof ctx.waitUntil === "function") {
+        ctx.waitUntil(putPromise);
+      } else {
+        await putPromise;
+      }
+    } catch (dbErr) {
+      console.error("[KV_CACHE] D1 read-through fallback failed:", dbErr);
+    }
+  }
+
+  if (Array.isArray(questions)) {
+    cachedQuestionsBundleSnapshot = {
+      bindingName,
+      questions,
+      serverUpdatedAt: serverUpdatedAt || null,
+      version,
+      fetchedAtMs: nowMs,
+    };
+  }
+
+  return {
+    kv,
+    bindingName,
+    questions,
+    serverUpdatedAt: serverUpdatedAt || null,
+    version,
+    source: Array.isArray(questions) ? source : "db",
+  };
+}
+
+function glossaryItemHasDescription(item) {
+  if (!item || typeof item !== "object") return false;
+  if (typeof item.hasDescription === "boolean") return item.hasDescription;
+  return Boolean(String(item.summary ?? "").trim() && String(item.meaning ?? "").trim());
+}
+
+export function computeGlossaryStatsFromItems(items) {
+  const list = Array.isArray(items) ? items : [];
+  let readyCount = 0;
+  let termOnlyCount = 0;
+  for (const item of list) {
+    if (glossaryItemHasDescription(item)) {
+      readyCount += 1;
+    } else {
+      termOnlyCount += 1;
+    }
+  }
+  return {
+    total: list.length,
+    readyCount,
+    termOnlyCount,
+  };
+}
+
+export function filterAndPaginateGlossaryInMemory(items, options = {}) {
+  const allItems = Array.isArray(items) ? items : [];
+  const {
+    search = "",
+    category = "",
+    source = "",
+    status = "",
+    hasDescription = null,
+    limit = 50,
+    offset = 0,
+    since = null,
+    modifiedAfter = null,
+    sinceUpdatedAt = null,
+  } = options;
+
+  const safeLimit = Math.min(200, Math.max(1, Math.trunc(Number(limit) || 50)));
+  const safeOffset = Math.max(0, Math.trunc(Number(offset) || 0));
+  const stats = computeGlossaryStatsFromItems(allItems);
+
+  let filtered = [...allItems];
+
+  const sinceParam = since || modifiedAfter || sinceUpdatedAt;
+  const sinceMs = sinceParam ? parseIsoOrSqliteMs(sinceParam) : NaN;
+  if (Number.isFinite(sinceMs)) {
+    filtered = filtered.filter((item) => {
+      const updatedMs = parseIsoOrSqliteMs(item?.updatedAt || item?.updated_at);
+      return Number.isFinite(updatedMs) && updatedMs >= sinceMs;
+    });
+  }
+
+  const trimmedSearch = String(search ?? "").trim();
+  if (trimmedSearch) {
+    const lowerSearch = trimmedSearch.toLowerCase();
+    const normSearch = normalizeGlossaryTermKey(trimmedSearch);
+    filtered = filtered.filter((item) => {
+      const termMatch = String(item?.term ?? "").toLowerCase().includes(lowerSearch);
+      const normMatch =
+        normSearch &&
+        String(item?.normalizedTerm ?? item?.term_normalized ?? "").toLowerCase().includes(normSearch);
+      const summaryMatch = String(item?.summary ?? "").toLowerCase().includes(lowerSearch);
+      const meaningMatch = String(item?.meaning ?? "").toLowerCase().includes(lowerSearch);
+      const easyMatch = String(item?.easyExplanation ?? item?.easy_explanation ?? "")
+        .toLowerCase()
+        .includes(lowerSearch);
+      return termMatch || normMatch || summaryMatch || meaningMatch || easyMatch;
+    });
+  }
+
+  const trimmedCategory = String(category ?? "").trim().toLowerCase();
+  if (trimmedCategory && trimmedCategory !== "all") {
+    filtered = filtered.filter(
+      (item) => String(item?.category ?? "").trim().toLowerCase() === trimmedCategory
+    );
+  }
+
+  const trimmedSource = String(source ?? "").trim().toLowerCase();
+  if (trimmedSource && trimmedSource !== "all") {
+    filtered = filtered.filter(
+      (item) => String(item?.source ?? "").trim().toLowerCase() === trimmedSource
+    );
+  }
+
+  const normalizedStatus = String(status ?? "").trim().toLowerCase();
+  const resolvedHasDesc =
+    hasDescription === true || normalizedStatus === "ready"
+      ? true
+      : hasDescription === false ||
+          normalizedStatus === "term_only" ||
+          normalizedStatus === "pending" ||
+          normalizedStatus === "pending_description"
+        ? false
+        : null;
+
+  if (resolvedHasDesc !== null) {
+    filtered = filtered.filter((item) => glossaryItemHasDescription(item) === resolvedHasDesc);
+  }
+
+  filtered.sort((a, b) => {
+    const lookupDiff = Number(b?.lookupCount ?? 0) - Number(a?.lookupCount ?? 0);
+    if (lookupDiff !== 0) return lookupDiff;
+    const descDiff =
+      (glossaryItemHasDescription(a) ? 0 : 1) - (glossaryItemHasDescription(b) ? 0 : 1);
+    if (descDiff !== 0) return descDiff;
+    return Number(a?.id ?? 0) - Number(b?.id ?? 0);
+  });
+
+  const total = filtered.length;
+  const paged = filtered.slice(safeOffset, safeOffset + safeLimit);
+
+  return {
+    total,
+    limit: safeLimit,
+    offset: safeOffset,
+    stats,
+    items: paged,
+  };
+}
+
+async function getKvGlossaryBundleCached(env, ctx = null) {
+  const { kv, bindingName } = resolveKvBinding(env);
+  if (!kv || typeof kv.get !== "function") {
+    return {
+      kv: null,
+      bindingName: null,
+      items: null,
+      serverUpdatedAt: null,
+      version: null,
+      source: "db",
+    };
+  }
+
+  const nowMs = Date.now();
+  if (
+    cachedGlossaryBundleSnapshot &&
+    cachedGlossaryBundleSnapshot.bindingName === bindingName &&
+    nowMs - cachedGlossaryBundleSnapshot.fetchedAtMs < GLOSSARY_BUNDLE_MEMORY_TTL_MS &&
+    Array.isArray(cachedGlossaryBundleSnapshot.items)
+  ) {
+    return {
+      kv,
+      bindingName,
+      items: cachedGlossaryBundleSnapshot.items,
+      serverUpdatedAt: cachedGlossaryBundleSnapshot.serverUpdatedAt,
+      version: cachedGlossaryBundleSnapshot.version,
+      source: "kv_memory",
+    };
+  }
+
+  let items = null;
+  let serverUpdatedAt = null;
+  let version = null;
+  let source = "kv";
+
+  try {
+    const raw = await kv.get("glossary_bundle");
+    if (raw) {
+      const parsed = JSON.parse(raw);
+      if (Array.isArray(parsed?.items)) {
+        items = parsed.items;
+        serverUpdatedAt = parsed.serverUpdatedAt || parsed.updatedAt || null;
+        version = parsed.version || null;
+        source = "kv";
+      }
+    }
+  } catch (err) {
+    console.error("[KV_CACHE] glossary_bundle read failed:", err);
+  }
+
+  if (!items && env.DB) {
+    try {
+      const { meta: existingMeta } = await getCacheMetaFast(env);
+      items = await fetchAllGlossaryTermsForBundle(env.DB);
+      source = "db";
+      const nowIso = new Date(nowMs).toISOString();
+      serverUpdatedAt = getLatestUpdatedAtIso(items, nowIso);
+      version = existingMeta?.version || `g_${nowMs}`;
+      const nextMeta = {
+        ...(existingMeta || {}),
+        version,
+        updatedAt: nowIso,
+        serverUpdatedAt: existingMeta?.questionsServerUpdatedAt || existingMeta?.serverUpdatedAt || nowIso,
+        questionsServerUpdatedAt: existingMeta?.questionsServerUpdatedAt || null,
+        glossaryServerUpdatedAt: serverUpdatedAt,
+        lastDeletedAt: existingMeta?.lastDeletedAt || null,
+        questionsCount: existingMeta?.questionsCount ?? null,
+        glossaryCount: items.length,
+        bindingName,
+        trigger: "glossary_read_through",
+      };
+      nextMeta.etag = buildBundleEtag(nextMeta, "all");
+      cachedMetaSnapshot = { bindingName, meta: nextMeta, fetchedAtMs: nowMs };
+      const bundle = {
+        version,
+        updatedAt: nowIso,
+        serverUpdatedAt,
+        count: items.length,
+        items,
+      };
+      const putPromise = Promise.all([
+        kv.put("glossary_bundle", JSON.stringify(bundle)),
+        kv.put("cache_meta", JSON.stringify(nextMeta)),
+      ]);
+      if (ctx && typeof ctx.waitUntil === "function") {
+        ctx.waitUntil(putPromise);
+      } else {
+        await putPromise;
+      }
+    } catch (dbErr) {
+      console.error("[KV_CACHE] glossary D1 read-through fallback failed:", dbErr);
+    }
+  }
+
+  if (Array.isArray(items)) {
+    cachedGlossaryBundleSnapshot = {
+      bindingName,
+      items,
+      serverUpdatedAt: serverUpdatedAt || null,
+      version,
+      fetchedAtMs: nowMs,
+    };
+  }
+
+  return {
+    kv,
+    bindingName,
+    items,
+    serverUpdatedAt: serverUpdatedAt || null,
+    version,
+    source: Array.isArray(items) ? source : "db",
+  };
 }
 
 function getLatestUpdatedAtIso(items, fallbackIso) {
@@ -372,17 +835,21 @@ function scheduleKvTask(ctx, promise) {
 }
 
 async function fetchAllGlossaryTermsForBundle(db) {
-  const pageLimit = 200;
+  const pageLimit = 500;
   const maxItems = 10000;
   const items = [];
   let offset = 0;
 
   while (offset < maxItems) {
-    const page = await listGlossaryTermsFromDb(db, { limit: pageLimit, offset });
+    const page = await listGlossaryTermsFromDb(db, {
+      limit: pageLimit,
+      offset,
+      includeStats: false,
+      includeTotal: false,
+    });
     const batch = Array.isArray(page?.items) ? page.items : [];
     items.push(...batch);
     if (batch.length < pageLimit) break;
-    if (typeof page?.total === "number" && items.length >= page.total) break;
     offset += pageLimit;
   }
 
@@ -466,6 +933,13 @@ async function recordQuestionsMutationInKv(
         kv.put("cache_meta", JSON.stringify(meta)),
       ]);
       cachedMetaSnapshot = { bindingName, meta, fetchedAtMs: Date.now() };
+      cachedQuestionsBundleSnapshot = {
+        bindingName,
+        questions: publicQuestions,
+        serverUpdatedAt: nowIso,
+        version,
+        fetchedAtMs: Date.now(),
+      };
       return;
     }
 
@@ -476,6 +950,7 @@ async function recordQuestionsMutationInKv(
       (Array.isArray(studyInfoEntries) && studyInfoEntries.length > 0);
 
     let bundlePutPromise = null;
+    let patchedSnapshotQuestions = null;
     if (shouldPatchBundle) {
       try {
         const cachedRaw = await kv.get("questions_bundle");
@@ -509,6 +984,7 @@ async function recordQuestionsMutationInKv(
             const patchedQuestions = Array.from(byId.values()).sort(
               (a, b) => Number(a.no ?? 0) - Number(b.no ?? 0) || String(a.id).localeCompare(String(b.id))
             );
+            patchedSnapshotQuestions = patchedQuestions;
             finalQuestionsCount = patchedQuestions.length;
 
             const nextEtag = buildBundleEtag(
@@ -553,6 +1029,203 @@ async function recordQuestionsMutationInKv(
     if (bundlePutPromise) writes.push(bundlePutPromise);
     await Promise.all(writes);
     cachedMetaSnapshot = { bindingName, meta, fetchedAtMs: Date.now() };
+    if (Array.isArray(patchedSnapshotQuestions)) {
+      cachedQuestionsBundleSnapshot = {
+        bindingName,
+        questions: patchedSnapshotQuestions,
+        serverUpdatedAt: nowIso,
+        version,
+        fetchedAtMs: Date.now(),
+      };
+    } else {
+      cachedQuestionsBundleSnapshot = null;
+    }
+  })();
+
+  const pending = scheduleKvTask(ctx, task);
+  if (pending) await pending;
+}
+
+async function recordGlossaryMutationInKv(
+  env,
+  ctx,
+  {
+    action = "glossary_update",
+    upsertedItems = [],
+    deletedNormalizedTerms = [],
+    fullRefresh = false,
+    syncedBy = "system",
+  } = {}
+) {
+  const { kv, bindingName } = resolveKvBinding(env);
+  if (!kv || typeof kv.put !== "function") return;
+
+  cachedMetaSnapshot = null;
+
+  const task = (async () => {
+    const nowMs = Date.now();
+    const nowIso = new Date(nowMs).toISOString();
+
+    let existingMeta = null;
+    try {
+      const metaRaw = await kv.get("cache_meta");
+      if (metaRaw) existingMeta = JSON.parse(metaRaw);
+    } catch (err) {
+      console.error("[KV_CACHE] cache_meta read during glossary mutation failed:", err);
+    }
+
+    const version = existingMeta?.version || `g_${nowMs}`;
+
+    if (fullRefresh && env.DB) {
+      const items = await fetchAllGlossaryTermsForBundle(env.DB);
+      const glossaryServerUpdatedAt = getLatestUpdatedAtIso(items, nowIso);
+      const meta = {
+        ...(existingMeta || {}),
+        version,
+        updatedAt: nowIso,
+        serverUpdatedAt: existingMeta?.questionsServerUpdatedAt || existingMeta?.serverUpdatedAt || nowIso,
+        questionsServerUpdatedAt: existingMeta?.questionsServerUpdatedAt || null,
+        glossaryServerUpdatedAt,
+        lastDeletedAt: existingMeta?.lastDeletedAt || null,
+        questionsCount: existingMeta?.questionsCount ?? null,
+        glossaryCount: items.length,
+        syncedBy,
+        trigger: action,
+        bindingName,
+      };
+      meta.etag = buildBundleEtag(meta, "all");
+
+      await Promise.all([
+        kv.put(
+          "glossary_bundle",
+          JSON.stringify({
+            version,
+            updatedAt: nowIso,
+            serverUpdatedAt: glossaryServerUpdatedAt,
+            count: items.length,
+            items,
+          })
+        ),
+        kv.put("cache_meta", JSON.stringify(meta)),
+      ]);
+      cachedMetaSnapshot = { bindingName, meta, fetchedAtMs: Date.now() };
+      cachedGlossaryBundleSnapshot = {
+        bindingName,
+        items,
+        serverUpdatedAt: glossaryServerUpdatedAt,
+        version,
+        fetchedAtMs: Date.now(),
+      };
+      return;
+    }
+
+    let finalGlossaryCount = existingMeta?.glossaryCount ?? null;
+    let bundlePutPromise = null;
+    let patchedSnapshotItems = null;
+
+    const shouldPatchBundle =
+      (Array.isArray(upsertedItems) && upsertedItems.length > 0) ||
+      (Array.isArray(deletedNormalizedTerms) && deletedNormalizedTerms.length > 0);
+
+    if (shouldPatchBundle) {
+      try {
+        let baseItems = null;
+        if (
+          cachedGlossaryBundleSnapshot &&
+          cachedGlossaryBundleSnapshot.bindingName === bindingName &&
+          Array.isArray(cachedGlossaryBundleSnapshot.items)
+        ) {
+          baseItems = cachedGlossaryBundleSnapshot.items;
+        } else {
+          const cachedRaw = await kv.get("glossary_bundle");
+          if (cachedRaw) {
+            const parsedBundle = JSON.parse(cachedRaw);
+            if (Array.isArray(parsedBundle?.items)) {
+              baseItems = parsedBundle.items;
+            }
+          }
+        }
+
+        if (Array.isArray(baseItems)) {
+          const byKey = new Map();
+          for (const item of baseItems) {
+            const norm = normalizeGlossaryTermKey(
+              item?.normalizedTerm ?? item?.term_normalized ?? item?.term ?? ""
+            );
+            if (norm) byKey.set(norm, item);
+          }
+          for (const rawDel of deletedNormalizedTerms || []) {
+            const norm = normalizeGlossaryTermKey(rawDel);
+            if (norm) byKey.delete(norm);
+          }
+          for (const item of upsertedItems || []) {
+            const norm = normalizeGlossaryTermKey(
+              item?.normalizedTerm ?? item?.term_normalized ?? item?.term ?? ""
+            );
+            if (norm) {
+              byKey.set(norm, { ...item, updatedAt: item?.updatedAt || nowIso });
+            }
+          }
+
+          const patchedItems = Array.from(byKey.values()).sort((a, b) => {
+            const lookupDiff = Number(b?.lookupCount ?? 0) - Number(a?.lookupCount ?? 0);
+            if (lookupDiff !== 0) return lookupDiff;
+            const descDiff =
+              (glossaryItemHasDescription(a) ? 0 : 1) - (glossaryItemHasDescription(b) ? 0 : 1);
+            if (descDiff !== 0) return descDiff;
+            return Number(a?.id ?? 0) - Number(b?.id ?? 0);
+          });
+
+          patchedSnapshotItems = patchedItems;
+          finalGlossaryCount = patchedItems.length;
+          bundlePutPromise = kv.put(
+            "glossary_bundle",
+            JSON.stringify({
+              version,
+              updatedAt: nowIso,
+              serverUpdatedAt: nowIso,
+              count: patchedItems.length,
+              items: patchedItems,
+            })
+          );
+        }
+      } catch (patchErr) {
+        console.error("[KV_CACHE] glossary_bundle patch failed:", patchErr);
+      }
+    }
+
+    const meta = {
+      ...(existingMeta || {}),
+      version,
+      updatedAt: nowIso,
+      serverUpdatedAt: existingMeta?.questionsServerUpdatedAt || existingMeta?.serverUpdatedAt || nowIso,
+      questionsServerUpdatedAt: existingMeta?.questionsServerUpdatedAt || null,
+      glossaryServerUpdatedAt: nowIso,
+      lastDeletedAt: existingMeta?.lastDeletedAt || null,
+      questionsCount: existingMeta?.questionsCount ?? null,
+      glossaryCount: finalGlossaryCount,
+      syncedBy,
+      trigger: action,
+      bindingName,
+    };
+    meta.etag = buildBundleEtag(meta, "all");
+
+    const writes = [kv.put("cache_meta", JSON.stringify(meta))];
+    if (bundlePutPromise) writes.push(bundlePutPromise);
+    await Promise.all(writes);
+
+    cachedMetaSnapshot = { bindingName, meta, fetchedAtMs: Date.now() };
+    if (Array.isArray(patchedSnapshotItems)) {
+      cachedGlossaryBundleSnapshot = {
+        bindingName,
+        items: patchedSnapshotItems,
+        serverUpdatedAt: nowIso,
+        version,
+        fetchedAtMs: Date.now(),
+      };
+    } else {
+      cachedGlossaryBundleSnapshot = null;
+    }
   })();
 
   const pending = scheduleKvTask(ctx, task);
@@ -641,6 +1314,20 @@ async function syncAllBundlesToKv(env, { syncedBy = "system", trigger = "manual"
   ]);
 
   cachedMetaSnapshot = { bindingName, meta, fetchedAtMs: Date.now() };
+  cachedQuestionsBundleSnapshot = {
+    bindingName,
+    questions,
+    serverUpdatedAt: questionsServerUpdatedAt,
+    version,
+    fetchedAtMs: Date.now(),
+  };
+  cachedGlossaryBundleSnapshot = {
+    bindingName,
+    items: glossaryItems,
+    serverUpdatedAt: glossaryServerUpdatedAt,
+    version,
+    fetchedAtMs: Date.now(),
+  };
 
   return {
     ok: true,
@@ -1940,20 +2627,81 @@ async function executeGlossaryAutoCollectionTask(
 async function lookupOrGenerateGlossaryTerm(
   db,
   env,
-  { term, context = "", model = null, autoGenerate = true, forceRefresh = false, isAdmin = false }
+  {
+    term,
+    context = "",
+    model = null,
+    autoGenerate = true,
+    forceRefresh = false,
+    isAdmin = false,
+    fresh = false,
+    ctx = null,
+  }
 ) {
   const validated = validateGlossaryTermInput(term);
   const shouldForce = Boolean(forceRefresh && isAdmin);
-  const existing = await getGlossaryTermFromDb(db, validated.term, { incrementLookup: false });
+
+  let existing = null;
+  let dataSource = "db";
+
+  if (!shouldForce && !fresh) {
+    const bundleRes = await getKvGlossaryBundleCached(env, ctx);
+    if (Array.isArray(bundleRes.items)) {
+      const matched = bundleRes.items.find(
+        (item) =>
+          normalizeGlossaryTermKey(
+            item?.normalizedTerm ?? item?.term_normalized ?? item?.term ?? ""
+          ) === validated.normalized
+      );
+      if (matched) {
+        existing = { ...matched };
+        dataSource = bundleRes.source.startsWith("kv") ? "kv" : "db";
+      } else if (!autoGenerate) {
+        return {
+          found: false,
+          cached: false,
+          generated: false,
+          dataSource: bundleRes.source.startsWith("kv") ? "kv" : "db",
+          glossary: null,
+          term: validated.term,
+        };
+      }
+    }
+  }
+
+  if (!existing) {
+    existing = await getGlossaryTermFromDb(db, validated.term, { incrementLookup: false });
+  }
 
   if (!shouldForce && existing && existing.hasDescription) {
-    await incrementGlossaryLookupCountInDb(db, existing.id);
-    existing.lookupCount = Number(existing.lookupCount ?? 0) + 1;
+    const nextLookupCount = Number(existing.lookupCount ?? 0) + 1;
+    existing.lookupCount = nextLookupCount;
+    if (cachedGlossaryBundleSnapshot && Array.isArray(cachedGlossaryBundleSnapshot.items)) {
+      const idx = cachedGlossaryBundleSnapshot.items.findIndex(
+        (item) =>
+          normalizeGlossaryTermKey(
+            item?.normalizedTerm ?? item?.term_normalized ?? item?.term ?? ""
+          ) === validated.normalized
+      );
+      if (idx >= 0) {
+        cachedGlossaryBundleSnapshot.items[idx] = {
+          ...cachedGlossaryBundleSnapshot.items[idx],
+          lookupCount: nextLookupCount,
+        };
+      }
+    }
+    const incPromise = incrementGlossaryLookupCountInDb(db, existing.id);
+    if (dataSource === "kv" && ctx && typeof ctx.waitUntil === "function") {
+      scheduleKvTask(ctx, incPromise);
+    } else {
+      await incPromise;
+    }
     return {
       found: true,
       cached: true,
       generated: false,
       hasDescription: true,
+      dataSource,
       glossary: existing,
     };
   }
@@ -1965,6 +2713,7 @@ async function lookupOrGenerateGlossaryTerm(
         cached: true,
         generated: false,
         hasDescription: Boolean(existing.hasDescription),
+        dataSource,
         glossary: existing,
       };
     }
@@ -1972,6 +2721,7 @@ async function lookupOrGenerateGlossaryTerm(
       found: false,
       cached: false,
       generated: false,
+      dataSource,
       glossary: null,
       term: validated.term,
     };
@@ -1987,11 +2737,20 @@ async function lookupOrGenerateGlossaryTerm(
     }
   );
 
+  if (generated) {
+    await recordGlossaryMutationInKv(env, ctx, {
+      action: "glossary_ai_generate",
+      upsertedItems: [generated],
+      syncedBy: "gemini",
+    });
+  }
+
   return {
     found: true,
     cached: false,
     generated: true,
     hasDescription: true,
+    dataSource: "db",
     model: generated?.model || normalizeAiModel(model, "gemini-helium"),
     glossary: generated,
   };
@@ -2208,8 +2967,17 @@ export default {
       url.pathname === "/api/questions/bundle" ||
       url.pathname === "/api/admin/cache/status" ||
       url.pathname === "/api/openapi.json" ||
-      ((url.pathname === "/api/db/questions" || url.pathname === "/api/questions") &&
-        request.method === "GET");
+      (request.method === "GET" &&
+        (url.pathname === "/api/db/questions" ||
+          url.pathname === "/api/questions" ||
+          url.pathname === "/api/admin/questions" ||
+          url.pathname === "/api/admin/questions/stats" ||
+          url.pathname === "/api/glossary" ||
+          url.pathname === "/api/admin/glossary" ||
+          url.pathname === "/api/admin/glossary/auto-config" ||
+          url.pathname === "/api/admin/questions/glossary-auto-config" ||
+          /^\/api\/glossary\/[^/]+$/.test(url.pathname) ||
+          /^\/api\/(?:db\/)?questions\/[^/]+$/.test(url.pathname)));
 
     if (env.DB && url.pathname.startsWith("/api/") && !skipSchemaAutoInit) {
       try {
@@ -2879,18 +3647,44 @@ export default {
         return jsonResponse({ ok: false, error: statsParsed.error }, 400);
       }
       try {
-        const { questions, summary } = await getQuestionsWithStatsFromDb(env.DB, {
-          category: parsed.categoryFilter,
-          source: statsParsed.source,
-          search: parsed.search,
-          topic: parsed.topic,
-          level: parsed.level,
-          authorKey: parsed.authorKey,
-          sort: parsed.sort,
-        });
+        let questions = null;
+        let summary = null;
+        let dataSource = "db";
+
+        const bundleRes = await getKvQuestionsBundleCached(env, ctx);
+        if (Array.isArray(bundleRes.questions) && bundleRes.questions.length > 0) {
+          const filteredQuestions = filterAndSortQuestionsInMemory(bundleRes.questions, {
+            category: parsed.categoryFilter,
+            search: parsed.search,
+            topic: parsed.topic,
+            level: parsed.level,
+            authorKey: parsed.authorKey,
+            sort: parsed.sort,
+          });
+          const aggregateRows = await getSubmissionAggregatesFromDb(env.DB, {
+            source: statsParsed.source,
+          });
+          const applied = applyStatsToQuestions(filteredQuestions, aggregateRows);
+          questions = applied.questions;
+          summary = applied.summary;
+          dataSource = bundleRes.source.startsWith("kv") ? "kv" : "db";
+        } else {
+          const res = await getQuestionsWithStatsFromDb(env.DB, {
+            category: parsed.categoryFilter,
+            source: statsParsed.source,
+            search: parsed.search,
+            topic: parsed.topic,
+            level: parsed.level,
+            authorKey: parsed.authorKey,
+            sort: parsed.sort,
+          });
+          questions = res.questions;
+          summary = res.summary;
+        }
+
         const responsePayload = buildQuestionsResponse(
           questions,
-          "db",
+          dataSource,
           parsed.dayNum,
           parsed.limitNum
         );
@@ -3080,22 +3874,12 @@ export default {
         let serverUpdatedAt = meta?.questionsServerUpdatedAt || null;
         let version = meta?.version || null;
 
-        if (kv && typeof kv.get === "function") {
-          try {
-            const cachedRaw = await kv.get("questions_bundle");
-            if (cachedRaw) {
-              const parsedCache = JSON.parse(cachedRaw);
-              if (Array.isArray(parsedCache?.questions)) {
-                allPublicQuestions = parsedCache.questions.map((q) => stripUserSubmissionFields(q));
-                bundleSource = "kv";
-                serverUpdatedAt =
-                  parsedCache.serverUpdatedAt || parsedCache.updatedAt || serverUpdatedAt;
-                version = parsedCache.version || version;
-              }
-            }
-          } catch (kvErr) {
-            console.error("[KV_CACHE] questions_bundle read failed:", kvErr);
-          }
+        const bundleRes = await getKvQuestionsBundleCached(env, ctx);
+        if (Array.isArray(bundleRes.questions)) {
+          allPublicQuestions = bundleRes.questions;
+          bundleSource = bundleRes.source.startsWith("kv") ? "kv" : "db";
+          serverUpdatedAt = bundleRes.serverUpdatedAt || serverUpdatedAt;
+          version = bundleRes.version || version;
         }
 
         if (!allPublicQuestions) {
@@ -3108,45 +3892,6 @@ export default {
           const rawQuestions = await getQuestionsFromDb(env.DB, {});
           allPublicQuestions = rawQuestions.map((q) => stripUserSubmissionFields(q));
           serverUpdatedAt = getLatestUpdatedAtIso(allPublicQuestions, null);
-
-          if (kv && typeof kv.put === "function") {
-            const nowMs = Date.now();
-            const nowIso = new Date(nowMs).toISOString();
-            const writeUpdatedAt = serverUpdatedAt || nowIso;
-            version = version || `q_${nowMs}`;
-            const nextMeta = {
-              ...(meta || {}),
-              version,
-              updatedAt: nowIso,
-              serverUpdatedAt: writeUpdatedAt,
-              questionsServerUpdatedAt: writeUpdatedAt,
-              glossaryServerUpdatedAt: meta?.glossaryServerUpdatedAt || null,
-              lastDeletedAt: meta?.lastDeletedAt || null,
-              questionsCount: allPublicQuestions.length,
-              glossaryCount: meta?.glossaryCount ?? null,
-              bindingName,
-              trigger: "read_through",
-            };
-            nextMeta.etag = buildBundleEtag(nextMeta, "all");
-            cachedMetaSnapshot = { bindingName, meta: nextMeta, fetchedAtMs: nowMs };
-            scheduleKvTask(
-              ctx,
-              Promise.all([
-                kv.put(
-                  "questions_bundle",
-                  JSON.stringify({
-                    version,
-                    etag: nextMeta.etag,
-                    updatedAt: nowIso,
-                    serverUpdatedAt: writeUpdatedAt,
-                    count: allPublicQuestions.length,
-                    questions: allPublicQuestions,
-                  })
-                ),
-                kv.put("cache_meta", JSON.stringify(nextMeta)),
-              ])
-            );
-          }
         }
 
         let filtered = allPublicQuestions;
@@ -3341,7 +4086,7 @@ export default {
           ? selectionQueryUserKey
           : extractUserKey(request, { userKey: selectionQueryUserKey }, "", selectionAuth);
         const latestSelections =
-          parsed.dayNum === null
+          parsed.dayNum === null && resolvedSelectionUserKey
             ? await getUserLatestSelectionsFromDb(env.DB, resolvedSelectionUserKey)
             : new Map();
         const daySelections =
@@ -3422,14 +4167,14 @@ export default {
 
         const selectionScopeMap = parsed.dayNum !== null ? daySelections : latestSelections;
 
-        const buildAdaptiveOrStandardPayload = (allItems) => {
+        const buildAdaptiveOrStandardPayload = (allItems, sourceLabel = "db") => {
           if (daySelections.size > 0) {
             const submittedQuestions = allItems.filter((question) =>
               daySelections.has(String(question.id))
             );
             return {
               ok: true,
-              dataSource: "db",
+              dataSource: sourceLabel,
               title: BANK_TITLE,
               mode: BANK_MODE,
               total: allItems.length,
@@ -3452,7 +4197,7 @@ export default {
             });
             const payload = {
               ok: true,
-              dataSource: "db",
+              dataSource: sourceLabel,
               title: BANK_TITLE,
               mode: BANK_MODE,
               total: allItems.length,
@@ -3469,7 +4214,12 @@ export default {
             };
             return payload;
           }
-          const standardPayload = buildQuestionsResponse(allItems, "db", parsed.dayNum, parsed.limitNum);
+          const standardPayload = buildQuestionsResponse(
+            allItems,
+            sourceLabel,
+            parsed.dayNum,
+            parsed.limitNum
+          );
           standardPayload.questions = attachLatestSelections(standardPayload.questions, selectionScopeMap);
           if (allItems.length === 0) {
             standardPayload.hasNewQuestions = false;
@@ -3482,18 +4232,59 @@ export default {
 
         const autoStudyInfoParam = (url.searchParams.get("autoStudyInfo") ?? "").trim().toLowerCase();
         const shouldAutoStudyInfo = autoStudyInfoParam !== "false" && autoStudyInfoParam !== "0";
+        const freshParam = (
+          url.searchParams.get("fresh") ??
+          url.searchParams.get("bypassKv") ??
+          ""
+        )
+          .trim()
+          .toLowerCase();
+        const forceDbRead = freshParam === "true" || freshParam === "1";
+
+        const metaResolved = cachedMetaInfo || (!forceDbRead ? await getCacheMetaFast(env) : { kv: null, bindingName: null, meta: null });
+        const { kv, meta: activeMeta } = metaResolved;
 
         if (statsParsed.includeStats) {
-          const { questions, summary } = await getQuestionsWithStatsFromDb(env.DB, {
-            category: parsed.categoryFilter,
-            source: statsParsed.source,
-            search: parsed.search,
-            topic: parsed.topic,
-            level: parsed.level,
-            authorKey: parsed.authorKey,
-            sort: parsed.sort,
-          });
-          const payload = buildAdaptiveOrStandardPayload(questions);
+          let statsQuestions = null;
+          let statsSummary = null;
+          let statsSource = "db";
+
+          if (!forceDbRead) {
+            const bundleRes = await getKvQuestionsBundleCached(env, ctx);
+            if (Array.isArray(bundleRes.questions)) {
+              const filtered = filterAndSortQuestionsInMemory(bundleRes.questions, {
+                category: parsed.categoryFilter,
+                search: parsed.search,
+                topic: parsed.topic,
+                level: parsed.level,
+                authorKey: parsed.authorKey,
+                sort: parsed.sort,
+              });
+              const aggregateRows = await getSubmissionAggregatesFromDb(env.DB, {
+                source: statsParsed.source,
+              });
+              const applied = applyStatsToQuestions(filtered, aggregateRows);
+              statsQuestions = applied.questions;
+              statsSummary = applied.summary;
+              statsSource = bundleRes.source.startsWith("kv") ? "kv" : "db";
+            }
+          }
+
+          if (!statsQuestions) {
+            const res = await getQuestionsWithStatsFromDb(env.DB, {
+              category: parsed.categoryFilter,
+              source: statsParsed.source,
+              search: parsed.search,
+              topic: parsed.topic,
+              level: parsed.level,
+              authorKey: parsed.authorKey,
+              sort: parsed.sort,
+            });
+            statsQuestions = res.questions;
+            statsSummary = res.summary;
+          }
+
+          const payload = buildAdaptiveOrStandardPayload(statsQuestions, statsSource);
           if (
             shouldAutoStudyInfo &&
             Array.isArray(payload.questions) &&
@@ -3507,7 +4298,7 @@ export default {
             ...categoryMeta,
             ...filterMeta,
             source: statsParsed.source ?? "all",
-            summary,
+            summary: statsSummary,
           });
         }
 
@@ -3515,79 +4306,21 @@ export default {
         let cachedFromKv = false;
         let serverUpdatedAt = null;
         let bundleVersion = null;
-        const isStandardQuery =
-          !parsed.search &&
-          !parsed.topic &&
-          !parsed.level &&
-          !parsed.authorKey &&
-          (!parsed.sort || parsed.sort === "no_asc");
-        const metaResolved = cachedMetaInfo || (isStandardQuery ? await getCacheMetaFast(env) : { kv: null, bindingName: null, meta: null });
-        const { kv, bindingName: kvBindingName, meta: activeMeta } = metaResolved;
 
-        if (isStandardQuery && kv) {
-          try {
-            const cachedRaw = await kv.get("questions_bundle");
-            if (cachedRaw) {
-              const parsedCache = JSON.parse(cachedRaw);
-              if (Array.isArray(parsedCache?.questions)) {
-                let list = parsedCache.questions;
-                if (parsed.categoryFilter === "essential" || parsed.categoryFilter === "anyone") {
-                  list = list.filter((q) => q.category === parsed.categoryFilter);
-                }
-                dbQuestions = list;
-                cachedFromKv = true;
-                serverUpdatedAt = parsedCache.serverUpdatedAt || parsedCache.updatedAt || null;
-                bundleVersion = parsedCache.version || activeMeta?.version || null;
-              }
-            } else if (env.DB) {
-              // KV에 아직 데이터가 없으면 D1에서 로드해 응답하고 백그라운드로 KV에 자동 적재
-              const allQuestions = (await getQuestionsFromDb(env.DB, {})).map((q) =>
-                stripUserSubmissionFields(q)
-              );
-              const nowMs = Date.now();
-              const nowIso = new Date(nowMs).toISOString();
-              const bundleUpdatedAt = getLatestUpdatedAtIso(allQuestions, nowIso);
-              serverUpdatedAt = bundleUpdatedAt;
-              bundleVersion = activeMeta?.version || `q_${nowMs}`;
-              const nextMeta = {
-                ...(activeMeta || {}),
-                version: bundleVersion,
-                updatedAt: nowIso,
-                serverUpdatedAt: bundleUpdatedAt,
-                questionsServerUpdatedAt: bundleUpdatedAt,
-                glossaryServerUpdatedAt: activeMeta?.glossaryServerUpdatedAt || null,
-                lastDeletedAt: activeMeta?.lastDeletedAt || null,
-                questionsCount: allQuestions.length,
-                glossaryCount: activeMeta?.glossaryCount ?? null,
-                bindingName: kvBindingName,
-                trigger: "read_through",
-              };
-              nextMeta.etag = buildBundleEtag(nextMeta, "all");
-              cachedMetaSnapshot = { bindingName: kvBindingName, meta: nextMeta, fetchedAtMs: nowMs };
-              const bundle = {
-                version: bundleVersion,
-                etag: nextMeta.etag,
-                updatedAt: nowIso,
-                serverUpdatedAt: bundleUpdatedAt,
-                count: allQuestions.length,
-                questions: allQuestions,
-              };
-              scheduleKvTask(
-                ctx,
-                Promise.all([
-                  kv.put("questions_bundle", JSON.stringify(bundle)),
-                  kv.put("cache_meta", JSON.stringify(nextMeta)),
-                ])
-              );
-              let list = allQuestions;
-              if (parsed.categoryFilter === "essential" || parsed.categoryFilter === "anyone") {
-                list = list.filter((q) => q.category === parsed.categoryFilter);
-              }
-              dbQuestions = list;
-              cachedFromKv = false;
-            }
-          } catch (kvErr) {
-            console.error("[KV_CACHE] questions_bundle read failed:", kvErr);
+        if (!forceDbRead) {
+          const bundleRes = await getKvQuestionsBundleCached(env, ctx);
+          if (Array.isArray(bundleRes.questions)) {
+            dbQuestions = filterAndSortQuestionsInMemory(bundleRes.questions, {
+              category: parsed.categoryFilter,
+              search: parsed.search,
+              topic: parsed.topic,
+              level: parsed.level,
+              authorKey: parsed.authorKey,
+              sort: parsed.sort,
+            });
+            cachedFromKv = bundleRes.source.startsWith("kv");
+            serverUpdatedAt = bundleRes.serverUpdatedAt || activeMeta?.questionsServerUpdatedAt || null;
+            bundleVersion = bundleRes.version || activeMeta?.version || null;
           }
         }
 
@@ -3620,7 +4353,7 @@ export default {
           }
         }
 
-        const payload = buildAdaptiveOrStandardPayload(dbQuestions);
+        const payload = buildAdaptiveOrStandardPayload(dbQuestions, cachedFromKv ? "kv" : "db");
         if (
           shouldAutoStudyInfo &&
           Array.isArray(payload.questions) &&
@@ -3733,6 +4466,13 @@ export default {
           totalCount: created.total,
           syncedBy: auth?.sub || validated.data?.authorKey || "user",
         });
+        if (Number(created.newlyRegisteredTermsCount ?? 0) > 0) {
+          await recordGlossaryMutationInKv(env, ctx, {
+            action: "question_glossary_extract",
+            fullRefresh: true,
+            syncedBy: auth?.sub || validated.data?.authorKey || "user",
+          });
+        }
         return jsonResponse(
           {
             ok: true,
@@ -3782,7 +4522,19 @@ export default {
         return jsonResponse({ ok: false, error: "문항 ID가 필요합니다." }, 400);
       }
       try {
-        const question = await getQuestionByIdFromDb(env.DB, questionId);
+        let question = null;
+        let questionSource = "db";
+        const bundleRes = await getKvQuestionsBundleCached(env, ctx);
+        if (Array.isArray(bundleRes.questions)) {
+          question = bundleRes.questions.find((q) => String(q.id) === questionId) || null;
+          if (question) {
+            questionSource = bundleRes.source.startsWith("kv") ? "kv" : "db";
+          }
+        }
+        if (!question && env.DB) {
+          question = await getQuestionByIdFromDb(env.DB, questionId);
+          questionSource = "db";
+        }
         if (!question) {
           return jsonResponse({ ok: false, error: "해당 ID의 문제를 찾을 수 없습니다." }, 404);
         }
@@ -3827,7 +4579,7 @@ export default {
 
         return jsonResponse({
           ok: true,
-          dataSource: "db",
+          dataSource: questionSource,
           question: enrichedQuestion,
         });
       } catch (err) {
@@ -4722,6 +5474,15 @@ export default {
           return jsonResponse({ ok: false, error: auth.error }, 401);
         }
 
+        const freshParam = (
+          url.searchParams.get("fresh") ??
+          url.searchParams.get("bypassKv") ??
+          ""
+        )
+          .trim()
+          .toLowerCase();
+        const fresh = freshParam === "true" || freshParam === "1";
+
         const directTerm = (
           url.searchParams.get("term") ??
           url.searchParams.get("word") ??
@@ -4742,6 +5503,8 @@ export default {
             autoGenerate,
             forceRefresh,
             isAdmin: Boolean(auth.isAdmin),
+            fresh,
+            ctx,
           });
 
           if (!result.found) {
@@ -4758,6 +5521,7 @@ export default {
 
           return jsonResponse({
             ok: true,
+            dataSource: result.dataSource || "db",
             cached: result.cached,
             generated: result.generated,
             ...(result.model ? { model: result.model } : {}),
@@ -4783,6 +5547,32 @@ export default {
               : null;
         const limit = Number(url.searchParams.get("limit") || 50);
         const offset = Number(url.searchParams.get("offset") || 0);
+        const sinceParam =
+          url.searchParams.get("sinceUpdatedAt") ||
+          url.searchParams.get("since") ||
+          url.searchParams.get("modifiedAfter") ||
+          null;
+
+        if (!fresh) {
+          const bundleRes = await getKvGlossaryBundleCached(env, ctx);
+          if (Array.isArray(bundleRes.items)) {
+            const list = filterAndPaginateGlossaryInMemory(bundleRes.items, {
+              search,
+              category,
+              source,
+              status,
+              hasDescription,
+              limit,
+              offset,
+              sinceUpdatedAt: sinceParam,
+            });
+            return jsonResponse({
+              ok: true,
+              dataSource: bundleRes.source.startsWith("kv") ? "kv" : "db",
+              ...list,
+            });
+          }
+        }
 
         const list = await listGlossaryTermsFromDb(env.DB, {
           search,
@@ -4792,10 +5582,12 @@ export default {
           hasDescription,
           limit,
           offset,
+          sinceUpdatedAt: sinceParam,
         });
 
         return jsonResponse({
           ok: true,
+          dataSource: "db",
           ...list,
         });
       } catch (err) {
@@ -4837,6 +5629,7 @@ export default {
         const requestedModel = body.model ? String(body.model).trim() : null;
         const autoGenerate = body.autoGenerate !== false;
         const forceRefresh = body.force === true;
+        const fresh = body.fresh === true || body.bypassKv === true;
 
         const result = await lookupOrGenerateGlossaryTerm(env.DB, env, {
           term: rawTerm,
@@ -4845,6 +5638,8 @@ export default {
           autoGenerate,
           forceRefresh,
           isAdmin: Boolean(auth.isAdmin),
+          fresh,
+          ctx,
         });
 
         if (!result.found) {
@@ -4861,6 +5656,7 @@ export default {
 
         return jsonResponse({
           ok: true,
+          dataSource: result.dataSource || "db",
           cached: result.cached,
           generated: result.generated,
           ...(result.model ? { model: result.model } : {}),
@@ -4906,6 +5702,14 @@ export default {
         const autoGenParam = (url.searchParams.get("autoGenerate") ?? "").trim().toLowerCase();
         const autoGenerate = autoGenParam !== "false" && autoGenParam !== "0";
         const forceRefresh = (url.searchParams.get("force") ?? "").trim().toLowerCase() === "true";
+        const freshParam = (
+          url.searchParams.get("fresh") ??
+          url.searchParams.get("bypassKv") ??
+          ""
+        )
+          .trim()
+          .toLowerCase();
+        const fresh = freshParam === "true" || freshParam === "1";
         const context = (url.searchParams.get("context") ?? "").trim();
         const requestedModel = (url.searchParams.get("model") ?? "").trim() || null;
 
@@ -4916,6 +5720,8 @@ export default {
           autoGenerate,
           forceRefresh,
           isAdmin: Boolean(auth.isAdmin),
+          fresh,
+          ctx,
         });
 
         if (!result.found) {
@@ -4932,6 +5738,7 @@ export default {
 
         return jsonResponse({
           ok: true,
+          dataSource: result.dataSource || "db",
           cached: result.cached,
           generated: result.generated,
           ...(result.model ? { model: result.model } : {}),
@@ -4955,6 +5762,15 @@ export default {
 
     if (url.pathname === "/api/admin/glossary" && request.method === "GET") {
       try {
+        const freshParam = (
+          url.searchParams.get("fresh") ??
+          url.searchParams.get("bypassKv") ??
+          ""
+        )
+          .trim()
+          .toLowerCase();
+        const fresh = freshParam === "true" || freshParam === "1";
+
         const search = (
           url.searchParams.get("search") ??
           url.searchParams.get("q") ??
@@ -4973,6 +5789,32 @@ export default {
               : null;
         const limit = Number(url.searchParams.get("limit") || 50);
         const offset = Number(url.searchParams.get("offset") || 0);
+        const sinceParam =
+          url.searchParams.get("sinceUpdatedAt") ||
+          url.searchParams.get("since") ||
+          url.searchParams.get("modifiedAfter") ||
+          null;
+
+        if (!fresh) {
+          const bundleRes = await getKvGlossaryBundleCached(env, ctx);
+          if (Array.isArray(bundleRes.items)) {
+            const list = filterAndPaginateGlossaryInMemory(bundleRes.items, {
+              search,
+              category,
+              source,
+              status,
+              hasDescription,
+              limit,
+              offset,
+              sinceUpdatedAt: sinceParam,
+            });
+            return jsonResponse({
+              ok: true,
+              dataSource: bundleRes.source.startsWith("kv") ? "kv" : "db",
+              ...list,
+            });
+          }
+        }
 
         const list = await listGlossaryTermsFromDb(env.DB, {
           search,
@@ -4982,8 +5824,9 @@ export default {
           hasDescription,
           limit,
           offset,
+          sinceUpdatedAt: sinceParam,
         });
-        return jsonResponse({ ok: true, ...list });
+        return jsonResponse({ ok: true, dataSource: "db", ...list });
       } catch (err) {
         return jsonResponse(
           {
@@ -5022,6 +5865,7 @@ export default {
           );
         }
 
+        const isDryRun = body?.dryRun === true || url.searchParams.get("dryRun") === "true";
         const result = await extractAndRegisterGlossaryTermsFromAllQuestionsInDb(env.DB, {
           questionId: body?.questionId ?? body?.id ?? url.searchParams.get("questionId") ?? null,
           questionIds: Array.isArray(body?.questionIds) ? body.questionIds : [],
@@ -5032,8 +5876,15 @@ export default {
           sinceUpdatedAt: body?.sinceUpdatedAt ?? url.searchParams.get("sinceUpdatedAt") ?? null,
           limit: parsedLimit,
           offset: parsedOffset,
-          dryRun: body?.dryRun === true || url.searchParams.get("dryRun") === "true",
+          dryRun: isDryRun,
         });
+        if (!isDryRun && Number(result?.newlyRegisteredCount ?? 0) > 0) {
+          await recordGlossaryMutationInKv(env, ctx, {
+            action: "glossary_extract_from_questions",
+            fullRefresh: true,
+            syncedBy: adminAuth?.sub || "admin",
+          });
+        }
         return jsonResponse({
           ok: true,
           ...result,
@@ -5069,6 +5920,13 @@ export default {
             defaultCategory: body.category || "부동산 경매",
             source: body.source || "admin",
           });
+          if (Number(result?.insertedCount ?? 0) > 0) {
+            await recordGlossaryMutationInKv(env, ctx, {
+              action: "glossary_bulk_register",
+              fullRefresh: true,
+              syncedBy: adminAuth?.sub || "admin",
+            });
+          }
           return jsonResponse(
             {
               ok: true,
@@ -5098,6 +5956,14 @@ export default {
           model: null,
           incrementLookup: false,
         });
+
+        if (saved) {
+          await recordGlossaryMutationInKv(env, ctx, {
+            action: "glossary_upsert",
+            upsertedItems: [saved],
+            syncedBy: adminAuth?.sub || "admin",
+          });
+        }
 
         return jsonResponse(
           {
@@ -5143,6 +6009,13 @@ export default {
       try {
         if (request.method === "DELETE") {
           const deleted = await deleteGlossaryTermFromDb(env.DB, decodedTerm);
+          if (deleted?.deleted) {
+            await recordGlossaryMutationInKv(env, ctx, {
+              action: "glossary_delete",
+              deletedNormalizedTerms: [deleted.normalizedTerm || decodedTerm],
+              syncedBy: adminAuth?.sub || "admin",
+            });
+          }
           return jsonResponse({ ok: true, ...deleted });
         }
 
@@ -5166,6 +6039,18 @@ export default {
           model: null,
           incrementLookup: false,
         });
+
+        if (saved) {
+          const prevNorm = normalizeGlossaryTermKey(decodedTerm);
+          const deletedTerms =
+            saved.normalizedTerm && prevNorm && saved.normalizedTerm !== prevNorm ? [prevNorm] : [];
+          await recordGlossaryMutationInKv(env, ctx, {
+            action: "glossary_update",
+            upsertedItems: [saved],
+            deletedNormalizedTerms: deletedTerms,
+            syncedBy: adminAuth?.sub || "admin",
+          });
+        }
 
         return jsonResponse({
           ok: true,
@@ -5601,6 +6486,46 @@ export default {
       request.method === "GET"
     ) {
       try {
+        const freshParam = (
+          url.searchParams.get("fresh") ??
+          url.searchParams.get("bypassKv") ??
+          ""
+        )
+          .trim()
+          .toLowerCase();
+        const fresh = freshParam === "true" || freshParam === "1";
+
+        if (!fresh) {
+          const [config, glossaryRes, questionsRes] = await Promise.all([
+            getGlossaryAutoConfigFromDb(env.DB),
+            getKvGlossaryBundleCached(env, ctx),
+            getKvQuestionsBundleCached(env, ctx),
+          ]);
+          if (Array.isArray(glossaryRes.items) && Array.isArray(questionsRes.questions)) {
+            const gStats = computeGlossaryStatsFromItems(glossaryRes.items);
+            const stats = {
+              totalTerms: gStats.total,
+              missingCount: gStats.termOnlyCount,
+              filledCount: gStats.readyCount,
+              readyCount: gStats.readyCount,
+              termOnlyCount: gStats.termOnlyCount,
+              totalQuestions: questionsRes.questions.length,
+            };
+            const dataSource =
+              glossaryRes.source.startsWith("kv") && questionsRes.source.startsWith("kv")
+                ? "kv"
+                : "db";
+            return jsonResponse({
+              ok: true,
+              dataSource,
+              cronSchedule: "* * * * *",
+              config,
+              stats,
+              availableModels: SUPPORTED_AI_MODELS,
+            });
+          }
+        }
+
         const [config, stats] = await Promise.all([
           getGlossaryAutoConfigFromDb(env.DB),
           getGlossaryAutoStatsFromDb(env.DB),
@@ -5661,6 +6586,16 @@ export default {
               lastUpdatedCount: immediateResult.generatedCount,
               lastError: null,
             });
+            if (
+              Number(immediateResult.extractedCount ?? 0) > 0 ||
+              Number(immediateResult.generatedCount ?? 0) > 0
+            ) {
+              await recordGlossaryMutationInKv(env, ctx, {
+                action: "glossary_auto_collect",
+                fullRefresh: true,
+                syncedBy: updatedBy,
+              });
+            }
           } catch (runErr) {
             config = await recordGlossaryAutoRunResultInDb(env.DB, {
               lastRunAt: nowIso,
@@ -5808,6 +6743,17 @@ export default {
           model: runModel || config.model,
           extractFromQuestions: runExtractFromQuestions,
         });
+
+        if (
+          Number(result.extractedCount ?? 0) > 0 ||
+          Number(result.generatedCount ?? 0) > 0
+        ) {
+          await recordGlossaryMutationInKv(env, ctx, {
+            action: "glossary_auto_run_now",
+            fullRefresh: true,
+            syncedBy: adminAuth?.sub || "admin",
+          });
+        }
 
         const [savedConfig, stats] = await Promise.all([
           recordGlossaryAutoRunResultInDb(env.DB, {
@@ -5969,20 +6915,58 @@ export default {
             }
           : {};
         const filterMeta = Object.keys(parsed.filters).length > 0 ? { filters: parsed.filters } : {};
+        const freshParam = (
+          url.searchParams.get("fresh") ??
+          url.searchParams.get("bypassKv") ??
+          ""
+        )
+          .trim()
+          .toLowerCase();
+        const forceDbRead = freshParam === "true" || freshParam === "1";
 
         if (statsParsed.includeStats) {
-          const { questions, summary } = await getQuestionsWithStatsFromDb(env.DB, {
-            category: parsed.categoryFilter,
-            source: statsParsed.source,
-            search: parsed.search,
-            topic: parsed.topic,
-            level: parsed.level,
-            authorKey: parsed.authorKey,
-            sort: parsed.sort,
-          });
+          let questions = null;
+          let summary = null;
+          let dataSource = "db";
+
+          if (!forceDbRead) {
+            const bundleRes = await getKvQuestionsBundleCached(env, ctx);
+            if (Array.isArray(bundleRes.questions)) {
+              const filtered = filterAndSortQuestionsInMemory(bundleRes.questions, {
+                category: parsed.categoryFilter,
+                search: parsed.search,
+                topic: parsed.topic,
+                level: parsed.level,
+                authorKey: parsed.authorKey,
+                sort: parsed.sort,
+              });
+              const aggregateRows = await getSubmissionAggregatesFromDb(env.DB, {
+                source: statsParsed.source,
+              });
+              const applied = applyStatsToQuestions(filtered, aggregateRows);
+              questions = applied.questions;
+              summary = applied.summary;
+              dataSource = bundleRes.source.startsWith("kv") ? "kv" : "db";
+            }
+          }
+
+          if (!questions) {
+            const res = await getQuestionsWithStatsFromDb(env.DB, {
+              category: parsed.categoryFilter,
+              source: statsParsed.source,
+              search: parsed.search,
+              topic: parsed.topic,
+              level: parsed.level,
+              authorKey: parsed.authorKey,
+              sort: parsed.sort,
+            });
+            questions = res.questions;
+            summary = res.summary;
+          }
+
           const payload = buildQuestionsResponse(
             questions,
-            "db",
+            dataSource,
             parsed.dayNum,
             parsed.limitNum
           );
@@ -5995,17 +6979,35 @@ export default {
           });
         }
 
-        const dbQuestions = await getQuestionsFromDb(env.DB, {
-          category: parsed.categoryFilter,
-          search: parsed.search,
-          topic: parsed.topic,
-          level: parsed.level,
-          authorKey: parsed.authorKey,
-          sort: parsed.sort,
-        });
+        let dbQuestions = null;
+        let dataSource = "db";
+        if (!forceDbRead) {
+          const bundleRes = await getKvQuestionsBundleCached(env, ctx);
+          if (Array.isArray(bundleRes.questions)) {
+            dbQuestions = filterAndSortQuestionsInMemory(bundleRes.questions, {
+              category: parsed.categoryFilter,
+              search: parsed.search,
+              topic: parsed.topic,
+              level: parsed.level,
+              authorKey: parsed.authorKey,
+              sort: parsed.sort,
+            });
+            dataSource = bundleRes.source.startsWith("kv") ? "kv" : "db";
+          }
+        }
+        if (!dbQuestions) {
+          dbQuestions = await getQuestionsFromDb(env.DB, {
+            category: parsed.categoryFilter,
+            search: parsed.search,
+            topic: parsed.topic,
+            level: parsed.level,
+            authorKey: parsed.authorKey,
+            sort: parsed.sort,
+          });
+        }
         const payload = buildQuestionsResponse(
           dbQuestions,
-          "db",
+          dataSource,
           parsed.dayNum,
           parsed.limitNum
         );
@@ -6046,6 +7048,13 @@ export default {
           totalCount: created.total,
           syncedBy: adminAuth?.sub || "admin",
         });
+        if (Number(created.newlyRegisteredTermsCount ?? 0) > 0) {
+          await recordGlossaryMutationInKv(env, ctx, {
+            action: "question_glossary_extract",
+            fullRefresh: true,
+            syncedBy: adminAuth?.sub || "admin",
+          });
+        }
         return jsonResponse(
           {
             ok: true,
@@ -6970,6 +7979,13 @@ export default {
 
         const targets = await getGlossaryTermsMissingDescriptionFromDb(env.DB, config.batchSize);
         if (targets.length === 0) {
+          if (extractedCount > 0) {
+            await recordGlossaryMutationInKv(env, ctx, {
+              action: "glossary_cron_extract",
+              fullRefresh: true,
+              syncedBy: "cron",
+            });
+          }
           await recordGlossaryAutoRunResultInDb(env.DB, {
             lastRunAt: nowIso,
             nextRunAt,
@@ -6990,6 +8006,13 @@ export default {
           targets,
           config.model
         );
+        if (extractedCount > 0 || Number(genRes.generatedCount ?? 0) > 0) {
+          await recordGlossaryMutationInKv(env, ctx, {
+            action: "glossary_cron_generate",
+            fullRefresh: true,
+            syncedBy: "cron",
+          });
+        }
         await recordGlossaryAutoRunResultInDb(env.DB, {
           lastRunAt: nowIso,
           nextRunAt,
