@@ -4318,6 +4318,45 @@ export default {
       }
     }
 
+    if (url.pathname === "/api/admin/cache/sync-kv" && request.method === "POST") {
+      if (!env.DB) {
+        return jsonResponse({ ok: false, error: "D1 바인딩(DB)이 연결되어 있지 않습니다." }, 500);
+      }
+      try {
+        const questions = await getQuestionsFromDb(env.DB, {});
+        const glossaryList = await listGlossaryTermsFromDb(env.DB, { limit: 2000, offset: 0 });
+        const nowIso = new Date().toISOString();
+
+        let kvPutCount = 0;
+        const availableKv = env.KV || env.CACHE_KV || env.CACHE || env.KV_STORE;
+        if (availableKv && typeof availableKv.put === "function") {
+          await Promise.all([
+            availableKv.put("questions_bundle", JSON.stringify({ updatedAt: nowIso, count: questions.length, questions })),
+            availableKv.put("glossary_bundle", JSON.stringify({ updatedAt: nowIso, count: glossaryList.items.length, items: glossaryList.items })),
+          ]);
+          kvPutCount = 2;
+        }
+
+        return jsonResponse({
+          ok: true,
+          syncedAt: nowIso,
+          questionsCount: questions.length,
+          glossaryCount: glossaryList.items.length,
+          kvBound: Boolean(availableKv && typeof availableKv.put === "function"),
+          kvPutCount,
+        });
+      } catch (err) {
+        return jsonResponse(
+          {
+            ok: false,
+            error: "KV 캐시 수동 동기화 중 오류가 발생했습니다.",
+            detail: err instanceof Error ? err.message : String(err),
+          },
+          500
+        );
+      }
+    }
+
     if (
       (url.pathname === "/api/admin/glossary/auto-config/run-now" ||
         url.pathname === "/api/admin/questions/glossary-auto-config/run-now") &&
