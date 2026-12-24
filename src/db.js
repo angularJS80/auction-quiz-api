@@ -1064,13 +1064,20 @@ export async function getQuestionsFromDb(db, options = {}) {
   await ensureQuestionsSchema(db);
 
   let sql =
-    "SELECT id, no, category, author_key, level, topic, q, options, answer, explain, study_info FROM questions";
+    "SELECT id, no, category, author_key, level, topic, q, options, answer, explain, study_info, updated_at FROM questions";
   const conditions = [];
   const bindings = [];
 
   if (category === "essential" || category === "anyone") {
     bindings.push(category);
     conditions.push(`category = ?${bindings.length}`);
+  }
+
+  const sinceParam = options.since || options.modifiedAfter || options.sinceUpdatedAt;
+  const normalizedSince = normalizeSqliteUtcDateTime(sinceParam);
+  if (normalizedSince) {
+    bindings.push(normalizedSince);
+    conditions.push(`updated_at >= ?${bindings.length}`);
   }
 
   const trimmedSearch = String(search ?? "").trim();
@@ -1178,6 +1185,7 @@ export async function getQuestionsFromDb(db, options = {}) {
       answer: Number(row.answer),
       explain: row.explain,
       studyInfo: String(row.study_info ?? ""),
+      updatedAt: row.updated_at || null,
       feedback,
       favoriteCount,
     };
@@ -1191,7 +1199,7 @@ export async function getQuestionByIdFromDb(db, id) {
 
   const row = await db
     .prepare(
-      "SELECT id, no, category, author_key, level, topic, q, options, answer, explain, study_info FROM questions WHERE id = ?1 LIMIT 1"
+      "SELECT id, no, category, author_key, level, topic, q, options, answer, explain, study_info, updated_at FROM questions WHERE id = ?1 LIMIT 1"
     )
     .bind(trimmedId)
     .first();
@@ -1220,6 +1228,7 @@ export async function getQuestionByIdFromDb(db, id) {
     answer: Number(row.answer),
     explain: row.explain,
     studyInfo: String(row.study_info ?? ""),
+    updatedAt: row.updated_at || null,
   };
 }
 
@@ -5768,7 +5777,7 @@ export async function getGlossaryTermFromDb(db, rawTerm, { incrementLookup = fal
 
 export async function listGlossaryTermsFromDb(
   db,
-  { search = "", category = "", source = "", status = "", hasDescription = null, limit = 50, offset = 0 } = {}
+  { search = "", category = "", source = "", status = "", hasDescription = null, limit = 50, offset = 0, since = null, modifiedAfter = null, sinceUpdatedAt = null } = {}
 ) {
   await ensureQuestionsSchema(db);
   const safeLimit = Math.min(200, Math.max(1, Math.trunc(Number(limit) || 50)));
@@ -5776,6 +5785,13 @@ export async function listGlossaryTermsFromDb(
 
   const conditions = [];
   const bindings = [];
+
+  const sinceParam = since || modifiedAfter || sinceUpdatedAt;
+  const normalizedSince = normalizeSqliteUtcDateTime(sinceParam);
+  if (normalizedSince) {
+    bindings.push(normalizedSince);
+    conditions.push(`updated_at >= ?${bindings.length}`);
+  }
 
   const trimmedSearch = String(search ?? "").trim();
   if (trimmedSearch) {
@@ -6176,8 +6192,28 @@ export async function extractAndRegisterGlossaryTermsFromAllQuestionsInDb(
 
   const uniqueTerms = Array.from(uniqueMap.values());
   let newlyRegisteredCount = 0;
-  if (!dryRun && uniqueTerms.length > 0) {
-    const regRes = await registerGlossaryTermNamesInDb(db, uniqueTerms, { source: "extracted" });
+  const existingNormalized = new Set();
+  if (uniqueTerms.length > 0) {
+    const LOOKUP_BATCH = 90;
+    for (let i = 0; i < uniqueTerms.length; i += LOOKUP_BATCH) {
+      const chunk = uniqueTerms.slice(i, i + LOOKUP_BATCH);
+      const placeholders = chunk.map((_, idx) => `?${idx + 1}`).join(", ");
+      const res = await db
+        .prepare(`SELECT term_normalized FROM glossary_terms WHERE term_normalized IN (${placeholders})`)
+        .bind(...chunk.map((e) => e.normalizedTerm))
+        .all();
+      for (const row of res?.results || []) {
+        if (row?.term_normalized) {
+          existingNormalized.add(String(row.term_normalized));
+        }
+      }
+    }
+  }
+
+  const newUniqueTerms = uniqueTerms.filter((item) => !existingNormalized.has(item.normalizedTerm));
+
+  if (!dryRun && newUniqueTerms.length > 0) {
+    const regRes = await registerGlossaryTermNamesInDb(db, newUniqueTerms, { source: "extracted" });
     newlyRegisteredCount = regRes.insertedCount;
   }
 
@@ -6193,11 +6229,11 @@ export async function extractAndRegisterGlossaryTermsFromAllQuestionsInDb(
     processedNos,
     totalUniqueTermsFound: uniqueTerms.length,
     newlyRegisteredCount,
-    skippedExistingCount: dryRun ? 0 : Math.max(0, uniqueTerms.length - newlyRegisteredCount),
+    skippedExistingCount: dryRun ? uniqueTerms.length - newUniqueTerms.length : Math.max(0, uniqueTerms.length - newlyRegisteredCount),
     dryRun: Boolean(dryRun),
     sinceUpdatedAt: normalizedSince,
     filters,
-    terms: uniqueTerms.map((item) => item.term),
+    terms: newUniqueTerms.map((item) => item.term),
   };
 }
 

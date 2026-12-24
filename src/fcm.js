@@ -277,6 +277,7 @@ export async function sendFcmNotificationToTokens(
         };
       }
 
+      console.log("[FCM_DEBUG] FCM HTTP error response:", res.status, rawText);
       const invalid = isUnregisteredFcmError(res.status, jsonBody);
       return {
         token,

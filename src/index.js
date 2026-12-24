@@ -1417,23 +1417,42 @@ async function lookupOrGenerateGlossaryTerm(
 let lastDailyReminderCronPollAtMs = 0;
 
 async function dispatchCommentReplyPushNotification(env, createdComment, pushCtx) {
-  if (
-    !env?.DB ||
-    !createdComment ||
-    createdComment.parentId === null ||
-    !pushCtx?.parentUserKey ||
-    pushCtx.parentUserKey === createdComment.userKey
-  ) {
+  if (!env?.DB || !createdComment) {
+    console.log("[FCM_DEBUG] isSend: false (missing env.DB or createdComment)");
+    return { skipped: true, reason: "missing_env_or_comment" };
+  }
+  if (createdComment.parentId === null) {
+    console.log("[FCM_DEBUG] isSend: false (원글 댓글 등록 - parentId 없음)");
     return { skipped: true, reason: "not_eligible_reply" };
   }
-  console.log("[FCM_DEBUG] isFcmConfigured",isFcmConfigured(env));
-  if (!isFcmConfigured(env)) {
+  if (!pushCtx?.parentUserKey) {
+    console.log("[FCM_DEBUG] isSend: false (부모 댓글의 작성자 userKey를 찾을 수 없음)");
+    return { skipped: true, reason: "no_parent_user_key" };
+  }
+  if (pushCtx.parentUserKey === createdComment.userKey) {
+    console.log("[FCM_DEBUG] isSend: false (본인 댓글에 본인이 작성한 답글 - 자가 답글 제외)", {
+      replyUserKey: createdComment.userKey,
+      parentUserKey: pushCtx.parentUserKey,
+    });
+    return { skipped: true, reason: "self_reply" };
+  }
+
+  const configured = isFcmConfigured(env);
+  console.log("[FCM_DEBUG] isFcmConfigured:", configured);
+  if (!configured) {
+    console.log("[FCM_DEBUG] isSend: false (Firebase 서비스 계정 환경변수 미설정)");
     return { skipped: true, reason: "fcm_not_configured" };
   }
 
   try {
     const target = await getCommentReplyPushTargetInDb(env.DB, pushCtx.parentUserKey);
+    console.log("[FCM_DEBUG] pushTarget:", {
+      parentUserKey: pushCtx.parentUserKey,
+      eligible: target.eligible,
+      tokensCount: target.tokens?.length ?? 0,
+    });
     if (!target.eligible || target.tokens.length === 0) {
+      console.log("[FCM_DEBUG] isSend: false (원글 작성자의 comment 알림 비활성화 또는 활성 토큰 0개)");
       return { skipped: true, reason: "opt_out_or_no_active_tokens" };
     }
 
@@ -1454,12 +1473,15 @@ async function dispatchCommentReplyPushNotification(env, createdComment, pushCtx
       androidPriority: "high",
     });
 
+    console.log("[FCM_DEBUG] isSend: true (FCM 전송 완료):", JSON.stringify(sendRes));
+
     if (sendRes.invalidTokens?.length > 0) {
       await deactivateFcmTokensInDb(env.DB, sendRes.invalidTokens).catch(() => 0);
     }
 
     return sendRes;
   } catch (err) {
+    console.log("[FCM_DEBUG] isSend: error:", err instanceof Error ? err.message : String(err));
     return {
       ok: false,
       error: err instanceof Error ? err.message : String(err),
@@ -3116,7 +3138,16 @@ export default {
 
           const authorName =
             String(body.authorName ?? body.author_name ?? auth.email ?? auth.sub ?? "").trim() || null;
-          const parentId = body.parentId ?? body.parent_id ?? null;
+          const parentId =
+            body.parentId ??
+            body.parent_id ??
+            body.parentCommentId ??
+            body.parent_comment_id ??
+            body.replyToId ??
+            body.reply_to_id ??
+            url.searchParams.get("parentId") ??
+            url.searchParams.get("parent_id") ??
+            null;
 
           const created = await addCommentToDb(env.DB, questionId, userKey, content, {
             parentId,
@@ -3129,6 +3160,12 @@ export default {
           }).catch(() => null);
 
           if (created.parentId !== null && created._pushContext) {
+            console.log("[FCM_DEBUG] reply detected, triggering push:", {
+              commentId: created.id,
+              parentId: created.parentId,
+              replyUserKey: created.userKey,
+              parentUserKey: created._pushContext.parentUserKey,
+            });
             const pushPromise = dispatchCommentReplyPushNotification(
               env,
               created,
@@ -3139,11 +3176,8 @@ export default {
             } else {
               await pushPromise;
             }
-          }else {
-            console.log("[FCM_DEBUG] isSend:", created.parentId !== null && created._pushContext);
-            console.log("[FCM_DEBUG] parentId:", created.parentId);
-            console.log("[FCM_DEBUG] _pushContext:", created._pushContext);
-
+          } else {
+            console.log("[FCM_DEBUG] isSend: false (원글 댓글 등록 - parentId 없음)");
           }
 
           return jsonResponse(
