@@ -114,6 +114,40 @@ function jsonResponse(data, status = 200) {
   });
 }
 
+export function resolveKvBinding(env) {
+  if (!env || typeof env !== "object") return { kv: null, bindingName: null };
+  const specifiedName = String(env.KV_BINDING_NAME || env.KV_NAME || "").trim();
+  if (specifiedName && env[specifiedName] && typeof env[specifiedName].put === "function") {
+    return { kv: env[specifiedName], bindingName: specifiedName };
+  }
+  const commonNames = [
+    "CACHE_KV",
+    "KV",
+    "CACHE",
+    "KV_STORE",
+    "BUNDLE_KV",
+    "DB_CACHE",
+    "QUIZ_KV",
+    "AUCTION_KV",
+  ];
+  for (const name of commonNames) {
+    if (env[name] && typeof env[name].put === "function") {
+      return { kv: env[name], bindingName: name };
+    }
+  }
+  for (const [key, val] of Object.entries(env)) {
+    if (
+      val &&
+      typeof val === "object" &&
+      typeof val.put === "function" &&
+      typeof val.get === "function"
+    ) {
+      return { kv: val, bindingName: key };
+    }
+  }
+  return { kv: null, bindingName: null };
+}
+
 function htmlResponse(html, status = 200) {
   return new Response(html, {
     status,
@@ -2083,7 +2117,7 @@ export default {
       }
     }
 
-    if (url.pathname === "/api/db/questions" && request.method === "GET") {
+    if ((url.pathname === "/api/db/questions" || url.pathname === "/api/questions") && request.method === "GET") {
       if (!env.DB) {
         return jsonResponse(
           {
@@ -2292,14 +2326,61 @@ export default {
           });
         }
 
-        const dbQuestions = await getQuestionsFromDb(env.DB, {
-          category: parsed.categoryFilter,
-          search: parsed.search,
-          topic: parsed.topic,
-          level: parsed.level,
-          authorKey: parsed.authorKey,
-          sort: parsed.sort,
-        });
+        let dbQuestions = null;
+        let cachedFromKv = false;
+        const isStandardQuery =
+          !parsed.search &&
+          !parsed.topic &&
+          !parsed.level &&
+          !parsed.authorKey &&
+          (!parsed.sort || parsed.sort === "no_asc");
+        const { kv } = resolveKvBinding(env);
+
+        if (isStandardQuery && kv) {
+          try {
+            const cachedRaw = await kv.get("questions_bundle");
+            if (cachedRaw) {
+              const parsedCache = JSON.parse(cachedRaw);
+              if (Array.isArray(parsedCache?.questions)) {
+                let list = parsedCache.questions;
+                if (parsed.categoryFilter === "essential" || parsed.categoryFilter === "anyone") {
+                  list = list.filter((q) => q.category === parsed.categoryFilter);
+                }
+                dbQuestions = list;
+                cachedFromKv = true;
+              }
+            } else if (env.DB) {
+              // KV에 아직 데이터가 없으면 최초 1회 D1에서 로드 후 자동으로 KV에 적재
+              const allQuestions = await getQuestionsFromDb(env.DB, {});
+              const nowIso = new Date().toISOString();
+              const bundle = { updatedAt: nowIso, count: allQuestions.length, questions: allQuestions };
+              const putPromise = kv.put("questions_bundle", JSON.stringify(bundle)).catch(() => null);
+              if (ctx && typeof ctx.waitUntil === "function") {
+                ctx.waitUntil(putPromise);
+              } else {
+                await putPromise;
+              }
+              let list = allQuestions;
+              if (parsed.categoryFilter === "essential" || parsed.categoryFilter === "anyone") {
+                list = list.filter((q) => q.category === parsed.categoryFilter);
+              }
+              dbQuestions = list;
+              cachedFromKv = true;
+            }
+          } catch {}
+        }
+
+        if (!dbQuestions) {
+          dbQuestions = await getQuestionsFromDb(env.DB, {
+            category: parsed.categoryFilter,
+            search: parsed.search,
+            topic: parsed.topic,
+            level: parsed.level,
+            authorKey: parsed.authorKey,
+            sort: parsed.sort,
+          });
+        }
+
         const payload = buildAdaptiveOrStandardPayload(dbQuestions);
         if (
           shouldAutoStudyInfo &&
@@ -2313,6 +2394,7 @@ export default {
           ...payload,
           ...categoryMeta,
           ...filterMeta,
+          dataSource: cachedFromKv ? "kv" : "db",
         });
       } catch (err) {
         return jsonResponse(
@@ -4318,7 +4400,10 @@ export default {
       }
     }
 
-    if (url.pathname === "/api/admin/cache/sync-kv" && request.method === "POST") {
+    if (
+      url.pathname === "/api/admin/cache/sync-kv" &&
+      (request.method === "GET" || request.method === "POST")
+    ) {
       if (!env.DB) {
         return jsonResponse({ ok: false, error: "D1 바인딩(DB)이 연결되어 있지 않습니다." }, 500);
       }
@@ -4328,7 +4413,7 @@ export default {
         const nowIso = new Date().toISOString();
 
         let kvPutCount = 0;
-        const availableKv = env.KV || env.CACHE_KV || env.CACHE || env.KV_STORE;
+        const { kv: availableKv, bindingName } = resolveKvBinding(env);
         if (availableKv && typeof availableKv.put === "function") {
           await Promise.all([
             availableKv.put("questions_bundle", JSON.stringify({ updatedAt: nowIso, count: questions.length, questions })),
@@ -4339,10 +4424,15 @@ export default {
 
         return jsonResponse({
           ok: true,
+          message:
+            kvPutCount > 0
+              ? "KV 캐시 적재가 성공적으로 완료되었습니다."
+              : "KV 바인딩(CACHE_KV 또는 KV)을 찾지 못해 적재되지 않았습니다. Cloudflare 설정을 확인해주세요.",
           syncedAt: nowIso,
           questionsCount: questions.length,
           glossaryCount: glossaryList.items.length,
           kvBound: Boolean(availableKv && typeof availableKv.put === "function"),
+          bindingName: bindingName || null,
           kvPutCount,
         });
       } catch (err) {
