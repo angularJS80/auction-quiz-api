@@ -382,3 +382,77 @@ export async function resolveRequestAuth(request, env) {
     authType: "none",
   };
 }
+
+const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+/**
+ * Deletes a Supabase Auth user via Admin API (`SUPABASE_SERVICE_ROLE_KEY`).
+ * When `onlyAnonymous` is true (used by merge-guest), verifies via GET first
+ * that the target user is genuinely anonymous and has no email attached.
+ */
+export async function deleteSupabaseAuthUser(
+  userId,
+  env,
+  { onlyAnonymous = true } = {}
+) {
+  const trimmedId = String(userId ?? "").trim();
+  if (!UUID_REGEX.test(trimmedId)) {
+    return { deleted: false, reason: "NOT_UUID" };
+  }
+  if (isAdminSub(trimmedId, env)) {
+    return { deleted: false, reason: "FORBIDDEN_ADMIN_TARGET" };
+  }
+
+  const supabaseUrl = String(env?.SUPABASE_URL ?? "").trim().replace(/\/+$/, "");
+  const serviceRoleKey = String(env?.SUPABASE_SERVICE_ROLE_KEY ?? "").trim();
+  if (!supabaseUrl || !serviceRoleKey) {
+    return { deleted: false, reason: "SERVICE_ROLE_KEY_NOT_CONFIGURED" };
+  }
+
+  const adminHeaders = {
+    apikey: serviceRoleKey,
+    Authorization: `Bearer ${serviceRoleKey}`,
+  };
+  const targetUrl = `${supabaseUrl}/auth/v1/admin/users/${encodeURIComponent(trimmedId)}`;
+
+  try {
+    if (onlyAnonymous) {
+      const lookupRes = await fetch(targetUrl, {
+        method: "GET",
+        headers: adminHeaders,
+      });
+      if (lookupRes.status === 404) {
+        return { deleted: false, reason: "USER_NOT_FOUND" };
+      }
+      if (!lookupRes.ok) {
+        return { deleted: false, reason: "LOOKUP_FAILED", status: lookupRes.status };
+      }
+      const data = await lookupRes.json().catch(() => null);
+      const targetUser = data?.user && typeof data.user === "object" ? data.user : data;
+      const appMeta =
+        targetUser?.app_metadata && typeof targetUser.app_metadata === "object"
+          ? targetUser.app_metadata
+          : {};
+      const isAnon = targetUser?.is_anonymous === true || appMeta.provider === "anonymous";
+      const hasEmail = Boolean(targetUser?.email && String(targetUser.email).trim());
+      if (!isAnon || hasEmail) {
+        return { deleted: false, reason: "NOT_ANONYMOUS_ACCOUNT" };
+      }
+    }
+
+    const delRes = await fetch(targetUrl, {
+      method: "DELETE",
+      headers: adminHeaders,
+    });
+    if (delRes.status === 404) {
+      return { deleted: false, reason: "USER_NOT_FOUND" };
+    }
+    if (!delRes.ok) {
+      return { deleted: false, reason: "DELETE_FAILED", status: delRes.status };
+    }
+    return { deleted: true, reason: null };
+  } catch {
+    return { deleted: false, reason: "NETWORK_ERROR" };
+  }
+}
+

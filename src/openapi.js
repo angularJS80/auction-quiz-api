@@ -4,9 +4,19 @@
  * so both `/openapi.json` and `/docs` stay in sync for frontend developers.
  */
 
-export const API_VERSION = "1.49.0";
+export const API_VERSION = "1.50.0";
 
 export const API_CHANGELOG = [
+  {
+    version: "1.50.0",
+    date: "2026-12-24",
+    summary: "POST /api/account/merge-guest 완료 시 이전 Supabase 익명 계정(auth.users) 자동 삭제 연동 및 관리자 제거 API deleteAuthUser 옵션 추가",
+    changes: [
+      "SUPABASE_SERVICE_ROLE_KEY(Cloudflare Workers 시크릿) 설정 시, POST /api/account/merge-guest D1 병합 완료 후 Supabase Admin API로 이전 익명 계정을 자동 삭제(GET 검증을 통해 is_anonymous === true이고 이메일 없는 비관리자 UUID만 삭제)",
+      "POST /api/account/merge-guest 응답에 supabaseAccountDeleted 및 미삭제 사유(supabaseDeleteReason) 필드 추가 (시크릿 미설정·삭제 실패 시에도 D1 병합 결과는 정상 200 반환)",
+      "관리자 사용자 제거 API(POST /api/admin/users/delete, DELETE /api/admin/users/{userKey})에 선택 옵션 deleteAuthUser=true 지원 추가",
+    ],
+  },
   {
     version: "1.49.0",
     date: "2026-12-24",
@@ -2575,7 +2585,7 @@ export function getOpenApiSpec(serverOrigin = "") {
           operationId: "mergeGuestAccount",
           summary: "익명/게스트 기록을 정식 로그인 계정으로 병합",
           description:
-            "익명(또는 비인증 `userKey`) 사용자가 나중에 Google/카카오/이메일 등 **정식 계정**으로 전환할 때 호출합니다. 반드시 비익명 정식 Supabase JWT(`Authorization: Bearer <JWT>`)로 호출해야 하며, 익명 JWT(`is_anonymous: true`)로 호출 시 `403`을 반환합니다.\n\n이관 대상 테이블: `submissions`, `favorites`, `question_reactions`, `question_comments`(작성자명 포함), `user_ranks`(점수·풀이수·연속일 합산/최댓값), `user_daily_progress`, `user_notification_settings`, `user_fcm_tokens`. 정식 계정에 아직 닉네임이 없으면 익명 계정의 닉네임을 승계합니다.\n\n보안상 이미 정식(비익명) 계정이거나 이메일이 연결된 계정, 또는 관리자 계정(`ADMIN_USER_IDS`)은 병합 원본(`fromUserKey`)으로 지정할 수 없습니다(`403`).",
+            "익명(또는 비인증 `userKey`) 사용자가 나중에 Google/카카오/이메일 등 **정식 계정**으로 전환할 때 호출합니다. 반드시 비익명 정식 Supabase JWT(`Authorization: Bearer <JWT>`)로 호출해야 하며, 익명 JWT(`is_anonymous: true`)로 호출 시 `403`을 반환합니다.\n\n이관 대상 테이블: `submissions`, `favorites`, `question_reactions`, `question_comments`(작성자명 포함), `user_ranks`(점수·풀이수·연속일 합산/최댓값), `user_daily_progress`, `user_notification_settings`, `user_fcm_tokens`. 정식 계정에 아직 닉네임이 없으면 익명 계정의 닉네임을 승계합니다.\n\nWorkers 시크릿 `SUPABASE_SERVICE_ROLE_KEY`가 설정되어 있으면 D1 병합 직후 Supabase Admin API로 `fromUserKey`의 이전 익명 Auth 계정을 자동 삭제합니다(삭제 전 `GET /auth/v1/admin/users/{id}`로 `is_anonymous === true`, 이메일 없음, 비관리자 UUID 여부를 반드시 검증). 시크릿 미설정 또는 Auth 삭제 실패 시에도 D1 병합 결과는 정상 반환되며 `supabaseAccountDeleted`, `supabaseDeleteReason`으로 결과를 알립니다.\n\n보안상 이미 정식(비익명) 계정이거나 이메일이 연결된 계정, 또는 관리자 계정(`ADMIN_USER_IDS`)은 병합 원본(`fromUserKey`)으로 지정할 수 없습니다(`403`).",
           requestBody: {
             required: true,
             content: {
@@ -2620,6 +2630,7 @@ export function getOpenApiSpec(serverOrigin = "") {
                       isAnonymous: false,
                       totalPoints: 420,
                     },
+                    supabaseAccountDeleted: true,
                   },
                 },
               },
@@ -5004,7 +5015,7 @@ export function getOpenApiSpec(serverOrigin = "") {
           operationId: "deleteUserByAdminPost",
           summary: "특정 사용자 완전 제거 (D1 프로필·닉네임·활동·알림 전체 삭제)",
           description:
-            "관리자 권한으로 지정한 사용자의 모든 D1 데이터(`submissions`, `user_ranks`, `user_daily_progress`, `favorites`, `question_reactions`, `question_comments`, `user_profiles`, `user_notification_settings`, `user_fcm_tokens`, `fcm_reminder_logs`)를 완전히 제거합니다. `reset-activity`(활동만 초기화, 닉네임·알림 유지)와 달리 **프로필과 닉네임 점유까지 해제**됩니다. 관리자 본인 또는 관리자 계정(`ADMIN_USER_IDS`)은 제거할 수 없습니다(`403`).\n\n동일 기능을 `DELETE /api/admin/users/{userKey}` 또는 `DELETE /api/admin/users?userKey=...`로도 호출할 수 있습니다. (Supabase Auth 계정 자체는 대시보드에서 별도 삭제)",
+            "관리자 권한으로 지정한 사용자의 모든 D1 데이터(`submissions`, `user_ranks`, `user_daily_progress`, `favorites`, `question_reactions`, `question_comments`, `user_profiles`, `user_notification_settings`, `user_fcm_tokens`, `fcm_reminder_logs`)를 완전히 제거합니다. `reset-activity`(활동만 초기화, 닉네임·알림 유지)와 달리 **프로필과 닉네임 점유까지 해제**됩니다. 관리자 본인 또는 관리자 계정(`ADMIN_USER_IDS`)은 제거할 수 없습니다(`403`).\n\n`deleteAuthUser: true`(또는 `?deleteAuthUser=true`)와 Workers 시크릿 `SUPABASE_SERVICE_ROLE_KEY`가 함께 설정되면 Supabase Auth 계정도 함께 삭제합니다.\n\n동일 기능을 `DELETE /api/admin/users/{userKey}` 또는 `DELETE /api/admin/users?userKey=...`로도 호출할 수 있습니다.",
           requestBody: {
             required: true,
             content: {
@@ -5014,6 +5025,7 @@ export function getOpenApiSpec(serverOrigin = "") {
                   required: ["userKey"],
                   properties: {
                     userKey: { type: "string", description: "제거할 사용자의 식별자 (별칭: user_key)", example: "web-user-1024" },
+                    deleteAuthUser: { type: "boolean", default: false, description: "true 전달 시 SUPABASE_SERVICE_ROLE_KEY를 사용해 Supabase Auth 계정도 함께 삭제" },
                   },
                 },
               },
@@ -5042,7 +5054,7 @@ export function getOpenApiSpec(serverOrigin = "") {
                       fcm_reminder_logs: 0,
                     },
                     supabaseAccountDeleted: false,
-                    message: "사용자의 프로필·닉네임·랭킹·풀이 이력·알림 정보가 모두 제거되었습니다. (Supabase Auth 계정 자체 삭제는 대시보드에서 별도 진행)",
+                    message: "사용자의 프로필·닉네임·랭킹·풀이 이력·알림 정보가 모두 제거되었습니다. (Supabase Auth 계정 자체 삭제는 deleteAuthUser=true 및 SUPABASE_SERVICE_ROLE_KEY 설정 시 함께 수행)",
                   },
                 },
               },
@@ -5060,7 +5072,7 @@ export function getOpenApiSpec(serverOrigin = "") {
           operationId: "deleteUserByAdmin",
           summary: "특정 사용자 완전 제거 (경로 파라미터)",
           description:
-            "`POST /api/admin/users/delete`와 동일한 사용자 완전 제거 API입니다. 경로 파라미터로 `userKey`를 전달합니다.",
+            "`POST /api/admin/users/delete`와 동일한 사용자 완전 제거 API입니다. 경로 파라미터로 `userKey`를 전달하며, `?deleteAuthUser=true` 옵션으로 Supabase Auth 계정도 함께 삭제할 수 있습니다.",
           parameters: [
             {
               name: "userKey",
@@ -5068,6 +5080,13 @@ export function getOpenApiSpec(serverOrigin = "") {
               required: true,
               description: "제거할 사용자의 식별자 (URL 인코딩)",
               schema: { type: "string", example: "web-user-1024" },
+            },
+            {
+              name: "deleteAuthUser",
+              in: "query",
+              required: false,
+              description: "true 전달 시 SUPABASE_SERVICE_ROLE_KEY를 사용해 Supabase Auth 계정도 함께 삭제",
+              schema: { type: "boolean", default: false },
             },
           ],
           responses: {

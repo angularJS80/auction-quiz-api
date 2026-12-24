@@ -1,7 +1,7 @@
 import { GoogleGenAI } from "@google/genai";
 import { API_VERSION, getOpenApiSpec } from "./openapi.js";
 import { renderDocsHtml } from "./docsPage.js";
-import { isAdminSub, resolveRequestAuth } from "./auth.js";
+import { deleteSupabaseAuthUser, isAdminSub, resolveRequestAuth } from "./auth.js";
 import {
   DEFAULT_AI_MODEL,
   deleteQuestionFromDb,
@@ -2585,9 +2585,14 @@ export default {
           email: auth.email ?? null,
           provider: auth.provider ?? null,
         });
+        const authCleanup = await deleteSupabaseAuthUser(fromUserKey, env, {
+          onlyAnonymous: true,
+        });
         return jsonResponse({
           ok: true,
           ...merged,
+          supabaseAccountDeleted: authCleanup.deleted,
+          ...(authCleanup.reason ? { supabaseDeleteReason: authCleanup.reason } : {}),
         });
       } catch (err) {
         const status =
@@ -2768,16 +2773,35 @@ export default {
           );
         }
 
+        const deleteAuthUserRaw =
+          body.deleteAuthUser ??
+          body.delete_auth_user ??
+          url.searchParams.get("deleteAuthUser") ??
+          url.searchParams.get("delete_auth_user") ??
+          false;
+        const shouldDeleteAuthUser =
+          deleteAuthUserRaw === true ||
+          String(deleteAuthUserRaw).trim().toLowerCase() === "true" ||
+          String(deleteAuthUserRaw).trim() === "1";
+
         const result = await deleteUserInDb(env.DB, userKey);
+        const authCleanup = shouldDeleteAuthUser
+          ? await deleteSupabaseAuthUser(userKey, env, { onlyAnonymous: false })
+          : { deleted: false, reason: "NOT_REQUESTED" };
+
         return jsonResponse({
           ok: true,
           deleted: true,
           userKey: result.userKey,
           deletedCount: result.deletedCount,
           deletedByTable: result.deletedByTable,
-          supabaseAccountDeleted: false,
-          message:
-            "사용자의 프로필·닉네임·랭킹·풀이 이력·알림 정보가 모두 제거되었습니다. (Supabase Auth 계정 자체 삭제는 대시보드에서 별도 진행)",
+          supabaseAccountDeleted: authCleanup.deleted,
+          ...(shouldDeleteAuthUser && authCleanup.reason
+            ? { supabaseDeleteReason: authCleanup.reason }
+            : {}),
+          message: authCleanup.deleted
+            ? "사용자의 D1 데이터와 Supabase Auth 계정이 모두 제거되었습니다."
+            : "사용자의 프로필·닉네임·랭킹·풀이 이력·알림 정보가 모두 제거되었습니다. (Supabase Auth 계정 자체 삭제는 deleteAuthUser=true 및 SUPABASE_SERVICE_ROLE_KEY 설정 시 함께 수행)",
         });
       } catch (err) {
         const status =
