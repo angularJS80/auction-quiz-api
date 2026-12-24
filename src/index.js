@@ -1,7 +1,7 @@
 import { GoogleGenAI } from "@google/genai";
 import { API_VERSION, getOpenApiSpec } from "./openapi.js";
 import { renderDocsHtml } from "./docsPage.js";
-import { resolveRequestAuth } from "./auth.js";
+import { isAdminSub, resolveRequestAuth } from "./auth.js";
 import {
   DEFAULT_AI_MODEL,
   deleteQuestionFromDb,
@@ -72,10 +72,12 @@ import {
   getUserSelectionsForDayFromDb,
   incrementGlossaryLookupCountInDb,
   listGlossaryTermsFromDb,
+  mergeGuestUserDataInDb,
   recordCommentRankPointsInDb,
   recordGlossaryAutoRunResultInDb,
   recordRankActivityInDb,
   registerGlossaryTermNamesInDb,
+  deleteUserInDb,
   resetUserActivityInDb,
   resetUserSubmissionsInDb,
   selectQuestionsForRankTier,
@@ -2301,6 +2303,7 @@ export default {
           {
             ok: false,
             authenticated: false,
+            isAnonymous: false,
             isAdmin: false,
             error: auth.error,
           },
@@ -2310,23 +2313,29 @@ export default {
 
       let profileState = null;
       const targetUserKey = auth.sub || auth.userKey;
+      const resolvedAuthProvider = auth.isAnonymous
+        ? auth.provider || "anonymous"
+        : auth.provider ?? null;
       if (auth.authenticated && targetUserKey && env.DB) {
         profileState = await syncUserProfileAndResolveNicknameInDb(env.DB, {
           userKey: targetUserKey,
           email: auth.email ?? null,
-          provider: auth.provider ?? null,
+          provider: resolvedAuthProvider,
           socialNicknameCandidate: auth.socialNicknameCandidate ?? null,
           isAdmin: auth.isAdmin,
         }).catch(() => null);
       }
 
+      const finalProvider =
+        profileState?.provider ?? resolvedAuthProvider ?? (auth.isAnonymous ? "anonymous" : null);
       return jsonResponse({
         ok: true,
         authenticated: auth.authenticated,
+        isAnonymous: Boolean(auth.isAnonymous),
         sub: auth.sub ?? null,
         userKey: auth.userKey ?? null,
         email: auth.email ?? null,
-        provider: profileState?.provider ?? auth.provider ?? null,
+        provider: finalProvider,
         nickname: profileState?.nickname ?? null,
         displayName: profileState?.nickname ?? null,
         needsNickname: auth.authenticated ? (profileState ? profileState.needsNickname : false) : false,
@@ -2402,7 +2411,7 @@ export default {
         const profile = await syncUserProfileAndResolveNicknameInDb(env.DB, {
           userKey: targetUserKey,
           email: auth.email ?? null,
-          provider: auth.provider ?? null,
+          provider: auth.isAnonymous ? auth.provider || "anonymous" : auth.provider ?? null,
           socialNicknameCandidate: auth.socialNicknameCandidate ?? null,
           isAdmin: auth.isAdmin,
         });
@@ -2411,6 +2420,8 @@ export default {
           ...profile,
           sub: auth.sub ?? null,
           email: auth.email ?? profile?.email ?? null,
+          provider: profile?.provider ?? (auth.isAnonymous ? "anonymous" : auth.provider ?? null),
+          isAnonymous: Boolean(auth.isAnonymous),
           isAdmin: auth.isAdmin,
         });
       } catch (err) {
@@ -2476,6 +2487,119 @@ export default {
           {
             ok: false,
             error: status !== 500 ? err.message : "닉네임 저장 중 오류가 발생했습니다.",
+            ...(err && typeof err === "object" && err.code ? { code: err.code } : {}),
+            ...(status === 500
+              ? { detail: err instanceof Error ? err.message : String(err) }
+              : {}),
+          },
+          status
+        );
+      }
+    }
+
+    if (url.pathname === "/api/account/merge-guest" && request.method === "POST") {
+      if (!env.DB) {
+        return jsonResponse(
+          { ok: false, error: "D1 바인딩(DB)이 연결되어 있지 않습니다." },
+          500
+        );
+      }
+
+      const auth = await resolveRequestAuth(request, env);
+      if (!auth.authenticated || !auth.sub) {
+        return jsonResponse(
+          {
+            ok: false,
+            error:
+              auth.error ||
+              "정식 계정 로그인(Authorization: Bearer <Supabase JWT>)이 필요합니다.",
+          },
+          401
+        );
+      }
+      if (auth.isAnonymous) {
+        return jsonResponse(
+          {
+            ok: false,
+            error: "익명 세션에서는 기록 병합을 실행할 수 없습니다. 정식 계정으로 로그인한 뒤 다시 시도해 주세요.",
+            code: "ANONYMOUS_NOT_ALLOWED",
+          },
+          403
+        );
+      }
+
+      let body = null;
+      try {
+        body = await request.json();
+      } catch {
+        return jsonResponse(
+          { ok: false, error: "유효한 JSON 요청 본문이 필요합니다." },
+          400
+        );
+      }
+      if (!body || typeof body !== "object" || Array.isArray(body)) {
+        return jsonResponse(
+          { ok: false, error: "JSON 객체 형식의 요청 본문이 필요합니다." },
+          400
+        );
+      }
+
+      const rawFromUserKey =
+        body.fromUserKey ??
+        body.from_user_key ??
+        body.guestUserKey ??
+        body.guest_user_key ??
+        body.previousUserKey ??
+        body.previous_user_key ??
+        "";
+      const fromUserKey = String(rawFromUserKey).trim();
+      if (!fromUserKey || fromUserKey.length > 200) {
+        return jsonResponse(
+          {
+            ok: false,
+            error: "병합할 이전 익명/게스트 사용자 키(fromUserKey)가 필요합니다.",
+          },
+          400
+        );
+      }
+      if (fromUserKey === auth.sub) {
+        return jsonResponse(
+          { ok: false, error: "현재 로그인 계정과 동일한 키는 병합할 수 없습니다." },
+          400
+        );
+      }
+      if (isAdminSub(fromUserKey, env)) {
+        return jsonResponse(
+          {
+            ok: false,
+            error: "관리자 계정은 게스트 기록 병합 대상이 될 수 없습니다.",
+            code: "FORBIDDEN_MERGE_TARGET",
+          },
+          403
+        );
+      }
+
+      try {
+        const merged = await mergeGuestUserDataInDb(env.DB, {
+          fromUserKey,
+          toUserKey: auth.sub,
+          email: auth.email ?? null,
+          provider: auth.provider ?? null,
+        });
+        return jsonResponse({
+          ok: true,
+          ...merged,
+        });
+      } catch (err) {
+        const status =
+          err && typeof err === "object" && typeof err.status === "number" ? err.status : 500;
+        return jsonResponse(
+          {
+            ok: false,
+            error:
+              status !== 500
+                ? err.message
+                : "게스트 기록 병합 처리 중 오류가 발생했습니다.",
             ...(err && typeof err === "object" && err.code ? { code: err.code } : {}),
             ...(status === 500
               ? { detail: err instanceof Error ? err.message : String(err) }
@@ -2579,6 +2703,102 @@ export default {
               ? "요청 본문이 올바른 JSON 형식이 아닙니다."
               : "사용자 활동 초기화 중 오류가 발생했습니다.",
             detail: err instanceof Error ? err.message : String(err),
+          },
+          status
+        );
+      }
+    }
+
+    const deleteUserMatch = url.pathname.match(/^\/api\/admin\/users\/([^/]+)$/);
+    const isDeleteUserRequest =
+      (url.pathname === "/api/admin/users/delete" && request.method === "POST") ||
+      (url.pathname === "/api/admin/users" && request.method === "DELETE") ||
+      Boolean(
+        deleteUserMatch &&
+          deleteUserMatch[1] !== "reset-activity" &&
+          deleteUserMatch[1] !== "delete" &&
+          request.method === "DELETE"
+      );
+    if (isDeleteUserRequest) {
+      try {
+        let body = {};
+        const rawText = await request.text();
+        if (rawText.trim()) {
+          body = JSON.parse(rawText);
+          if (!body || typeof body !== "object" || Array.isArray(body)) {
+            return jsonResponse(
+              { ok: false, error: "JSON 객체 형식의 요청 본문이 필요합니다." },
+              400
+            );
+          }
+        }
+        let pathUserKey = "";
+        if (deleteUserMatch && deleteUserMatch[1] !== "delete") {
+          try {
+            pathUserKey = decodeURIComponent(deleteUserMatch[1]).trim();
+          } catch {
+            return jsonResponse(
+              { ok: false, error: "유효하지 않은 userKey 경로 인코딩입니다." },
+              400
+            );
+          }
+        }
+        const queryUserKey = String(
+          url.searchParams.get("userKey") ?? url.searchParams.get("user_key") ?? ""
+        ).trim();
+        const userKey = String(
+          body.userKey || body.user_key || pathUserKey || queryUserKey || ""
+        ).trim();
+        if (!userKey || userKey.length > 200) {
+          return jsonResponse(
+            { ok: false, error: "제거할 사용자의 userKey가 필요합니다." },
+            400
+          );
+        }
+        if (
+          (adminAuth?.sub && userKey === adminAuth.sub) ||
+          isAdminSub(userKey, env)
+        ) {
+          return jsonResponse(
+            {
+              ok: false,
+              error: "관리자 본인 또는 관리자 계정은 제거할 수 없습니다.",
+              code: "FORBIDDEN_DELETE_TARGET",
+            },
+            403
+          );
+        }
+
+        const result = await deleteUserInDb(env.DB, userKey);
+        return jsonResponse({
+          ok: true,
+          deleted: true,
+          userKey: result.userKey,
+          deletedCount: result.deletedCount,
+          deletedByTable: result.deletedByTable,
+          supabaseAccountDeleted: false,
+          message:
+            "사용자의 프로필·닉네임·랭킹·풀이 이력·알림 정보가 모두 제거되었습니다. (Supabase Auth 계정 자체 삭제는 대시보드에서 별도 진행)",
+        });
+      } catch (err) {
+        const status =
+          err instanceof SyntaxError
+            ? 400
+            : err && typeof err === "object" && typeof err.status === "number"
+              ? err.status
+              : 500;
+        return jsonResponse(
+          {
+            ok: false,
+            error:
+              err instanceof SyntaxError
+                ? "요청 본문이 올바른 JSON 형식이 아닙니다."
+                : status !== 500
+                  ? err.message
+                  : "사용자 제거 중 오류가 발생했습니다.",
+            ...(status === 500
+              ? { detail: err instanceof Error ? err.message : String(err) }
+              : {}),
           },
           status
         );
@@ -6205,13 +6425,21 @@ export default {
           .bind(userKey, questionId, selectedOption, isCorrect, source, parsedQuizDay)
           .run();
 
-        const displayName =
-          String(body.displayName ?? body.display_name ?? auth.email ?? "").trim() || null;
+        const rawFallbackNickname = String(body.nickname ?? body.nickName ?? "")
+          .trim()
+          .replace(/\s+/g, " ")
+          .slice(0, 20);
+        const explicitDisplayName = String(
+          body.displayName ?? body.display_name ?? auth.email ?? ""
+        ).trim();
+        const useFallbackNickname = !auth.authenticated && !explicitDisplayName && Boolean(rawFallbackNickname);
+        const displayName = explicitDisplayName || (useFallbackNickname ? rawFallbackNickname : null);
         const rank = await recordRankActivityInDb(env.DB, {
           userKey,
           answeredCount: 1,
           correctCount: isCorrect,
           displayName,
+          fallbackDisplayNameOnlyIfEmpty: useFallbackNickname,
         }).catch(() => null);
 
         return jsonResponse({
@@ -6534,13 +6762,21 @@ export default {
           quizDay: parsedQuizDay,
         });
 
-        const displayName =
-          String(body.displayName ?? body.display_name ?? auth.email ?? "").trim() || null;
+        const rawFallbackNickname = String(body.nickname ?? body.nickName ?? "")
+          .trim()
+          .replace(/\s+/g, " ")
+          .slice(0, 20);
+        const explicitDisplayName = String(
+          body.displayName ?? body.display_name ?? auth.email ?? ""
+        ).trim();
+        const useFallbackNickname = !auth.authenticated && !explicitDisplayName && Boolean(rawFallbackNickname);
+        const displayName = explicitDisplayName || (useFallbackNickname ? rawFallbackNickname : null);
         const rank = await recordRankActivityInDb(env.DB, {
           userKey,
           answeredCount: gradeResult.answeredCount,
           correctCount: gradeResult.correctCount,
           displayName,
+          fallbackDisplayNameOnlyIfEmpty: useFallbackNickname,
         }).catch(() => null);
 
         return jsonResponse({

@@ -3621,6 +3621,47 @@ export async function resetUserActivityInDb(db, userKey) {
   };
 }
 
+export async function deleteUserInDb(db, userKey) {
+  await ensureQuestionsSchema(db);
+  const trimmedUser = String(userKey ?? "").trim();
+  if (!trimmedUser) {
+    const err = new Error("userKey가 필요합니다.");
+    err.status = 400;
+    throw err;
+  }
+
+  const tables = [
+    ["submissions", "DELETE FROM submissions WHERE user_key = ?1"],
+    ["user_ranks", "DELETE FROM user_ranks WHERE user_key = ?1"],
+    ["user_daily_progress", "DELETE FROM user_daily_progress WHERE user_key = ?1"],
+    ["favorites", "DELETE FROM favorites WHERE user_key = ?1"],
+    ["question_reactions", "DELETE FROM question_reactions WHERE user_key = ?1"],
+    ["question_comments", "DELETE FROM question_comments WHERE user_key = ?1"],
+    ["user_profiles", "DELETE FROM user_profiles WHERE user_key = ?1"],
+    ["user_notification_settings", "DELETE FROM user_notification_settings WHERE user_key = ?1"],
+    ["user_fcm_tokens", "DELETE FROM user_fcm_tokens WHERE user_key = ?1"],
+    ["fcm_reminder_logs", "DELETE FROM fcm_reminder_logs WHERE user_key = ?1"],
+  ];
+
+  const results = await db.batch(
+    tables.map(([, sql]) => db.prepare(sql).bind(trimmedUser))
+  );
+
+  const deletedByTable = {};
+  let deletedCount = 0;
+  tables.forEach(([tableName], index) => {
+    const changes = Number(results[index]?.meta?.changes ?? 0);
+    deletedByTable[tableName] = changes;
+    deletedCount += changes;
+  });
+
+  return {
+    userKey: trimmedUser,
+    deletedCount,
+    deletedByTable,
+  };
+}
+
 export function selectQuestionsForRankTier(
   allItems,
   {
@@ -4148,6 +4189,7 @@ export async function syncUserProfileAndResolveNicknameInDb(
         }
 
         const saved = await getUserProfileFromDb(db, trimmedUser);
+        const isAnon = (cleanProvider || saved?.provider) === "anonymous";
         return {
           userKey: trimmedUser,
           nickname: saved?.nickname || check.nickname,
@@ -4155,7 +4197,9 @@ export async function syncUserProfileAndResolveNicknameInDb(
           nicknameStatus: "AUTO_ASSIGNED",
           autoAssignedNickname: true,
           suggestedNickname: check.nickname,
-          nicknameMessage: "소셜 계정의 기본 닉네임이 중복되지 않아 자동으로 설정되었습니다.",
+          nicknameMessage: isAnon
+            ? "선택한 닉네임이 중복되지 않아 자동으로 설정되었습니다."
+            : "소셜 계정의 기본 닉네임이 중복되지 않아 자동으로 설정되었습니다.",
           email: cleanEmail || saved?.email || null,
           provider: cleanProvider || saved?.provider || null,
           createdAt: saved?.createdAt || null,
@@ -4171,6 +4215,7 @@ export async function syncUserProfileAndResolveNicknameInDb(
     }
 
     const latest = await getUserProfileFromDb(db, trimmedUser);
+    const isAnon = (cleanProvider || latest?.provider) === "anonymous";
     return {
       userKey: trimmedUser,
       nickname: null,
@@ -4179,8 +4224,12 @@ export async function syncUserProfileAndResolveNicknameInDb(
       autoAssignedNickname: false,
       suggestedNickname: candidate,
       nicknameMessage: check.valid
-        ? `소셜 계정의 기본 닉네임('${check.nickname}')이 이미 사용 중입니다. 새 닉네임을 입력해 주세요.`
-        : `소셜 계정의 기본 닉네임('${candidate}')을 사용할 수 없습니다(${check.message}). 새 닉네임을 입력해 주세요.`,
+        ? isAnon
+          ? `입력한 닉네임('${check.nickname}')이 이미 사용 중입니다. 새 닉네임을 입력해 주세요.`
+          : `소셜 계정의 기본 닉네임('${check.nickname}')이 이미 사용 중입니다. 새 닉네임을 입력해 주세요.`
+        : isAnon
+          ? `입력한 닉네임('${candidate}')을 사용할 수 없습니다(${check.message}). 새 닉네임을 입력해 주세요.`
+          : `소셜 계정의 기본 닉네임('${candidate}')을 사용할 수 없습니다(${check.message}). 새 닉네임을 입력해 주세요.`,
       email: cleanEmail || latest?.email || null,
       provider: cleanProvider || latest?.provider || null,
       createdAt: latest?.createdAt || null,
@@ -4357,7 +4406,14 @@ async function computeRankPosition(db, totalPoints, updatedAt) {
 
 export async function recordRankActivityInDb(
   db,
-  { userKey, answeredCount = 0, correctCount = 0, displayName = null, nowMs = Date.now() }
+  {
+    userKey,
+    answeredCount = 0,
+    correctCount = 0,
+    displayName = null,
+    fallbackDisplayNameOnlyIfEmpty = false,
+    nowMs = Date.now(),
+  }
 ) {
   await ensureQuestionsSchema(db);
   const trimmedUser = String(userKey ?? "").trim();
@@ -4448,7 +4504,12 @@ export async function recordRankActivityInDb(
   const nextDailyBonus = prevDailyBonus + bonusPoints;
   const nextTotalAnswered = prevTotalAnswered + safeAnswered;
   const nextTotalCorrect = prevTotalCorrect + safeCorrect;
-  const nextDisplayName = profileNickname || cleanDisplayName || existingRank?.display_name || null;
+  const existingDisplayName = existingRank?.display_name ? String(existingRank.display_name).trim() : null;
+  const nextDisplayName =
+    profileNickname ||
+    (fallbackDisplayNameOnlyIfEmpty
+      ? existingDisplayName || cleanDisplayName || null
+      : cleanDisplayName || existingDisplayName || null);
   const currentTier = resolveRankTier(nextTotalPoints);
   const promoted = currentTier.minPoints > previousTier.minPoints;
 
@@ -4564,7 +4625,7 @@ export async function getUserRankFromDb(db, userKey, nowMs = Date.now()) {
       .first(),
     db.prepare("SELECT COUNT(*) AS cnt FROM user_ranks").first(),
     db
-      .prepare("SELECT nickname FROM user_profiles WHERE user_key = ?1 LIMIT 1")
+      .prepare("SELECT nickname, provider FROM user_profiles WHERE user_key = ?1 LIMIT 1")
       .bind(trimmedUser)
       .first(),
   ]);
@@ -4588,6 +4649,7 @@ export async function getUserRankFromDb(db, userKey, nowMs = Date.now()) {
   }
 
   const profileNickname = profileRow?.nickname ? String(profileRow.nickname).trim() : null;
+  const profileProvider = profileRow?.provider ? String(profileRow.provider).trim() : null;
 
   return {
     position,
@@ -4595,6 +4657,8 @@ export async function getUserRankFromDb(db, userKey, nowMs = Date.now()) {
     userKey: trimmedUser,
     nickname: profileNickname,
     displayName: profileNickname || maskDisplayName(row?.display_name, trimmedUser),
+    provider: profileProvider,
+    isAnonymous: profileProvider === "anonymous",
     totalPoints,
     tier: resolveRankTier(totalPoints),
     currentStreak,
@@ -4751,7 +4815,7 @@ export async function getRankLeaderboardFromDb(db, { limit = 20, currentUserKey 
       .prepare(
         `SELECT ur.user_key, ur.display_name, ur.total_points, ur.current_streak, ur.longest_streak,
                 ur.total_answered, ur.total_correct, ur.last_goal_date, ur.last_active_date, ur.updated_at,
-                up.nickname AS profile_nickname
+                up.nickname AS profile_nickname, up.provider AS profile_provider
          FROM user_ranks ur
          LEFT JOIN user_profiles up ON up.user_key = ur.user_key
          ORDER BY ur.total_points DESC, ur.updated_at ASC
@@ -4769,11 +4833,14 @@ export async function getRankLeaderboardFromDb(db, { limit = 20, currentUserKey 
     const totalCorrect = Number(row.total_correct ?? 0);
     const accuracyRate = totalAnswered > 0 ? roundOneDecimal((totalCorrect / totalAnswered) * 100) : 0;
     const profileNickname = row.profile_nickname ? String(row.profile_nickname).trim() : null;
+    const profileProvider = row.profile_provider ? String(row.profile_provider).trim() : null;
     return {
       position: idx + 1,
       userKey: row.user_key,
       nickname: profileNickname,
       displayName: profileNickname || maskDisplayName(row.display_name, row.user_key),
+      provider: profileProvider,
+      isAnonymous: profileProvider === "anonymous",
       totalPoints,
       tier: resolveRankTier(totalPoints),
       currentStreak: computeEffectiveStreak(
@@ -4801,6 +4868,278 @@ export async function getRankLeaderboardFromDb(db, { limit = 20, currentUserKey 
     myRank,
     rules: RANK_RULES,
     tiers: RANK_TIERS,
+  };
+}
+
+export async function mergeGuestUserDataInDb(
+  db,
+  { fromUserKey, toUserKey, email = null, provider = null }
+) {
+  await ensureQuestionsSchema(db);
+  const srcKey = String(fromUserKey ?? "").trim();
+  const dstKey = String(toUserKey ?? "").trim();
+
+  if (!srcKey || !dstKey) {
+    const err = new Error("fromUserKey와 정식 로그인 사용자 식별자(sub)가 모두 필요합니다.");
+    err.status = 400;
+    throw err;
+  }
+  if (srcKey === dstKey) {
+    const err = new Error("동일한 계정으로는 병합할 수 없습니다.");
+    err.status = 400;
+    throw err;
+  }
+
+  // 보안 검증: 정식(비익명) 계정은 다른 사용자가 게스트로 병합할 수 없도록 차단
+  const srcProfile = await getUserProfileFromDb(db, srcKey);
+  if (srcProfile && srcProfile.provider && srcProfile.provider !== "anonymous") {
+    const err = new Error("이미 정식 계정으로 등록된 사용자는 게스트 기록 병합 대상이 될 수 없습니다.");
+    err.status = 403;
+    throw err;
+  }
+  if (srcProfile && srcProfile.email) {
+    const err = new Error("이메일이 연결된 정식 계정은 게스트 기록 병합 대상이 될 수 없습니다.");
+    err.status = 403;
+    throw err;
+  }
+
+  const [dstProfile, srcRank, dstRank, srcDailyRes, dstDailyRes] = await Promise.all([
+    getUserProfileFromDb(db, dstKey),
+    db
+      .prepare(
+        `SELECT user_key, display_name, total_points, current_streak, longest_streak,
+                total_answered, total_correct, last_goal_date, last_active_date, start_day
+         FROM user_ranks WHERE user_key = ?1`
+      )
+      .bind(srcKey)
+      .first(),
+    db
+      .prepare(
+        `SELECT user_key, display_name, total_points, current_streak, longest_streak,
+                total_answered, total_correct, last_goal_date, last_active_date, start_day
+         FROM user_ranks WHERE user_key = ?1`
+      )
+      .bind(dstKey)
+      .first(),
+    db
+      .prepare(
+        `SELECT activity_date, answered_count, correct_count, base_points, bonus_points,
+                comment_count, comment_points, daily_goal_completed
+         FROM user_daily_progress WHERE user_key = ?1`
+      )
+      .bind(srcKey)
+      .all(),
+    db
+      .prepare(
+        `SELECT activity_date, answered_count, correct_count, base_points, bonus_points,
+                comment_count, comment_points, daily_goal_completed
+         FROM user_daily_progress WHERE user_key = ?1`
+      )
+      .bind(dstKey)
+      .all(),
+  ]);
+
+  const [subCountRow, favCountRow, reactCountRow, commentCountRow] = await Promise.all([
+    db.prepare("SELECT COUNT(*) AS cnt FROM submissions WHERE user_key = ?1").bind(srcKey).first(),
+    db.prepare("SELECT COUNT(*) AS cnt FROM favorites WHERE user_key = ?1").bind(srcKey).first(),
+    db.prepare("SELECT COUNT(*) AS cnt FROM question_reactions WHERE user_key = ?1").bind(srcKey).first(),
+    db.prepare("SELECT COUNT(*) AS cnt FROM question_comments WHERE user_key = ?1").bind(srcKey).first(),
+  ]);
+
+  const targetAuthorName =
+    dstProfile?.nickname ||
+    dstRank?.display_name ||
+    srcProfile?.nickname ||
+    srcRank?.display_name ||
+    null;
+
+  const statements = [
+    db.prepare("UPDATE submissions SET user_key = ?1 WHERE user_key = ?2").bind(dstKey, srcKey),
+    db
+      .prepare(
+        `INSERT OR IGNORE INTO favorites (user_key, question_id, created_at)
+         SELECT ?1, question_id, created_at FROM favorites WHERE user_key = ?2`
+      )
+      .bind(dstKey, srcKey),
+    db.prepare("DELETE FROM favorites WHERE user_key = ?1").bind(srcKey),
+    db
+      .prepare(
+        `INSERT OR IGNORE INTO question_reactions (question_id, user_key, reaction, created_at)
+         SELECT question_id, ?1, reaction, created_at FROM question_reactions WHERE user_key = ?2`
+      )
+      .bind(dstKey, srcKey),
+    db.prepare("DELETE FROM question_reactions WHERE user_key = ?1").bind(srcKey),
+    db
+      .prepare(
+        `UPDATE question_comments
+         SET user_key = ?1, author_name = COALESCE(?3, author_name)
+         WHERE user_key = ?2`
+      )
+      .bind(dstKey, srcKey, targetAuthorName),
+    db
+      .prepare("UPDATE user_fcm_tokens SET user_key = ?1, updated_at = datetime('now') WHERE user_key = ?2")
+      .bind(dstKey, srcKey),
+    db
+      .prepare(
+        `INSERT OR IGNORE INTO user_notification_settings (user_key, notifications_enabled, topics_json, permission_status, updated_at)
+         SELECT ?1, notifications_enabled, topics_json, permission_status, updated_at
+         FROM user_notification_settings WHERE user_key = ?2`
+      )
+      .bind(dstKey, srcKey),
+    db.prepare("DELETE FROM user_notification_settings WHERE user_key = ?1").bind(srcKey),
+  ];
+
+  // Merge user_ranks
+  let mergedRank = false;
+  if (srcRank) {
+    mergedRank = true;
+    const totalPoints = Number(dstRank?.total_points ?? 0) + Number(srcRank.total_points ?? 0);
+    const currentStreak = Math.max(Number(dstRank?.current_streak ?? 0), Number(srcRank.current_streak ?? 0));
+    const longestStreak = Math.max(Number(dstRank?.longest_streak ?? 0), Number(srcRank.longest_streak ?? 0));
+    const totalAnswered = Number(dstRank?.total_answered ?? 0) + Number(srcRank.total_answered ?? 0);
+    const totalCorrect = Number(dstRank?.total_correct ?? 0) + Number(srcRank.total_correct ?? 0);
+    const lastGoalDate =
+      [dstRank?.last_goal_date, srcRank.last_goal_date].filter(Boolean).sort().pop() || null;
+    const lastActiveDate =
+      [dstRank?.last_active_date, srcRank.last_active_date].filter(Boolean).sort().pop() || null;
+    const startDay = dstRank?.start_day ?? srcRank.start_day ?? null;
+    const displayName = dstProfile?.nickname || dstRank?.display_name || srcRank.display_name || null;
+
+    statements.push(
+      db
+        .prepare(
+          `INSERT INTO user_ranks (
+             user_key, display_name, total_points, current_streak, longest_streak,
+             total_answered, total_correct, last_goal_date, last_active_date, start_day, updated_at
+           ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, datetime('now'))
+           ON CONFLICT(user_key) DO UPDATE SET
+             display_name = COALESCE(excluded.display_name, user_ranks.display_name),
+             total_points = excluded.total_points,
+             current_streak = excluded.current_streak,
+             longest_streak = excluded.longest_streak,
+             total_answered = excluded.total_answered,
+             total_correct = excluded.total_correct,
+             last_goal_date = excluded.last_goal_date,
+             last_active_date = excluded.last_active_date,
+             start_day = COALESCE(user_ranks.start_day, excluded.start_day),
+             updated_at = datetime('now')`
+        )
+        .bind(
+          dstKey,
+          displayName,
+          totalPoints,
+          currentStreak,
+          longestStreak,
+          totalAnswered,
+          totalCorrect,
+          lastGoalDate,
+          lastActiveDate,
+          startDay
+        ),
+      db.prepare("DELETE FROM user_ranks WHERE user_key = ?1").bind(srcKey)
+    );
+  }
+
+  // Merge user_daily_progress
+  const dstDailyByDate = new Map();
+  for (const row of dstDailyRes?.results || []) {
+    dstDailyByDate.set(String(row.activity_date), row);
+  }
+  for (const row of srcDailyRes?.results || []) {
+    const dateKey = String(row.activity_date);
+    const existing = dstDailyByDate.get(dateKey);
+    const answeredCount = Number(existing?.answered_count ?? 0) + Number(row.answered_count ?? 0);
+    const correctCount = Number(existing?.correct_count ?? 0) + Number(row.correct_count ?? 0);
+    const basePoints = Number(existing?.base_points ?? 0) + Number(row.base_points ?? 0);
+    const bonusPoints = Number(existing?.bonus_points ?? 0) + Number(row.bonus_points ?? 0);
+    const commentCount = Number(existing?.comment_count ?? 0) + Number(row.comment_count ?? 0);
+    const commentPoints = Number(existing?.comment_points ?? 0) + Number(row.comment_points ?? 0);
+    const goalCompleted =
+      Number(existing?.daily_goal_completed ?? 0) || Number(row.daily_goal_completed ?? 0) ? 1 : 0;
+
+    statements.push(
+      db
+        .prepare(
+          `INSERT INTO user_daily_progress (
+             user_key, activity_date, answered_count, correct_count,
+             base_points, bonus_points, comment_count, comment_points, daily_goal_completed, updated_at
+           ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, datetime('now'))
+           ON CONFLICT(user_key, activity_date) DO UPDATE SET
+             answered_count = excluded.answered_count,
+             correct_count = excluded.correct_count,
+             base_points = excluded.base_points,
+             bonus_points = excluded.bonus_points,
+             comment_count = excluded.comment_count,
+             comment_points = excluded.comment_points,
+             daily_goal_completed = excluded.daily_goal_completed,
+             updated_at = datetime('now')`
+        )
+        .bind(
+          dstKey,
+          dateKey,
+          answeredCount,
+          correctCount,
+          basePoints,
+          bonusPoints,
+          commentCount,
+          commentPoints,
+          goalCompleted
+        )
+    );
+  }
+  if ((srcDailyRes?.results || []).length > 0) {
+    statements.push(
+      db.prepare("DELETE FROM user_daily_progress WHERE user_key = ?1").bind(srcKey)
+    );
+  }
+
+  // Carry over anonymous nickname if destination account has no nickname yet
+  let transferredNickname = null;
+  if (srcProfile && srcProfile.nickname && (!dstProfile || !dstProfile.nickname)) {
+    transferredNickname = srcProfile.nickname;
+    statements.push(
+      db.prepare("DELETE FROM user_profiles WHERE user_key = ?1").bind(srcKey),
+      db
+        .prepare(
+          `INSERT INTO user_profiles (
+             user_key, nickname, nickname_normalized, email, provider, needs_nickname_setup, created_at, updated_at
+           ) VALUES (?1, ?2, ?3, ?4, ?5, 0, datetime('now'), datetime('now'))
+           ON CONFLICT(user_key) DO UPDATE SET
+             nickname = COALESCE(NULLIF(TRIM(user_profiles.nickname), ''), excluded.nickname),
+             nickname_normalized = COALESCE(user_profiles.nickname_normalized, excluded.nickname_normalized),
+             email = COALESCE(excluded.email, user_profiles.email),
+             provider = COALESCE(excluded.provider, user_profiles.provider),
+             needs_nickname_setup = 0,
+             updated_at = datetime('now')`
+        )
+        .bind(
+          dstKey,
+          srcProfile.nickname,
+          String(srcProfile.nickname).trim().replace(/\s+/g, " ").toLowerCase(),
+          email ? String(email).trim() : null,
+          provider ? String(provider).trim() : null
+        )
+    );
+  } else if (srcProfile) {
+    statements.push(db.prepare("DELETE FROM user_profiles WHERE user_key = ?1").bind(srcKey));
+  }
+
+  await db.batch(statements);
+
+  const updatedRank = await getUserRankFromDb(db, dstKey).catch(() => null);
+  return {
+    fromUserKey: srcKey,
+    toUserKey: dstKey,
+    merged: {
+      submissions: Number(subCountRow?.cnt ?? 0),
+      favorites: Number(favCountRow?.cnt ?? 0),
+      reactions: Number(reactCountRow?.cnt ?? 0),
+      comments: Number(commentCountRow?.cnt ?? 0),
+      rank: mergedRank,
+      dailyProgressDays: (srcDailyRes?.results || []).length,
+      transferredNickname,
+    },
+    rank: updatedRank,
   };
 }
 

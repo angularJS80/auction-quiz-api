@@ -161,12 +161,20 @@ async function verifyWithSupabaseAuthServer(token, supabaseUrl, publishableKey) 
 
   const appMeta = user.app_metadata && typeof user.app_metadata === "object" ? user.app_metadata : {};
   const userMeta = user.user_metadata && typeof user.user_metadata === "object" ? user.user_metadata : {};
+  const isAnonymous = user.is_anonymous === true || appMeta.provider === "anonymous";
+  const provider =
+    typeof appMeta.provider === "string" && appMeta.provider.trim()
+      ? appMeta.provider.trim()
+      : isAnonymous
+        ? "anonymous"
+        : null;
 
   return {
     valid: true,
     sub: String(user.id),
     email: user.email ? String(user.email) : null,
-    provider: typeof appMeta.provider === "string" ? appMeta.provider : null,
+    provider,
+    isAnonymous,
     userMetadata: userMeta,
   };
 }
@@ -230,11 +238,19 @@ export async function verifySupabaseJwt(token, env) {
         payload.app_metadata && typeof payload.app_metadata === "object" ? payload.app_metadata : {};
       const userMeta =
         payload.user_metadata && typeof payload.user_metadata === "object" ? payload.user_metadata : {};
+      const isAnonymous = payload.is_anonymous === true || appMeta.provider === "anonymous";
+      const provider =
+        typeof appMeta.provider === "string" && appMeta.provider.trim()
+          ? appMeta.provider.trim()
+          : isAnonymous
+            ? "anonymous"
+            : null;
       return {
         valid: true,
         sub,
         email: typeof payload.email === "string" ? payload.email : null,
-        provider: typeof appMeta.provider === "string" ? appMeta.provider : null,
+        provider,
+        isAnonymous,
         userMetadata: userMeta,
         socialNicknameCandidate: extractSocialNicknameCandidate(userMeta),
         payload,
@@ -257,11 +273,23 @@ export async function verifySupabaseJwt(token, env) {
           : {};
     const appMeta =
       payload.app_metadata && typeof payload.app_metadata === "object" ? payload.app_metadata : {};
+    const isAnonymous =
+      remoteRes.isAnonymous === true ||
+      payload.is_anonymous === true ||
+      appMeta.provider === "anonymous";
+    const provider =
+      remoteRes.provider ||
+      (typeof appMeta.provider === "string" && appMeta.provider.trim()
+        ? appMeta.provider.trim()
+        : isAnonymous
+          ? "anonymous"
+          : null);
     return {
       valid: true,
       sub: remoteRes.sub,
       email: remoteRes.email || (typeof payload.email === "string" ? payload.email : null),
-      provider: remoteRes.provider || (typeof appMeta.provider === "string" ? appMeta.provider : null),
+      provider,
+      isAnonymous,
       userMetadata: mergedUserMeta,
       socialNicknameCandidate: extractSocialNicknameCandidate(mergedUserMeta),
       payload,
@@ -302,6 +330,7 @@ export async function resolveRequestAuth(request, env) {
     return {
       authenticated: true,
       isAdmin: true,
+      isAnonymous: false,
       authType: "admin_token",
       sub: null,
       userKey: "admin",
@@ -317,18 +346,22 @@ export async function resolveRequestAuth(request, env) {
         return {
           authenticated: false,
           isAdmin: false,
+          isAnonymous: false,
           authType: "supabase_jwt",
           error: verified.reason,
         };
       }
+      const isAnonymous = Boolean(verified.isAnonymous);
       return {
         authenticated: true,
-        isAdmin: isAdminSub(verified.sub, env),
+        // 익명 JWT(is_anonymous: true)는 어떠한 경우에도 관리자 권한을 부여하지 않음
+        isAdmin: !isAnonymous && isAdminSub(verified.sub, env),
+        isAnonymous,
         authType: "supabase_jwt",
         sub: verified.sub,
         userKey: verified.sub,
         email: verified.email,
-        provider: verified.provider || null,
+        provider: isAnonymous ? verified.provider || "anonymous" : verified.provider || null,
         socialNicknameCandidate: verified.socialNicknameCandidate || null,
       };
     }
@@ -336,6 +369,7 @@ export async function resolveRequestAuth(request, env) {
     return {
       authenticated: false,
       isAdmin: false,
+      isAnonymous: false,
       authType: "raw_bearer",
       bearerRaw: bearerToken,
     };
@@ -344,6 +378,7 @@ export async function resolveRequestAuth(request, env) {
   return {
     authenticated: false,
     isAdmin: false,
+    isAnonymous: false,
     authType: "none",
   };
 }

@@ -4,9 +4,23 @@
  * so both `/openapi.json` and `/docs` stay in sync for frontend developers.
  */
 
-export const API_VERSION = "1.47.0";
+export const API_VERSION = "1.48.0";
 
 export const API_CHANGELOG = [
+  {
+    version: "1.48.0",
+    date: "2026-12-24",
+    summary: "비로그인(익명) 사용자 Supabase 익명 JWT(is_anonymous: true) 연동, 랭킹/프로필 isAnonymous 구분, 비인증 폴백 nickname 및 POST /api/account/merge-guest 추가",
+    changes: [
+      "익명 Supabase JWT(is_anonymous: true)를 /api/me, /api/profile, /api/profile/nickname, /api/grade, /api/rank/me, /api/rank/leaderboard에서 정식 JWT와 동일하게 수용하고 isAnonymous: true, provider: \"anonymous\"로 구분 반환",
+      "보안 정책 강화: 익명 JWT(is_anonymous: true)는 ADMIN_USER_IDS 포함 여부와 관계없이 항상 isAdmin: false로 고정되며 /api/admin/* 및 POST /api/account/merge-guest는 403 차단",
+      "익명 정책 명시: GET /api/nicknames/check는 비인증 공개 유지, PUT /api/profile/nickname은 user_ranks·question_comments 동기화 유지, 댓글 작성(POST /api/questions/{id}/comments)은 익명 JWT 허용, 누구나 문제 등록(POST /api/questions)은 익명·비인증 허용",
+      "비인증 폴백 지원: POST /api/submit, POST /api/grade에 선택 필드 nickname 허용(비인증 userKey 요청이면서 user_ranks.display_name이 비어 있을 때만 최초 저장, 기존 표시명·등록 닉네임 덮어쓰기 방지)",
+      "POST /api/account/merge-guest 추가: 정식(비익명) 로그인 전환 시 이전 익명/게스트 userKey의 submissions, favorites, question_reactions, question_comments, user_ranks, user_daily_progress, 알림 설정/토큰 및 미설정 닉네임을 안전하게 이관 (정식·이메일 연결·관리자 계정 병합 차단)",
+      "운영 선행 설정 안내: Supabase 프로젝트(glbthfxfitadxwimmdat.supabase.co) 대시보드 → Authentication → Providers → Anonymous 활성화 필요 (현재 external.anonymous_users: false)",
+      "관리자 사용자 제거 API 추가: DELETE /api/admin/users/{userKey} (및 POST /api/admin/users/delete, DELETE /api/admin/users)로 랭킹 초기화 옆에서 사용자 프로필·닉네임·랭킹·풀이 이력·댓글·알림 설정/토큰·리마인더 로그를 일괄 삭제 (관리자 계정 제거 403 차단)",
+    ],
+  },
   {
     version: "1.47.0",
     date: "2026-12-24",
@@ -605,7 +619,7 @@ export function getOpenApiSpec(serverOrigin = "") {
           operationId: "getCurrentUser",
           summary: "현재 로그인 사용자(JWT sub), 닉네임 설정 상태 및 관리자 여부 확인",
           description:
-            "`Authorization: Bearer <Supabase JWT>` 헤더를 검증·파싱하여 사용자의 `sub`, `email`, `nickname`, `needsNickname`, `nicknameStatus`, `isAdmin`을 반환합니다. 소셜 로그인 사용자에게 기본 닉네임이 있고 중복되지 않으면 자동으로 `nickname`을 등록(`AUTO_ASSIGNED`)하고, 이미 사용 중이거나 유효하지 않으면 `needsNickname: true`와 `nicknameStatus: 'CONFLICT'`를 반환해 변경을 유도합니다. 닉네임이 없는 가입자도 `needsNickname: true`, `nicknameStatus: 'REQUIRED'`를 반환합니다.",
+            "`Authorization: Bearer <Supabase JWT>` 헤더를 검증·파싱하여 사용자의 `sub`, `email`, `provider`, `isAnonymous`, `nickname`, `needsNickname`, `nicknameStatus`, `isAdmin`을 반환합니다. Supabase 익명 JWT(`is_anonymous: true`)도 정상 수용하며 이 경우 `isAnonymous: true`, `provider: \"anonymous\"`, **`isAdmin: false`(항상 강제)**로 응답합니다. 소셜 로그인 또는 익명 가입 시 `user_metadata.nickname`이 있고 중복되지 않으면 자동 등록(`AUTO_ASSIGNED`)하고, 이미 사용 중이거나 유효하지 않으면 `needsNickname: true`와 `nicknameStatus: 'CONFLICT'`(또는 `'INVALID_SUGGESTION'`)를 반환해 변경을 유도합니다. 닉네임이 없는 가입자도 `needsNickname: true`, `nicknameStatus: 'REQUIRED'`를 반환합니다.\n\n**운영 참고**: 실제 익명 JWT 발급을 사용하려면 Supabase 대시보드(`glbthfxfitadxwimmdat.supabase.co`) → Authentication → Providers → **Anonymous**를 활성화해야 합니다.",
           responses: {
             200: {
               description: "사용자 상태 조회 성공 (비로그인 시 authenticated: false 반환)",
@@ -619,6 +633,7 @@ export function getOpenApiSpec(serverOrigin = "") {
                     userKey: "ee449ea3-1621-440e-b9df-05f8a213ef02",
                     email: "admin@example.com",
                     provider: "google",
+                    isAnonymous: false,
                     nickname: "경매고수",
                     displayName: "경매고수",
                     needsNickname: false,
@@ -686,7 +701,7 @@ export function getOpenApiSpec(serverOrigin = "") {
           operationId: "getUserProfile",
           summary: "로그인 사용자 프로필 및 닉네임 상태 조회",
           description:
-            "로그인 사용자의 프로필과 닉네임 설정 필요 여부(`needsNickname`, `nicknameStatus`)를 조회합니다. 소셜 기본 닉네임이 중복되지 않으면 자동 반영됩니다.",
+            "로그인 사용자(익명 JWT 포함)의 프로필과 닉네임 설정 필요 여부(`needsNickname`, `nicknameStatus`), `provider`, `isAnonymous`를 조회합니다. 기본 닉네임(`user_metadata.nickname`)이 중복되지 않으면 자동 반영됩니다.",
           responses: {
             200: {
               description: "프로필 조회 성공",
@@ -700,9 +715,10 @@ export function getOpenApiSpec(serverOrigin = "") {
                     nicknameStatus: "CONFLICT",
                     autoAssignedNickname: false,
                     suggestedNickname: "홍길동",
-                    nicknameMessage: "소셜 계정의 기본 닉네임('홍길동')이 이미 사용 중입니다. 새 닉네임을 입력해 주세요.",
+                    nicknameMessage: "기본 닉네임('홍길동')이 이미 사용 중입니다. 새 닉네임을 입력해 주세요.",
                     email: "user@example.com",
                     provider: "kakao",
+                    isAnonymous: false,
                   },
                 },
               },
@@ -1497,11 +1513,11 @@ export function getOpenApiSpec(serverOrigin = "") {
           operationId: "submitQuizAnswer",
           summary: "퀴즈 답안 제출 저장",
           description:
-            "사용자의 퀴즈 선택 결과 및 정답 여부를 Cloudflare D1 데이터베이스(`submissions` 테이블)에 기록합니다. camelCase와 snake_case 필드명을 모두 허용합니다.",
+            "사용자의 퀴즈 선택 결과 및 정답 여부를 Cloudflare D1 데이터베이스(`submissions` 테이블)에 기록합니다. camelCase와 snake_case 필드명을 모두 허용합니다. 비인증(`userKey` 기반) 요청 시 선택 필드 `nickname`을 전달하면 `user_ranks.display_name`이 비어 있을 때만 폴백 표시 이름으로 저장합니다(기존 표시명 및 등록된 `user_profiles.nickname`은 덮어쓰지 않음).",
           requestBody: {
             required: true,
             description:
-              "camelCase(`userKey`, `questionId`, `selectedOption`, `isCorrect`) 또는 snake_case(`user_key`, `question_id`, `selected_option`, `is_correct`) 중 한 가지 형식으로 전달할 수 있습니다.",
+              "camelCase(`userKey`, `questionId`, `selectedOption`, `isCorrect`, `nickname`) 또는 snake_case(`user_key`, `question_id`, `selected_option`, `is_correct`) 중 한 가지 형식으로 전달할 수 있습니다.",
             content: {
               "application/json": {
                 schema: { $ref: "#/components/schemas/SubmitRequest" },
@@ -1577,7 +1593,7 @@ export function getOpenApiSpec(serverOrigin = "") {
           operationId: "gradeQuizSet",
           summary: "퀴즈 세트 일괄 채점 및 답안 저장",
           description:
-            "프론트엔드에서 퀴즈 세트를 제출할 때 한 번에 호출하는 일괄 채점 API입니다. 선택 인증(`Authorization: Bearer <Supabase JWT>` 또는 비로그인 시 `userKey`)을 지원하며, D1 `questions` 테이블의 실제 정답(`answer`)과 대조해 서버에서 채점 결과를 반환하고 `submissions` 테이블에 각 문항 기록을 한 번에 저장합니다.",
+            "프론트엔드에서 퀴즈 세트를 제출할 때 한 번에 호출하는 일괄 채점 API입니다. 선택 인증(`Authorization: Bearer <Supabase JWT>` — 익명 JWT 포함 — 또는 비로그인 시 `userKey`)을 지원하며, D1 `questions` 테이블의 실제 정답(`answer`)과 대조해 서버에서 채점 결과를 반환하고 `submissions` 테이블에 각 문항 기록을 한 번에 저장합니다. 비인증 폴백 상황에서는 선택 필드 `nickname`을 함께 전달할 수 있으며, `user_ranks.display_name`이 비어 있을 때만 저장합니다(기존 표시명·등록 닉네임 덮어쓰기 방지).",
           requestBody: {
             required: true,
             content: {
@@ -1590,6 +1606,11 @@ export function getOpenApiSpec(serverOrigin = "") {
                       type: "string",
                       description: "비로그인 사용자 식별 키 (JWT 전달 시 sub 자동 사용)",
                       example: "web-user-1024",
+                    },
+                    nickname: {
+                      type: "string",
+                      description: "비인증 폴백용 표시 이름 (선택, 최대 20자, 별칭: nickName). user_ranks.display_name이 비어 있을 때만 저장됨",
+                      example: "학습자1024",
                     },
                     day: {
                       type: "integer",
@@ -1750,7 +1771,7 @@ export function getOpenApiSpec(serverOrigin = "") {
           operationId: "createQuestionComment",
           summary: "문항별 질문·의견 또는 답변 등록",
           description:
-            "특정 문항에 새로운 질문·의견을 등록하거나, 기존 의견에 대한 답변(대댓글, `parentId` 지정)을 등록합니다. (`Authorization: Bearer <Supabase JWT>` 인증 필수, 비로그인 요청 시 401 반환). 작성 시 랭크 점수(+10점, 하루 최대 5회)가 자동 적립되며 응답에 `rank` 요약이 포함됩니다. 또한 `parentId`가 있고 본인 댓글이 아닌 경우, 원댓글 작성자의 `comment` 알림 동의 및 활성 FCM 토큰을 확인해 FCM HTTP v1 1:1 답변 알림 푸시를 비동기로 발송합니다.",
+            "특정 문항에 새로운 질문·의견을 등록하거나, 기존 의견에 대한 답변(대댓글, `parentId` 지정)을 등록합니다. (`Authorization: Bearer <Supabase JWT>` 인증 필수 — **익명 Supabase JWT 포함 허용**, 비로그인 요청 시 401 반환). 작성 시 랭크 점수(+10점, 하루 최대 5회)가 자동 적립되며 응답에 `rank` 요약이 포함됩니다. 또한 `parentId`가 있고 본인 댓글이 아닌 경우, 원댓글 작성자의 `comment` 알림 동의 및 활성 FCM 토큰을 확인해 FCM HTTP v1 1:1 답변 알림 푸시를 비동기로 발송합니다.",
           parameters: [
             {
               name: "id",
@@ -2309,7 +2330,7 @@ export function getOpenApiSpec(serverOrigin = "") {
           operationId: "getMyRank",
           summary: "내 랭크·티어·연속 학습일 및 오늘의 5문제 진행도 조회",
           description:
-            "선택 인증(`Authorization: Bearer <Supabase JWT>` 또는 `?userKey=...` 쿼리 파라미터)으로 사용자의 현재 순위, 티어, 누적 점수, 연속 학습일, 오늘의 5문제 달성 여부를 조회합니다. (`/api/rank` 경로도 동일하게 동작)",
+            "선택 인증(`Authorization: Bearer <Supabase JWT>` — 익명 JWT 포함 — 또는 `?userKey=...` 쿼리 파라미터)으로 사용자의 현재 순위, 티어, 누적 점수, 연속 학습일, 오늘의 5문제 달성 여부를 조회합니다. 응답의 `rank.provider` 및 `rank.isAnonymous`로 정식/익명 사용자를 구분할 수 있습니다. (`/api/rank` 경로도 동일하게 동작)",
           parameters: [
             {
               name: "userKey",
@@ -2330,7 +2351,9 @@ export function getOpenApiSpec(serverOrigin = "") {
                     rank: {
                       position: 3,
                       totalUsers: 25,
-                      displayName: "학습자 #1024",
+                      displayName: "학습자1024",
+                      provider: "anonymous",
+                      isAnonymous: true,
                       totalPoints: 2340,
                       tier: {
                         key: "lv2",
@@ -2384,7 +2407,7 @@ export function getOpenApiSpec(serverOrigin = "") {
           operationId: "getRankLeaderboard",
           summary: "전체 랭킹 보드 조회",
           description:
-            "누적 점수 기준 상위 사용자 목록과 티어, 연속 학습일, 정답률을 반환합니다. 인증 토큰 또는 `userKey`를 전달하면 `myRank`도 함께 반환합니다. (`/api/leaderboard` 경로도 동일하게 동작)",
+            "누적 점수 기준 상위 사용자 목록과 티어, 연속 학습일, 정답률, `provider`, `isAnonymous` 플래그를 반환합니다. 인증 토큰(익명 JWT 포함) 또는 `userKey`를 전달하면 `myRank`도 함께 반환합니다. (`/api/leaderboard` 경로도 동일하게 동작)",
           parameters: [
             {
               name: "limit",
@@ -2413,7 +2436,9 @@ export function getOpenApiSpec(serverOrigin = "") {
                       {
                         position: 1,
                         userKey: "user-a",
-                        displayName: "al***@example.com",
+                        displayName: "경매고수",
+                        provider: "google",
+                        isAnonymous: false,
                         totalPoints: 14160,
                         tier: { key: "lv13", label: "Lv13 소유권자 (공유물분할청구권자)", minPoints: 12000, maxPoints: 12999, progressPercent: 18 },
                         currentStreak: 9,
@@ -2437,7 +2462,7 @@ export function getOpenApiSpec(serverOrigin = "") {
           operationId: "createAnyoneQuestion",
           summary: "사용자 '누구나 문제' 등록",
           description:
-            "관리자 권한 없이 일반 사용자가 직접 '누구나 문제'를 등록할 수 있는 API입니다(별도 인증 토큰 불필요). 등록된 문항은 서버에서 자동으로 `category: \"anyone\"`(`categoryLabel: \"누구나 문제\"`)과 순차 `id`/`no`를 부여해 저장하며, 사용자용 수정·삭제 API는 제공하지 않습니다.",
+            "관리자 권한 없이 일반 사용자(익명 JWT 및 비인증 사용자 포함)가 직접 '누구나 문제'를 등록할 수 있는 API입니다(별도 인증 토큰 불필요). 등록된 문항은 서버에서 자동으로 `category: \"anyone\"`(`categoryLabel: \"누구나 문제\"`)과 순차 `id`/`no`를 부여해 저장하며, 사용자용 수정·삭제 API는 제공하지 않습니다.",
           requestBody: {
             required: true,
             content: {
@@ -2523,6 +2548,67 @@ export function getOpenApiSpec(serverOrigin = "") {
                 },
               },
             },
+          },
+        },
+      },
+      "/api/account/merge-guest": {
+        post: {
+          tags: ["User"],
+          operationId: "mergeGuestAccount",
+          summary: "익명/게스트 기록을 정식 로그인 계정으로 병합",
+          description:
+            "익명(또는 비인증 `userKey`) 사용자가 나중에 Google/카카오/이메일 등 **정식 계정**으로 전환할 때 호출합니다. 반드시 비익명 정식 Supabase JWT(`Authorization: Bearer <JWT>`)로 호출해야 하며, 익명 JWT(`is_anonymous: true`)로 호출 시 `403`을 반환합니다.\n\n이관 대상 테이블: `submissions`, `favorites`, `question_reactions`, `question_comments`(작성자명 포함), `user_ranks`(점수·풀이수·연속일 합산/최댓값), `user_daily_progress`, `user_notification_settings`, `user_fcm_tokens`. 정식 계정에 아직 닉네임이 없으면 익명 계정의 닉네임을 승계합니다.\n\n보안상 이미 정식(비익명) 계정이거나 이메일이 연결된 계정, 또는 관리자 계정(`ADMIN_USER_IDS`)은 병합 원본(`fromUserKey`)으로 지정할 수 없습니다(`403`).",
+          requestBody: {
+            required: true,
+            content: {
+              "application/json": {
+                schema: {
+                  type: "object",
+                  required: ["fromUserKey"],
+                  properties: {
+                    fromUserKey: {
+                      type: "string",
+                      description: "이전 익명 JWT sub 또는 비인증 userKey (별칭: from_user_key, guestUserKey, guest_user_key, previousUserKey, previous_user_key)",
+                      example: "anon-uuid-or-guest-key",
+                    },
+                  },
+                },
+              },
+            },
+          },
+          responses: {
+            200: {
+              description: "기록 병합 성공",
+              content: {
+                "application/json": {
+                  example: {
+                    ok: true,
+                    fromUserKey: "anon-uuid-or-guest-key",
+                    toUserKey: "permanent-user-uuid",
+                    merged: {
+                      submissions: 12,
+                      favorites: 3,
+                      reactions: 2,
+                      comments: 1,
+                      rank: true,
+                      dailyProgressDays: 3,
+                      transferredNickname: "학습자1234",
+                    },
+                    rank: {
+                      position: 5,
+                      totalUsers: 25,
+                      displayName: "학습자1234",
+                      provider: "google",
+                      isAnonymous: false,
+                      totalPoints: 420,
+                    },
+                  },
+                },
+              },
+            },
+            400: { description: "필수 필드 누락 또는 본인 계정과 동일한 키 전달" },
+            401: { description: "정식 로그인 JWT 인증 필요" },
+            403: { description: "익명 JWT 호출 또는 정식·이메일 연결·관리자 계정 병합 시도 차단" },
           },
         },
       },
@@ -4894,6 +4980,87 @@ export function getOpenApiSpec(serverOrigin = "") {
           },
         },
       },
+      "/api/admin/users/delete": {
+        post: {
+          tags: ["Admin"],
+          operationId: "deleteUserByAdminPost",
+          summary: "특정 사용자 완전 제거 (D1 프로필·닉네임·활동·알림 전체 삭제)",
+          description:
+            "관리자 권한으로 지정한 사용자의 모든 D1 데이터(`submissions`, `user_ranks`, `user_daily_progress`, `favorites`, `question_reactions`, `question_comments`, `user_profiles`, `user_notification_settings`, `user_fcm_tokens`, `fcm_reminder_logs`)를 완전히 제거합니다. `reset-activity`(활동만 초기화, 닉네임·알림 유지)와 달리 **프로필과 닉네임 점유까지 해제**됩니다. 관리자 본인 또는 관리자 계정(`ADMIN_USER_IDS`)은 제거할 수 없습니다(`403`).\n\n동일 기능을 `DELETE /api/admin/users/{userKey}` 또는 `DELETE /api/admin/users?userKey=...`로도 호출할 수 있습니다. (Supabase Auth 계정 자체는 대시보드에서 별도 삭제)",
+          requestBody: {
+            required: true,
+            content: {
+              "application/json": {
+                schema: {
+                  type: "object",
+                  required: ["userKey"],
+                  properties: {
+                    userKey: { type: "string", description: "제거할 사용자의 식별자 (별칭: user_key)", example: "web-user-1024" },
+                  },
+                },
+              },
+            },
+          },
+          responses: {
+            200: {
+              description: "사용자 제거 성공",
+              content: {
+                "application/json": {
+                  example: {
+                    ok: true,
+                    deleted: true,
+                    userKey: "web-user-1024",
+                    deletedCount: 15,
+                    deletedByTable: {
+                      submissions: 8,
+                      user_ranks: 1,
+                      user_daily_progress: 2,
+                      favorites: 1,
+                      question_reactions: 0,
+                      question_comments: 1,
+                      user_profiles: 1,
+                      user_notification_settings: 1,
+                      user_fcm_tokens: 0,
+                      fcm_reminder_logs: 0,
+                    },
+                    supabaseAccountDeleted: false,
+                    message: "사용자의 프로필·닉네임·랭킹·풀이 이력·알림 정보가 모두 제거되었습니다. (Supabase Auth 계정 자체 삭제는 대시보드에서 별도 진행)",
+                  },
+                },
+              },
+            },
+            400: { description: "userKey 누락 또는 잘못된 요청 본문" },
+            401: { description: "관리자 인증 필요" },
+            403: { description: "관리자 권한 없음 또는 관리자 계정 제거 시도 차단" },
+            500: { description: "제거 실패" },
+          },
+        },
+      },
+      "/api/admin/users/{userKey}": {
+        delete: {
+          tags: ["Admin"],
+          operationId: "deleteUserByAdmin",
+          summary: "특정 사용자 완전 제거 (경로 파라미터)",
+          description:
+            "`POST /api/admin/users/delete`와 동일한 사용자 완전 제거 API입니다. 경로 파라미터로 `userKey`를 전달합니다.",
+          parameters: [
+            {
+              name: "userKey",
+              in: "path",
+              required: true,
+              description: "제거할 사용자의 식별자 (URL 인코딩)",
+              schema: { type: "string", example: "web-user-1024" },
+            },
+          ],
+          responses: {
+            200: { description: "사용자 제거 성공" },
+            400: { description: "userKey 누락 또는 잘못된 인코딩" },
+            401: { description: "관리자 인증 필요" },
+            403: { description: "관리자 권한 없음 또는 관리자 계정 제거 시도 차단" },
+            500: { description: "제거 실패" },
+          },
+        },
+      },
       "/api/admin/schema-status": {
         get: {
           tags: ["Admin"],
@@ -5109,20 +5276,21 @@ export function getOpenApiSpec(serverOrigin = "") {
             sub: { type: ["string", "null"], description: "JWT sub 클레임 (Supabase 사용자 UUID)", example: "ee449ea3-1621-440e-b9df-05f8a213ef02" },
             userKey: { type: ["string", "null"], description: "DB 기록용 사용자 키", example: "ee449ea3-1621-440e-b9df-05f8a213ef02" },
             email: { type: ["string", "null"], description: "사용자 이메일", example: "admin@example.com" },
-            provider: { type: ["string", "null"], description: "인증 공급자 (email, google, kakao 등)", example: "google" },
+            provider: { type: ["string", "null"], description: "인증 공급자 (email, google, kakao, anonymous 등)", example: "google" },
+            isAnonymous: { type: "boolean", description: "Supabase 익명 로그인(is_anonymous: true) 여부. true일 때 isAdmin은 항상 false", example: false },
             nickname: { type: ["string", "null"], description: "등록된 앱 닉네임 (미설정 시 null)", example: "경매고수" },
             displayName: { type: ["string", "null"], description: "화면 표시용 닉네임", example: "경매고수" },
             needsNickname: { type: "boolean", description: "닉네임 입력 또는 변경 필요 여부 (true면 닉네임 입력/변경 화면 유도)", example: false },
             nicknameStatus: {
               type: "string",
               enum: ["SET", "AUTO_ASSIGNED", "CONFLICT", "INVALID_SUGGESTION", "REQUIRED", "GUEST"],
-              description: "닉네임 상태 (SET: 기존 설정됨, AUTO_ASSIGNED: 소셜 닉네임 자동 적용됨, CONFLICT: 소셜 닉네임 중복으로 변경 필요, INVALID_SUGGESTION: 소셜 닉네임 형식 불가, REQUIRED: 닉네임 없음 입력 필요)",
+              description: "닉네임 상태 (SET: 기존 설정됨, AUTO_ASSIGNED: 소셜/익명 닉네임 자동 적용됨, CONFLICT: 기본 닉네임 중복으로 변경 필요, INVALID_SUGGESTION: 기본 닉네임 형식 불가, REQUIRED: 닉네임 없음 입력 필요)",
               example: "SET",
             },
-            autoAssignedNickname: { type: "boolean", description: "이번 조회에서 소셜 기본 닉네임이 자동 등록되었는지 여부", example: false },
-            suggestedNickname: { type: ["string", "null"], description: "소셜 로그인에서 감지된 기본 닉네임 후보", example: "홍길동" },
+            autoAssignedNickname: { type: "boolean", description: "이번 조회에서 기본 닉네임이 자동 등록되었는지 여부", example: false },
+            suggestedNickname: { type: ["string", "null"], description: "user_metadata에서 감지된 기본 닉네임 후보", example: "홍길동" },
             nicknameMessage: { type: ["string", "null"], description: "닉네임 설정/변경 안내 메시지", example: null },
-            isAdmin: { type: "boolean", description: "관리자 계정(sub) 여부", example: true },
+            isAdmin: { type: "boolean", description: "관리자 계정(sub) 여부 (익명 JWT는 항상 false)", example: true },
             role: { type: "string", enum: ["admin", "user", "guest"], example: "admin" },
           },
         },
@@ -5723,6 +5891,12 @@ export function getOpenApiSpec(serverOrigin = "") {
               default: "android",
               description: "요청 출처 클라이언트. 'web' 이면 'web', 그 외의 값은 'android' 로 정규화",
               example: "web",
+            },
+            nickname: {
+              type: "string",
+              description: "비인증(userKey 기반) 폴백용 표시 이름 (선택, 최대 20자, 별칭: nickName). user_ranks.display_name이 비어 있을 때만 저장됨",
+              example: "학습자1024",
+              "x-aliases": ["nickName"],
             },
           },
         },
