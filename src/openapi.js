@@ -4,17 +4,28 @@
  * so both `/openapi.json` and `/docs` stay in sync for frontend developers.
  */
 
-export const API_VERSION = "1.53.0";
+export const API_VERSION = "1.54.0";
 
 export const API_CHANGELOG = [
   {
+    version: "1.54.0",
+    date: "2026-12-24",
+    summary: "문제·학습정보·용어 3대 데이터 쓰기 D1 전용화(KV 쓰기는 수동 sync-kv 전용) 및 스케줄 정보 D1->메모리 상주 전환",
+    changes: [
+      "문제·학습정보(study_info)·용어(glossary_terms) 추가/수정/삭제/AI 생성/배치 처리 및 읽기 캐시 미스 시 KV 쓰기(kv.put)를 전면 제거하고 D1에만 저장하도록 변경 (KV 쓰기는 관리자의 POST /api/admin/cache/sync-kv 실행 시에만 수행)",
+      "POST /api/admin/cache/sync-kv 실행 시 이전 KV questions_bundle 대비 D1에서 삭제된 문항을 자동 감지해 questions_deleted_log를 함께 갱신하며, questions_bundle·glossary_bundle·cache_meta에 동기화 기준 시각(syncedAtSqlite)을 기록",
+      "배치/AI 작업(중복 출제 방지, 학습정보 누락 탐색·통계, 용어 추출·미설명 탐색)은 KV 번들과 D1 인덱스 증분(updated_at >= syncedAtSqlite)을 메모리에서 병합 조회하여 KV 쓰기 0건과 D1 풀스캔 0건을 동시에 달성",
+      "매분 Cron(scheduled) 및 관리자 자동화 설정(ai/study-info/glossary)은 KV(auto_configs_bundle) 대신 워커 가동 시 D1에서 메모리에 적재해 사용하고, 변경 시 D1과 메모리에 동시 반영",
+    ],
+  },
+  {
     version: "1.53.0",
     date: "2026-12-24",
-    summary: "스케줄 배치 작업 및 questions·study_info·glossary_terms 존재/누락/통계 확인 전면 KV 우선화 (auto_configs_bundle 도입)",
+    summary: "스케줄 배치 작업 및 questions·study_info·glossary_terms 존재/누락/통계 확인 전면 KV 우선화",
     changes: [
-      "매분 실행되는 Cron 스케줄러(scheduled)가 KV auto_configs_bundle(60초 워커 인메모리 캐시 포함)을 먼저 확인해 실행 대상이 없는 유휴 분(minute)에는 D1 스키마 점검 및 설정 SELECT 쿼리를 0건으로 유지",
-      "AI 문제 생성 중복 방지 문맥, 학습 정보(study_info) 누락 문항 탐색/통계, 용어 사전 미설명 항목 탐색, 문제·해설 내 용어 추출(extract-from-questions) 및 기존 용어 존재 여부 확인을 모두 KV(questions_bundle, glossary_bundle)에서 선행 처리하고 실제 신규 삽입·갱신이 있을 때만 D1 쓰기 수행",
-      "GET /api/admin/questions/ai-auto-config, GET /api/admin/questions/study-info-auto-config, GET /api/admin/glossary/auto-config 모두 KV 우선 서빙 전환(D1 직접 조회가 필요하면 ?fresh=true 지원) 및 설정 변경·실행 결과·POST /api/admin/cache/sync-kv 시 auto_configs_bundle 즉시 동기화",
+      "매분 실행되는 Cron 스케줄러(scheduled)가 실행 대상이 없는 유휴 분(minute)에는 D1 스키마 점검 및 대량 조회 쿼리를 0건으로 유지",
+      "AI 문제 생성 중복 방지 문맥, 학습 정보(study_info) 누락 문항 탐색/통계, 용어 사전 미설명 항목 탐색, 문제·해설 내 용어 추출(extract-from-questions) 및 기존 용어 존재 여부 확인을 모두 KV(questions_bundle, glossary_bundle)에서 선행 처리",
+      "GET /api/admin/questions/ai-auto-config, GET /api/admin/questions/study-info-auto-config, GET /api/admin/glossary/auto-config에 ?fresh=true 지원",
     ],
   },
   {
@@ -3311,7 +3322,7 @@ export function getOpenApiSpec(serverOrigin = "") {
           operationId: "adminSyncKvCache",
           summary: "[관리자] D1 문제·용어 전체 번들을 Cloudflare KV에 수동 적재",
           description:
-            "프론트엔드 관리자 화면에서 호출하는 수동 KV 캐시 동기화 API입니다. D1의 전체 퀴즈 문제(사용자 제출 필드 제외)와 전체 용어 사전(200건 단위 자동 페이지네이션)을 읽어 연결된 KV 네임스페이스(`CACHE_KV` 등 자동 감지)에 `questions_bundle`, `glossary_bundle`, `cache_meta` 키로 적재하며 기존 `questions_deleted_log`의 `lastDeletedAt`도 보존합니다. (`Authorization: Bearer <Supabase JWT>` 관리자 토큰 필수)",
+            "프론트엔드 관리자 화면에서 호출하는 수동 KV 캐시 동기화 API입니다. D1의 전체 퀴즈 문제(사용자 제출 필드 제외)와 전체 용어 사전(200건 단위 자동 페이지네이션)을 읽어 연결된 KV 네임스페이스(`CACHE_KV` 등 자동 감지)에 `questions_bundle`, `glossary_bundle`, `cache_meta` 키로 적재하며, 이전 KV 문제 번들 대비 D1에서 삭제된 ID가 있으면 `questions_deleted_log`도 자동 갱신합니다. (평상시 문제·학습정보·용어 CRUD 및 배치 실행 중에는 KV 쓰기가 발생하지 않으며 이 동기화 호출 시에만 KV에 기록됩니다. `Authorization: Bearer <Supabase JWT>` 관리자 토큰 필수)",
           responses: {
             200: {
               description: "KV 캐시 적재 성공",
@@ -3694,14 +3705,14 @@ export function getOpenApiSpec(serverOrigin = "") {
           operationId: "getAiAutoGenerateConfig",
           summary: "[관리자] 서버 AI 자동 문제 생성 스케줄러 설정 및 실행 상태 조회",
           description:
-            "프론트엔드 관리자 화면에서 자동 등록 모드 ON/OFF, 실행 주기(몇 시간마다 실행), 회당 생성 문제 수(기본 5문제), 마지막 실행 시각, 다음 예정 실행 시각 등을 조회합니다. 기본적으로 KV `auto_configs_bundle`을 우선 조회하며 `?fresh=true`로 D1 직접 조회가 가능합니다. (관리자 인증 및 권한 필요)",
+            "프론트엔드 관리자 화면에서 자동 등록 모드 ON/OFF, 실행 주기(몇 시간마다 실행), 회당 생성 문제 수(기본 5문제), 마지막 실행 시각, 다음 예정 실행 시각 등을 조회합니다. 기본적으로 워커 가동 시 D1에서 적재된 인메모리 캐시를 우선 조회하며 `?fresh=true`로 D1 직접 조회가 가능합니다. (관리자 인증 및 권한 필요)",
           parameters: [
             {
               name: "fresh",
               in: "query",
               required: false,
               schema: { type: "boolean", default: false },
-              description: "true 시 KV 캐시를 우회하고 D1에서 직접 조회",
+              description: "true 시 인메모리 캐시를 우회하고 D1에서 직접 조회",
             },
           ],
           responses: {
@@ -3933,14 +3944,14 @@ export function getOpenApiSpec(serverOrigin = "") {
           operationId: "getStudyInfoAutoConfig",
           summary: "[관리자] 학습 정보(studyInfo) AI 자동 업데이트 스케줄러 설정 및 현황 조회",
           description:
-            "자동 문제 출제 설정(`/api/admin/questions/ai-auto-config`)과 동일한 형태로 학습 정보 자동 업데이트 ON/OFF, 실행 주기(분/시간), 1회 처리 문항 수(`batchSize`/`count`), AI 모델(`model`), 마지막/다음 실행 시각, 그리고 전체·누락·완료 통계(`stats`)를 조회합니다. 기본적으로 KV `auto_configs_bundle`·`questions_bundle`을 우선 조회하며 `?fresh=true`로 D1 직접 조회가 가능합니다. (관리자 인증 및 권한 필요)",
+            "자동 문제 출제 설정(`/api/admin/questions/ai-auto-config`)과 동일한 형태로 학습 정보 자동 업데이트 ON/OFF, 실행 주기(분/시간), 1회 처리 문항 수(`batchSize`/`count`), AI 모델(`model`), 마지막/다음 실행 시각, 그리고 전체·누락·완료 통계(`stats`)를 조회합니다. 설정은 인메모리 캐시, 통계는 KV `questions_bundle`과 D1 인덱스 증분 병합으로 조회하며 `?fresh=true`로 D1 전체 직접 조회가 가능합니다. (관리자 인증 및 권한 필요)",
           parameters: [
             {
               name: "fresh",
               in: "query",
               required: false,
               schema: { type: "boolean", default: false },
-              description: "true 시 KV 캐시를 우회하고 D1에서 직접 조회",
+              description: "true 시 캐시를 우회하고 D1에서 직접 조회",
             },
           ],
           responses: {

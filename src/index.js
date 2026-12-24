@@ -10,11 +10,15 @@ import {
   getAiAutoConfigFromDb,
   getCategoryLabel,
   getCommentsForQuestionFromDb,
+  getExistingGlossaryIdsSubsetFromDb,
+  getExistingQuestionIdsSubsetFromDb,
+  getGlossaryTermsUpdatedSinceFromDb,
   getKstDayOfYear,
   getQuestionByIdFromDb,
   getQuestionsFromDb,
   getQuestionsMissingStudyInfoFromDb,
   getQuestionsSchemaStatus,
+  getQuestionsUpdatedSinceFromDb,
   getQuestionsWithStatsFromDb,
   getSubmissionAggregatesFromDb,
   getStudyInfoAutoConfigFromDb,
@@ -203,13 +207,18 @@ export function resolveKvBinding(env) {
 const META_MEMORY_TTL_MS = 60 * 1000;
 const QUESTIONS_BUNDLE_MEMORY_TTL_MS = 60 * 1000;
 const GLOSSARY_BUNDLE_MEMORY_TTL_MS = 60 * 1000;
-const AUTO_CONFIGS_MEMORY_TTL_MS = 60 * 1000;
+const AUTO_CONFIGS_MEMORY_TTL_MS = 5 * 60 * 1000;
 const DELETED_LOG_MAX_ENTRIES = 500;
 const DELETED_LOG_RETENTION_MS = 90 * 24 * 60 * 60 * 1000;
 let cachedMetaSnapshot = null;
 let cachedQuestionsBundleSnapshot = null;
 let cachedGlossaryBundleSnapshot = null;
 let cachedAutoConfigsSnapshot = null;
+
+function formatUtcSqliteDateTime(ms = Date.now()) {
+  const safeMs = Number.isFinite(ms) ? ms : Date.now();
+  return new Date(safeMs).toISOString().slice(0, 19).replace("T", " ");
+}
 
 function invalidateCacheMetaMemory() {
   cachedMetaSnapshot = null;
@@ -359,6 +368,7 @@ async function getKvQuestionsBundleCached(env, ctx = null) {
       bindingName,
       questions: cachedQuestionsBundleSnapshot.questions,
       serverUpdatedAt: cachedQuestionsBundleSnapshot.serverUpdatedAt,
+      syncedAtSqlite: cachedQuestionsBundleSnapshot.syncedAtSqlite || null,
       version: cachedQuestionsBundleSnapshot.version,
       source: "kv_memory",
     };
@@ -366,6 +376,7 @@ async function getKvQuestionsBundleCached(env, ctx = null) {
 
   let questions = null;
   let serverUpdatedAt = null;
+  let syncedAtSqlite = null;
   let version = null;
   let source = "kv";
 
@@ -376,6 +387,7 @@ async function getKvQuestionsBundleCached(env, ctx = null) {
       if (Array.isArray(parsed?.questions)) {
         questions = parsed.questions.map((q) => stripUserSubmissionFields(q));
         serverUpdatedAt = parsed.serverUpdatedAt || parsed.updatedAt || null;
+        syncedAtSqlite = parsed.syncedAtSqlite || null;
         version = parsed.version || null;
         source = "kv";
       }
@@ -386,48 +398,14 @@ async function getKvQuestionsBundleCached(env, ctx = null) {
 
   if (!questions && env.DB) {
     try {
-      const { meta: existingMeta } = await getCacheMetaFast(env);
       const rawQuestions = await getQuestionsFromDb(env.DB, {});
       questions = rawQuestions.map((q) => stripUserSubmissionFields(q));
       source = "db";
-      const nowIso = new Date(nowMs).toISOString();
       serverUpdatedAt = getLatestUpdatedAtIso(questions, null);
-      const writeUpdatedAt = serverUpdatedAt || nowIso;
-      version = existingMeta?.version || `q_${nowMs}`;
-      const nextMeta = {
-        ...(existingMeta || {}),
-        version,
-        updatedAt: nowIso,
-        serverUpdatedAt: writeUpdatedAt,
-        questionsServerUpdatedAt: writeUpdatedAt,
-        glossaryServerUpdatedAt: existingMeta?.glossaryServerUpdatedAt || null,
-        lastDeletedAt: existingMeta?.lastDeletedAt || null,
-        questionsCount: questions.length,
-        glossaryCount: existingMeta?.glossaryCount ?? null,
-        bindingName,
-        trigger: "read_through",
-      };
-      nextMeta.etag = buildBundleEtag(nextMeta, "all");
-      cachedMetaSnapshot = { bindingName, meta: nextMeta, fetchedAtMs: nowMs };
-      const bundle = {
-        version,
-        etag: nextMeta.etag,
-        updatedAt: nowIso,
-        serverUpdatedAt: writeUpdatedAt,
-        count: questions.length,
-        questions,
-      };
-      const putPromise = Promise.all([
-        kv.put("questions_bundle", JSON.stringify(bundle)),
-        kv.put("cache_meta", JSON.stringify(nextMeta)),
-      ]);
-      if (ctx && typeof ctx.waitUntil === "function") {
-        ctx.waitUntil(putPromise);
-      } else {
-        await putPromise;
-      }
+      syncedAtSqlite = formatUtcSqliteDateTime(nowMs - 2000);
+      version = `db_${nowMs}`;
     } catch (dbErr) {
-      console.error("[KV_CACHE] D1 read-through fallback failed:", dbErr);
+      console.error("[KV_CACHE] D1 fallback read failed:", dbErr);
     }
   }
 
@@ -436,6 +414,7 @@ async function getKvQuestionsBundleCached(env, ctx = null) {
       bindingName,
       questions,
       serverUpdatedAt: serverUpdatedAt || null,
+      syncedAtSqlite: syncedAtSqlite || null,
       version,
       fetchedAtMs: nowMs,
     };
@@ -446,6 +425,7 @@ async function getKvQuestionsBundleCached(env, ctx = null) {
     bindingName,
     questions,
     serverUpdatedAt: serverUpdatedAt || null,
+    syncedAtSqlite: syncedAtSqlite || null,
     version,
     source: Array.isArray(questions) ? source : "db",
   };
@@ -598,6 +578,7 @@ async function getKvGlossaryBundleCached(env, ctx = null) {
       bindingName,
       items: cachedGlossaryBundleSnapshot.items,
       serverUpdatedAt: cachedGlossaryBundleSnapshot.serverUpdatedAt,
+      syncedAtSqlite: cachedGlossaryBundleSnapshot.syncedAtSqlite || null,
       version: cachedGlossaryBundleSnapshot.version,
       source: "kv_memory",
     };
@@ -605,6 +586,7 @@ async function getKvGlossaryBundleCached(env, ctx = null) {
 
   let items = null;
   let serverUpdatedAt = null;
+  let syncedAtSqlite = null;
   let version = null;
   let source = "kv";
 
@@ -615,6 +597,7 @@ async function getKvGlossaryBundleCached(env, ctx = null) {
       if (Array.isArray(parsed?.items)) {
         items = parsed.items;
         serverUpdatedAt = parsed.serverUpdatedAt || parsed.updatedAt || null;
+        syncedAtSqlite = parsed.syncedAtSqlite || null;
         version = parsed.version || null;
         source = "kv";
       }
@@ -625,45 +608,13 @@ async function getKvGlossaryBundleCached(env, ctx = null) {
 
   if (!items && env.DB) {
     try {
-      const { meta: existingMeta } = await getCacheMetaFast(env);
       items = await fetchAllGlossaryTermsForBundle(env.DB);
       source = "db";
-      const nowIso = new Date(nowMs).toISOString();
-      serverUpdatedAt = getLatestUpdatedAtIso(items, nowIso);
-      version = existingMeta?.version || `g_${nowMs}`;
-      const nextMeta = {
-        ...(existingMeta || {}),
-        version,
-        updatedAt: nowIso,
-        serverUpdatedAt: existingMeta?.questionsServerUpdatedAt || existingMeta?.serverUpdatedAt || nowIso,
-        questionsServerUpdatedAt: existingMeta?.questionsServerUpdatedAt || null,
-        glossaryServerUpdatedAt: serverUpdatedAt,
-        lastDeletedAt: existingMeta?.lastDeletedAt || null,
-        questionsCount: existingMeta?.questionsCount ?? null,
-        glossaryCount: items.length,
-        bindingName,
-        trigger: "glossary_read_through",
-      };
-      nextMeta.etag = buildBundleEtag(nextMeta, "all");
-      cachedMetaSnapshot = { bindingName, meta: nextMeta, fetchedAtMs: nowMs };
-      const bundle = {
-        version,
-        updatedAt: nowIso,
-        serverUpdatedAt,
-        count: items.length,
-        items,
-      };
-      const putPromise = Promise.all([
-        kv.put("glossary_bundle", JSON.stringify(bundle)),
-        kv.put("cache_meta", JSON.stringify(nextMeta)),
-      ]);
-      if (ctx && typeof ctx.waitUntil === "function") {
-        ctx.waitUntil(putPromise);
-      } else {
-        await putPromise;
-      }
+      serverUpdatedAt = getLatestUpdatedAtIso(items, new Date(nowMs).toISOString());
+      syncedAtSqlite = formatUtcSqliteDateTime(nowMs - 2000);
+      version = `db_${nowMs}`;
     } catch (dbErr) {
-      console.error("[KV_CACHE] glossary D1 read-through fallback failed:", dbErr);
+      console.error("[KV_CACHE] glossary D1 fallback read failed:", dbErr);
     }
   }
 
@@ -672,6 +623,7 @@ async function getKvGlossaryBundleCached(env, ctx = null) {
       bindingName,
       items,
       serverUpdatedAt: serverUpdatedAt || null,
+      syncedAtSqlite: syncedAtSqlite || null,
       version,
       fetchedAtMs: nowMs,
     };
@@ -682,14 +634,163 @@ async function getKvGlossaryBundleCached(env, ctx = null) {
     bindingName,
     items,
     serverUpdatedAt: serverUpdatedAt || null,
+    syncedAtSqlite: syncedAtSqlite || null,
     version,
     source: Array.isArray(items) ? source : "db",
   };
 }
 
+function resolveDeltaSinceSqlite(syncedAtSqlite, serverUpdatedAt) {
+  if (syncedAtSqlite && /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$/.test(String(syncedAtSqlite).trim())) {
+    return String(syncedAtSqlite).trim();
+  }
+  const ms = parseIsoOrSqliteMs(serverUpdatedAt);
+  if (Number.isFinite(ms)) {
+    return formatUtcSqliteDateTime(ms - 2000);
+  }
+  return null;
+}
+
+async function getQuestionsKvWithUnsyncedDelta(env, ctx = null, { fresh = false } = {}) {
+  if (fresh && env?.DB) {
+    const rawQuestions = await getQuestionsFromDb(env.DB, {});
+    return {
+      questions: rawQuestions.map((q) => stripUserSubmissionFields(q)),
+      source: "db",
+      deltaCount: 0,
+    };
+  }
+
+  const bundleRes = await getKvQuestionsBundleCached(env, ctx);
+  if (!Array.isArray(bundleRes?.questions)) {
+    if (!env?.DB) return { questions: [], source: "db", deltaCount: 0 };
+    const rawQuestions = await getQuestionsFromDb(env.DB, {});
+    return {
+      questions: rawQuestions.map((q) => stripUserSubmissionFields(q)),
+      source: "db",
+      deltaCount: 0,
+    };
+  }
+
+  if (!bundleRes.source.startsWith("kv") || !env?.DB) {
+    return {
+      questions: bundleRes.questions,
+      source: bundleRes.source,
+      deltaCount: 0,
+    };
+  }
+
+  const sinceSqlite = resolveDeltaSinceSqlite(bundleRes.syncedAtSqlite, bundleRes.serverUpdatedAt);
+  if (!sinceSqlite) {
+    const rawQuestions = await getQuestionsFromDb(env.DB, {});
+    return {
+      questions: rawQuestions.map((q) => stripUserSubmissionFields(q)),
+      source: "db",
+      deltaCount: 0,
+    };
+  }
+
+  const deltaRows = await getQuestionsUpdatedSinceFromDb(env.DB, sinceSqlite);
+  if (deltaRows.length === 0) {
+    return {
+      questions: bundleRes.questions,
+      source: bundleRes.source,
+      deltaCount: 0,
+    };
+  }
+
+  const byId = new Map();
+  for (const q of bundleRes.questions) {
+    if (q?.id !== undefined) byId.set(String(q.id), q);
+  }
+  for (const q of deltaRows) {
+    if (q?.id !== undefined) {
+      const existing = byId.get(String(q.id));
+      byId.set(String(q.id), {
+        ...(existing ? { feedback: existing.feedback, favoriteCount: existing.favoriteCount } : {}),
+        ...stripUserSubmissionFields(q),
+      });
+    }
+  }
+  const merged = Array.from(byId.values()).sort(
+    (a, b) => Number(a?.no ?? 0) - Number(b?.no ?? 0) || String(a?.id ?? "").localeCompare(String(b?.id ?? ""))
+  );
+  return {
+    questions: merged,
+    source: "kv+delta",
+    deltaCount: deltaRows.length,
+  };
+}
+
+async function getGlossaryKvWithUnsyncedDelta(env, ctx = null, { fresh = false } = {}) {
+  if (fresh && env?.DB) {
+    const items = await fetchAllGlossaryTermsForBundle(env.DB);
+    return { items, source: "db", deltaCount: 0 };
+  }
+
+  const bundleRes = await getKvGlossaryBundleCached(env, ctx);
+  if (!Array.isArray(bundleRes?.items)) {
+    if (!env?.DB) return { items: [], source: "db", deltaCount: 0 };
+    const items = await fetchAllGlossaryTermsForBundle(env.DB);
+    return { items, source: "db", deltaCount: 0 };
+  }
+
+  if (!bundleRes.source.startsWith("kv") || !env?.DB) {
+    return {
+      items: bundleRes.items,
+      source: bundleRes.source,
+      deltaCount: 0,
+    };
+  }
+
+  const sinceSqlite = resolveDeltaSinceSqlite(bundleRes.syncedAtSqlite, bundleRes.serverUpdatedAt);
+  if (!sinceSqlite) {
+    const items = await fetchAllGlossaryTermsForBundle(env.DB);
+    return { items, source: "db", deltaCount: 0 };
+  }
+
+  const deltaRows = await getGlossaryTermsUpdatedSinceFromDb(env.DB, sinceSqlite);
+  if (deltaRows.length === 0) {
+    return {
+      items: bundleRes.items,
+      source: bundleRes.source,
+      deltaCount: 0,
+    };
+  }
+
+  const byKey = new Map();
+  for (const item of bundleRes.items) {
+    const norm = normalizeGlossaryTermKey(
+      item?.normalizedTerm ?? item?.term_normalized ?? item?.term ?? ""
+    );
+    if (norm) byKey.set(norm, item);
+  }
+  for (const item of deltaRows) {
+    const norm = normalizeGlossaryTermKey(
+      item?.normalizedTerm ?? item?.term_normalized ?? item?.term ?? ""
+    );
+    if (norm) byKey.set(norm, item);
+  }
+
+  const merged = Array.from(byKey.values()).sort((a, b) => {
+    const lookupDiff = Number(b?.lookupCount ?? 0) - Number(a?.lookupCount ?? 0);
+    if (lookupDiff !== 0) return lookupDiff;
+    const descDiff =
+      (glossaryItemHasDescription(a) ? 0 : 1) - (glossaryItemHasDescription(b) ? 0 : 1);
+    if (descDiff !== 0) return descDiff;
+    return Number(a?.id ?? 0) - Number(b?.id ?? 0);
+  });
+
+  return {
+    items: merged,
+    source: "kv+delta",
+    deltaCount: deltaRows.length,
+  };
+}
+
 async function getExistingGlossaryNormalizedSetFromKv(env, ctx = null) {
   try {
-    const bundleRes = await getKvGlossaryBundleCached(env, ctx);
+    const bundleRes = await getGlossaryKvWithUnsyncedDelta(env, ctx);
     if (!Array.isArray(bundleRes?.items)) return null;
     const set = new Set();
     for (const item of bundleRes.items) {
@@ -730,16 +831,25 @@ async function getQuestionsMissingStudyInfoFromKvOrDb(
 ) {
   const safeLimit = Math.min(Math.max(Number(limit) || 10, 1), 20);
   if (!fresh) {
-    const bundleRes = await getKvQuestionsBundleCached(env, ctx);
-    if (Array.isArray(bundleRes?.questions)) {
-      return bundleRes.questions
+    const mergedRes = await getQuestionsKvWithUnsyncedDelta(env, ctx);
+    if (Array.isArray(mergedRes?.questions)) {
+      const candidates = mergedRes.questions
         .filter((q) => q && !String(q.studyInfo ?? q.study_info ?? "").trim())
         .sort(
           (a, b) =>
             Number(a?.no ?? 0) - Number(b?.no ?? 0) ||
             String(a?.id ?? "").localeCompare(String(b?.id ?? ""))
-        )
-        .slice(0, safeLimit);
+        );
+      if (candidates.length === 0) return [];
+      const slice = candidates.slice(0, safeLimit * 2);
+      if (mergedRes.source.startsWith("kv") && env?.DB) {
+        const existingSet = await getExistingQuestionIdsSubsetFromDb(
+          env.DB,
+          slice.map((q) => q.id)
+        );
+        return slice.filter((q) => existingSet.has(String(q.id))).slice(0, safeLimit);
+      }
+      return slice.slice(0, safeLimit);
     }
   }
   return getQuestionsMissingStudyInfoFromDb(env.DB, safeLimit);
@@ -753,36 +863,37 @@ async function getGlossaryTermsMissingDescriptionFromKvOrDb(
 ) {
   const safeLimit = Math.min(50, Math.max(1, Math.trunc(Number(limit) || 5)));
   if (!fresh) {
-    const bundleRes = await getKvGlossaryBundleCached(env, ctx);
-    if (Array.isArray(bundleRes?.items)) {
-      return bundleRes.items
+    const mergedRes = await getGlossaryKvWithUnsyncedDelta(env, ctx);
+    if (Array.isArray(mergedRes?.items)) {
+      const candidates = mergedRes.items
         .filter((item) => item && !glossaryItemHasDescription(item))
         .sort((a, b) => {
           const lookupDiff = Number(b?.lookupCount ?? 0) - Number(a?.lookupCount ?? 0);
           if (lookupDiff !== 0) return lookupDiff;
           return Number(a?.id ?? 0) - Number(b?.id ?? 0);
-        })
-        .slice(0, safeLimit);
+        });
+      if (candidates.length === 0) return [];
+      const slice = candidates.slice(0, Math.min(100, safeLimit * 2));
+      if (mergedRes.source.startsWith("kv") && env?.DB) {
+        const existingSet = await getExistingGlossaryIdsSubsetFromDb(
+          env.DB,
+          slice.map((item) => item.id)
+        );
+        return slice.filter((item) => existingSet.has(Number(item.id))).slice(0, safeLimit);
+      }
+      return slice.slice(0, safeLimit);
     }
   }
   return getGlossaryTermsMissingDescriptionFromDb(env.DB, safeLimit);
 }
 
-async function getAutoConfigsBundleCached(env, ctx = null, { forceFresh = false } = {}) {
-  const { kv, bindingName } = resolveKvBinding(env);
-  if (!kv || typeof kv.get !== "function") {
-    const [ai, studyInfo, glossary] = env?.DB
-      ? await Promise.all([
-          getAiAutoConfigFromDb(env.DB),
-          getStudyInfoAutoConfigFromDb(env.DB),
-          getGlossaryAutoConfigFromDb(env.DB),
-        ])
-      : [null, null, null];
+async function getAutoConfigsBundleCached(env, _ctx = null, { forceFresh = false } = {}) {
+  if (!env?.DB) {
     return {
       kv: null,
       bindingName: null,
-      configs: { ai, studyInfo, glossary },
-      source: "db",
+      configs: { ai: null, studyInfo: null, glossary: null },
+      source: "memory",
     };
   }
 
@@ -790,151 +901,78 @@ async function getAutoConfigsBundleCached(env, ctx = null, { forceFresh = false 
   if (
     !forceFresh &&
     cachedAutoConfigsSnapshot &&
-    cachedAutoConfigsSnapshot.bindingName === bindingName &&
+    cachedAutoConfigsSnapshot.db === env.DB &&
     nowMs - cachedAutoConfigsSnapshot.fetchedAtMs < AUTO_CONFIGS_MEMORY_TTL_MS &&
     cachedAutoConfigsSnapshot.configs?.ai &&
     cachedAutoConfigsSnapshot.configs?.studyInfo &&
     cachedAutoConfigsSnapshot.configs?.glossary
   ) {
     return {
-      kv,
-      bindingName,
+      kv: null,
+      bindingName: null,
       configs: cachedAutoConfigsSnapshot.configs,
-      source: "kv_memory",
+      source: "memory",
     };
   }
 
-  let configs = null;
-  let source = "kv";
-  if (!forceFresh) {
-    try {
-      const raw = await kv.get("auto_configs_bundle");
-      if (raw) {
-        const parsed = JSON.parse(raw);
-        if (parsed?.ai && parsed?.studyInfo && parsed?.glossary) {
-          configs = {
-            ai: parsed.ai,
-            studyInfo: parsed.studyInfo,
-            glossary: parsed.glossary,
-          };
-          source = "kv";
-        }
-      }
-    } catch (err) {
-      console.error("[KV_CACHE] auto_configs_bundle read failed:", err);
-    }
-  }
-
-  if (!configs && env?.DB) {
-    const [ai, studyInfo, glossary] = await Promise.all([
-      getAiAutoConfigFromDb(env.DB),
-      getStudyInfoAutoConfigFromDb(env.DB),
-      getGlossaryAutoConfigFromDb(env.DB),
-    ]);
-    configs = { ai, studyInfo, glossary };
-    source = "db";
-    if (typeof kv.put === "function") {
-      const putPromise = kv.put(
-        "auto_configs_bundle",
-        JSON.stringify({
-          updatedAt: new Date(nowMs).toISOString(),
-          ai,
-          studyInfo,
-          glossary,
-        })
-      );
-      if (ctx && typeof ctx.waitUntil === "function") {
-        scheduleKvTask(ctx, putPromise);
-      } else {
-        await putPromise.catch((err) =>
-          console.error("[KV_CACHE] auto_configs_bundle write failed:", err)
-        );
-      }
-    }
-  }
-
-  if (configs) {
-    cachedAutoConfigsSnapshot = {
-      bindingName,
-      configs,
-      fetchedAtMs: Date.now(),
-    };
-  }
+  const [ai, studyInfo, glossary] = await Promise.all([
+    getAiAutoConfigFromDb(env.DB),
+    getStudyInfoAutoConfigFromDb(env.DB),
+    getGlossaryAutoConfigFromDb(env.DB),
+  ]);
+  const configs = { ai, studyInfo, glossary };
+  cachedAutoConfigsSnapshot = {
+    db: env.DB,
+    configs,
+    fetchedAtMs: Date.now(),
+  };
 
   return {
-    kv,
-    bindingName,
-    configs: configs || { ai: null, studyInfo: null, glossary: null },
-    source: configs ? source : "db",
+    kv: null,
+    bindingName: null,
+    configs,
+    source: "db",
   };
 }
 
-async function updateAutoConfigsBundleInKv(env, ctx = null, partial = {}) {
-  const { kv, bindingName } = resolveKvBinding(env);
-  if (!kv || typeof kv.put !== "function") return null;
-
-  let base = null;
-  if (
-    cachedAutoConfigsSnapshot &&
-    cachedAutoConfigsSnapshot.bindingName === bindingName &&
-    cachedAutoConfigsSnapshot.configs
-  ) {
-    base = cachedAutoConfigsSnapshot.configs;
-  } else if (typeof kv.get === "function") {
-    try {
-      const raw = await kv.get("auto_configs_bundle");
-      if (raw) {
-        const parsed = JSON.parse(raw);
-        if (parsed && typeof parsed === "object") {
-          base = {
-            ai: parsed.ai || null,
-            studyInfo: parsed.studyInfo || null,
-            glossary: parsed.glossary || null,
-          };
-        }
-      }
-    } catch {
-      // ignore
-    }
-  }
+async function updateAutoConfigsBundleInKv(env, _ctx = null, partial = {}) {
+  const base =
+    cachedAutoConfigsSnapshot && cachedAutoConfigsSnapshot.db === env?.DB
+      ? cachedAutoConfigsSnapshot.configs
+      : null;
 
   const nextAi = partial.ai !== undefined ? partial.ai : base?.ai || null;
   const nextStudyInfo = partial.studyInfo !== undefined ? partial.studyInfo : base?.studyInfo || null;
   const nextGlossary = partial.glossary !== undefined ? partial.glossary : base?.glossary || null;
 
-  const missingPromises = [];
-  if (!nextAi && env?.DB) missingPromises.push(getAiAutoConfigFromDb(env.DB).then((v) => ["ai", v]));
-  if (!nextStudyInfo && env?.DB) {
-    missingPromises.push(getStudyInfoAutoConfigFromDb(env.DB).then((v) => ["studyInfo", v]));
-  }
-  if (!nextGlossary && env?.DB) {
-    missingPromises.push(getGlossaryAutoConfigFromDb(env.DB).then((v) => ["glossary", v]));
-  }
   const resolvedConfigs = {
     ai: nextAi,
     studyInfo: nextStudyInfo,
     glossary: nextGlossary,
   };
-  if (missingPromises.length > 0) {
-    const entries = await Promise.all(missingPromises).catch(() => []);
-    for (const [k, v] of entries) {
-      resolvedConfigs[k] = v;
+
+  if (env?.DB) {
+    const missingPromises = [];
+    if (!resolvedConfigs.ai) missingPromises.push(getAiAutoConfigFromDb(env.DB).then((v) => ["ai", v]));
+    if (!resolvedConfigs.studyInfo) {
+      missingPromises.push(getStudyInfoAutoConfigFromDb(env.DB).then((v) => ["studyInfo", v]));
+    }
+    if (!resolvedConfigs.glossary) {
+      missingPromises.push(getGlossaryAutoConfigFromDb(env.DB).then((v) => ["glossary", v]));
+    }
+    if (missingPromises.length > 0) {
+      const entries = await Promise.all(missingPromises).catch(() => []);
+      for (const [k, v] of entries) {
+        resolvedConfigs[k] = v;
+      }
     }
   }
 
   cachedAutoConfigsSnapshot = {
-    bindingName,
+    db: env?.DB || null,
     configs: resolvedConfigs,
     fetchedAtMs: Date.now(),
   };
-
-  await kv.put(
-    "auto_configs_bundle",
-    JSON.stringify({
-      updatedAt: new Date().toISOString(),
-      ...resolvedConfigs,
-    })
-  );
 
   return resolvedConfigs;
 }
@@ -1111,380 +1149,14 @@ async function fetchAllGlossaryTermsForBundle(db) {
   return items;
 }
 
-async function recordQuestionsMutationInKv(
-  env,
-  ctx,
-  {
-    action = "update",
-    upsertedQuestions = [],
-    deletedIds = [],
-    studyInfoEntries = [],
-    fullRefresh = false,
-    totalCount = null,
-    syncedBy = "system",
-  } = {}
-) {
-  const { kv, bindingName } = resolveKvBinding(env);
-  if (!kv || typeof kv.put !== "function") return;
-
-  invalidateCacheMetaMemory();
-
-  const task = (async () => {
-    const nowMs = Date.now();
-    const nowIso = new Date(nowMs).toISOString();
-    const version = `q_${nowMs}`;
-
-    let existingMeta = null;
-    try {
-      const metaRaw = await kv.get("cache_meta");
-      if (metaRaw) existingMeta = JSON.parse(metaRaw);
-    } catch (err) {
-      console.error("[KV_CACHE] cache_meta read during mutation failed:", err);
-    }
-
-    let lastDeletedAt = existingMeta?.lastDeletedAt || null;
-    if (Array.isArray(deletedIds) && deletedIds.length > 0) {
-      const deletedRes = await appendDeletedQuestionsLog(kv, deletedIds, nowIso);
-      lastDeletedAt = deletedRes.lastDeletedAt || nowIso;
-    }
-
-    let finalQuestionsCount =
-      typeof totalCount === "number" && Number.isFinite(totalCount)
-        ? totalCount
-        : existingMeta?.questionsCount ?? null;
-
-    if (fullRefresh && env.DB) {
-      const rawQuestions = await getQuestionsFromDb(env.DB, {});
-      const publicQuestions = rawQuestions.map((q) => stripUserSubmissionFields(q));
-      finalQuestionsCount = publicQuestions.length;
-      const meta = {
-        ...(existingMeta || {}),
-        version,
-        updatedAt: nowIso,
-        serverUpdatedAt: nowIso,
-        questionsServerUpdatedAt: nowIso,
-        glossaryServerUpdatedAt: existingMeta?.glossaryServerUpdatedAt || null,
-        lastDeletedAt,
-        questionsCount: finalQuestionsCount,
-        glossaryCount: existingMeta?.glossaryCount ?? null,
-        syncedBy,
-        trigger: action,
-        bindingName,
-      };
-      meta.etag = buildBundleEtag(meta, "all");
-
-      await Promise.all([
-        kv.put(
-          "questions_bundle",
-          JSON.stringify({
-            version,
-            etag: meta.etag,
-            updatedAt: nowIso,
-            serverUpdatedAt: nowIso,
-            count: publicQuestions.length,
-            questions: publicQuestions,
-          })
-        ),
-        kv.put("cache_meta", JSON.stringify(meta)),
-      ]);
-      cachedMetaSnapshot = { bindingName, meta, fetchedAtMs: Date.now() };
-      cachedQuestionsBundleSnapshot = {
-        bindingName,
-        questions: publicQuestions,
-        serverUpdatedAt: nowIso,
-        version,
-        fetchedAtMs: Date.now(),
-      };
-      return;
-    }
-
-    // Small targeted mutation: patch existing KV bundle in place if present (0 extra D1 reads)
-    const shouldPatchBundle =
-      (Array.isArray(upsertedQuestions) && upsertedQuestions.length > 0) ||
-      (Array.isArray(deletedIds) && deletedIds.length > 0) ||
-      (Array.isArray(studyInfoEntries) && studyInfoEntries.length > 0);
-
-    let bundlePutPromise = null;
-    let patchedSnapshotQuestions = null;
-    if (shouldPatchBundle) {
-      try {
-        const cachedRaw = await kv.get("questions_bundle");
-        if (cachedRaw) {
-          const parsedBundle = JSON.parse(cachedRaw);
-          if (Array.isArray(parsedBundle?.questions)) {
-            const byId = new Map();
-            for (const q of parsedBundle.questions) {
-              if (q?.id !== undefined) byId.set(String(q.id), stripUserSubmissionFields(q));
-            }
-            for (const rawDelId of deletedIds || []) {
-              const delId = String(rawDelId ?? "").trim();
-              if (delId) byId.delete(delId);
-            }
-            for (const q of upsertedQuestions || []) {
-              if (q?.id !== undefined) {
-                const cleaned = stripUserSubmissionFields(q);
-                byId.set(String(cleaned.id), { ...cleaned, updatedAt: nowIso });
-              }
-            }
-            for (const entry of studyInfoEntries || []) {
-              const id = String(entry?.id ?? "").trim();
-              if (!id || !byId.has(id)) continue;
-              byId.set(id, {
-                ...byId.get(id),
-                studyInfo: String(entry.studyInfo ?? ""),
-                updatedAt: nowIso,
-              });
-            }
-
-            const patchedQuestions = Array.from(byId.values()).sort(
-              (a, b) => Number(a.no ?? 0) - Number(b.no ?? 0) || String(a.id).localeCompare(String(b.id))
-            );
-            patchedSnapshotQuestions = patchedQuestions;
-            finalQuestionsCount = patchedQuestions.length;
-
-            const nextEtag = buildBundleEtag(
-              { version, questionsCount: finalQuestionsCount, lastDeletedAt },
-              "all"
-            );
-            bundlePutPromise = kv.put(
-              "questions_bundle",
-              JSON.stringify({
-                version,
-                etag: nextEtag,
-                updatedAt: nowIso,
-                serverUpdatedAt: nowIso,
-                count: patchedQuestions.length,
-                questions: patchedQuestions,
-              })
-            );
-          }
-        }
-      } catch (patchErr) {
-        console.error("[KV_CACHE] questions_bundle patch failed:", patchErr);
-      }
-    }
-
-    const meta = {
-      ...(existingMeta || {}),
-      version,
-      updatedAt: nowIso,
-      serverUpdatedAt: nowIso,
-      questionsServerUpdatedAt: nowIso,
-      glossaryServerUpdatedAt: existingMeta?.glossaryServerUpdatedAt || null,
-      lastDeletedAt,
-      questionsCount: finalQuestionsCount,
-      glossaryCount: existingMeta?.glossaryCount ?? null,
-      syncedBy,
-      trigger: action,
-      bindingName,
-    };
-    meta.etag = buildBundleEtag(meta, "all");
-
-    const writes = [kv.put("cache_meta", JSON.stringify(meta))];
-    if (bundlePutPromise) writes.push(bundlePutPromise);
-    await Promise.all(writes);
-    cachedMetaSnapshot = { bindingName, meta, fetchedAtMs: Date.now() };
-    if (Array.isArray(patchedSnapshotQuestions)) {
-      cachedQuestionsBundleSnapshot = {
-        bindingName,
-        questions: patchedSnapshotQuestions,
-        serverUpdatedAt: nowIso,
-        version,
-        fetchedAtMs: Date.now(),
-      };
-    } else {
-      cachedQuestionsBundleSnapshot = null;
-    }
-  })();
-
-  const pending = scheduleKvTask(ctx, task);
-  if (pending) await pending;
+async function recordQuestionsMutationInKv() {
+  // Intentionally no-op: questions & study_info save to D1 only.
+  // KV bundles are updated exclusively via explicit admin sync (/api/admin/cache/sync-kv).
 }
 
-async function recordGlossaryMutationInKv(
-  env,
-  ctx,
-  {
-    action = "glossary_update",
-    upsertedItems = [],
-    deletedNormalizedTerms = [],
-    fullRefresh = false,
-    syncedBy = "system",
-  } = {}
-) {
-  const { kv, bindingName } = resolveKvBinding(env);
-  if (!kv || typeof kv.put !== "function") return;
-
-  cachedMetaSnapshot = null;
-
-  const task = (async () => {
-    const nowMs = Date.now();
-    const nowIso = new Date(nowMs).toISOString();
-
-    let existingMeta = null;
-    try {
-      const metaRaw = await kv.get("cache_meta");
-      if (metaRaw) existingMeta = JSON.parse(metaRaw);
-    } catch (err) {
-      console.error("[KV_CACHE] cache_meta read during glossary mutation failed:", err);
-    }
-
-    const version = existingMeta?.version || `g_${nowMs}`;
-
-    if (fullRefresh && env.DB) {
-      const items = await fetchAllGlossaryTermsForBundle(env.DB);
-      const glossaryServerUpdatedAt = getLatestUpdatedAtIso(items, nowIso);
-      const meta = {
-        ...(existingMeta || {}),
-        version,
-        updatedAt: nowIso,
-        serverUpdatedAt: existingMeta?.questionsServerUpdatedAt || existingMeta?.serverUpdatedAt || nowIso,
-        questionsServerUpdatedAt: existingMeta?.questionsServerUpdatedAt || null,
-        glossaryServerUpdatedAt,
-        lastDeletedAt: existingMeta?.lastDeletedAt || null,
-        questionsCount: existingMeta?.questionsCount ?? null,
-        glossaryCount: items.length,
-        syncedBy,
-        trigger: action,
-        bindingName,
-      };
-      meta.etag = buildBundleEtag(meta, "all");
-
-      await Promise.all([
-        kv.put(
-          "glossary_bundle",
-          JSON.stringify({
-            version,
-            updatedAt: nowIso,
-            serverUpdatedAt: glossaryServerUpdatedAt,
-            count: items.length,
-            items,
-          })
-        ),
-        kv.put("cache_meta", JSON.stringify(meta)),
-      ]);
-      cachedMetaSnapshot = { bindingName, meta, fetchedAtMs: Date.now() };
-      cachedGlossaryBundleSnapshot = {
-        bindingName,
-        items,
-        serverUpdatedAt: glossaryServerUpdatedAt,
-        version,
-        fetchedAtMs: Date.now(),
-      };
-      return;
-    }
-
-    let finalGlossaryCount = existingMeta?.glossaryCount ?? null;
-    let bundlePutPromise = null;
-    let patchedSnapshotItems = null;
-
-    const shouldPatchBundle =
-      (Array.isArray(upsertedItems) && upsertedItems.length > 0) ||
-      (Array.isArray(deletedNormalizedTerms) && deletedNormalizedTerms.length > 0);
-
-    if (shouldPatchBundle) {
-      try {
-        let baseItems = null;
-        if (
-          cachedGlossaryBundleSnapshot &&
-          cachedGlossaryBundleSnapshot.bindingName === bindingName &&
-          Array.isArray(cachedGlossaryBundleSnapshot.items)
-        ) {
-          baseItems = cachedGlossaryBundleSnapshot.items;
-        } else {
-          const cachedRaw = await kv.get("glossary_bundle");
-          if (cachedRaw) {
-            const parsedBundle = JSON.parse(cachedRaw);
-            if (Array.isArray(parsedBundle?.items)) {
-              baseItems = parsedBundle.items;
-            }
-          }
-        }
-
-        if (Array.isArray(baseItems)) {
-          const byKey = new Map();
-          for (const item of baseItems) {
-            const norm = normalizeGlossaryTermKey(
-              item?.normalizedTerm ?? item?.term_normalized ?? item?.term ?? ""
-            );
-            if (norm) byKey.set(norm, item);
-          }
-          for (const rawDel of deletedNormalizedTerms || []) {
-            const norm = normalizeGlossaryTermKey(rawDel);
-            if (norm) byKey.delete(norm);
-          }
-          for (const item of upsertedItems || []) {
-            const norm = normalizeGlossaryTermKey(
-              item?.normalizedTerm ?? item?.term_normalized ?? item?.term ?? ""
-            );
-            if (norm) {
-              byKey.set(norm, { ...item, updatedAt: item?.updatedAt || nowIso });
-            }
-          }
-
-          const patchedItems = Array.from(byKey.values()).sort((a, b) => {
-            const lookupDiff = Number(b?.lookupCount ?? 0) - Number(a?.lookupCount ?? 0);
-            if (lookupDiff !== 0) return lookupDiff;
-            const descDiff =
-              (glossaryItemHasDescription(a) ? 0 : 1) - (glossaryItemHasDescription(b) ? 0 : 1);
-            if (descDiff !== 0) return descDiff;
-            return Number(a?.id ?? 0) - Number(b?.id ?? 0);
-          });
-
-          patchedSnapshotItems = patchedItems;
-          finalGlossaryCount = patchedItems.length;
-          bundlePutPromise = kv.put(
-            "glossary_bundle",
-            JSON.stringify({
-              version,
-              updatedAt: nowIso,
-              serverUpdatedAt: nowIso,
-              count: patchedItems.length,
-              items: patchedItems,
-            })
-          );
-        }
-      } catch (patchErr) {
-        console.error("[KV_CACHE] glossary_bundle patch failed:", patchErr);
-      }
-    }
-
-    const meta = {
-      ...(existingMeta || {}),
-      version,
-      updatedAt: nowIso,
-      serverUpdatedAt: existingMeta?.questionsServerUpdatedAt || existingMeta?.serverUpdatedAt || nowIso,
-      questionsServerUpdatedAt: existingMeta?.questionsServerUpdatedAt || null,
-      glossaryServerUpdatedAt: nowIso,
-      lastDeletedAt: existingMeta?.lastDeletedAt || null,
-      questionsCount: existingMeta?.questionsCount ?? null,
-      glossaryCount: finalGlossaryCount,
-      syncedBy,
-      trigger: action,
-      bindingName,
-    };
-    meta.etag = buildBundleEtag(meta, "all");
-
-    const writes = [kv.put("cache_meta", JSON.stringify(meta))];
-    if (bundlePutPromise) writes.push(bundlePutPromise);
-    await Promise.all(writes);
-
-    cachedMetaSnapshot = { bindingName, meta, fetchedAtMs: Date.now() };
-    if (Array.isArray(patchedSnapshotItems)) {
-      cachedGlossaryBundleSnapshot = {
-        bindingName,
-        items: patchedSnapshotItems,
-        serverUpdatedAt: nowIso,
-        version,
-        fetchedAtMs: Date.now(),
-      };
-    } else {
-      cachedGlossaryBundleSnapshot = null;
-    }
-  })();
-
-  const pending = scheduleKvTask(ctx, task);
-  if (pending) await pending;
+async function recordGlossaryMutationInKv() {
+  // Intentionally no-op: glossary_terms save to D1 only.
+  // KV bundles are updated exclusively via explicit admin sync (/api/admin/cache/sync-kv).
 }
 
 async function syncAllBundlesToKv(env, { syncedBy = "system", trigger = "manual" } = {}) {
@@ -1498,6 +1170,7 @@ async function syncAllBundlesToKv(env, { syncedBy = "system", trigger = "manual"
       version: null,
       etag: null,
       syncedAt: null,
+      syncedAtSqlite: null,
       serverUpdatedAt: null,
       questionsServerUpdatedAt: null,
       glossaryServerUpdatedAt: null,
@@ -1512,7 +1185,25 @@ async function syncAllBundlesToKv(env, { syncedBy = "system", trigger = "manual"
   invalidateCacheMetaMemory();
   const nowMs = Date.now();
   const nowIso = new Date(nowMs).toISOString();
+  const syncedAtSqlite = formatUtcSqliteDateTime(nowMs - 2000);
   const version = `v_${nowMs}`;
+
+  let previousKvQuestionIds = [];
+  if (typeof availableKv.get === "function") {
+    try {
+      const prevRaw = await availableKv.get("questions_bundle");
+      if (prevRaw) {
+        const prevParsed = JSON.parse(prevRaw);
+        if (Array.isArray(prevParsed?.questions)) {
+          previousKvQuestionIds = prevParsed.questions
+            .map((q) => String(q?.id ?? "").trim())
+            .filter(Boolean);
+        }
+      }
+    } catch {
+      // ignore previous KV bundle parse failure
+    }
+  }
 
   const [rawQuestions, glossaryItems, deletedEntries, aiCfg, studyCfg, glossaryCfg] = await Promise.all([
     getQuestionsFromDb(env.DB, {}),
@@ -1524,16 +1215,29 @@ async function syncAllBundlesToKv(env, { syncedBy = "system", trigger = "manual"
   ]);
 
   const questions = rawQuestions.map((q) => stripUserSubmissionFields(q));
+  const currentQuestionIdSet = new Set(questions.map((q) => String(q.id)));
+  const newlyDeletedIds = previousKvQuestionIds.filter((id) => !currentQuestionIdSet.has(id));
+
+  let lastDeletedAt =
+    deletedEntries.length > 0 ? deletedEntries[deletedEntries.length - 1].deletedAt : null;
+  let kvPutCount = 3;
+  if (newlyDeletedIds.length > 0) {
+    const delRes = await appendDeletedQuestionsLog(availableKv, newlyDeletedIds, nowIso);
+    if (delRes.lastDeletedAt) {
+      lastDeletedAt = delRes.lastDeletedAt;
+    }
+    kvPutCount += 1;
+  }
+
   const latestQ = getLatestUpdatedAtIso(questions, nowIso);
   const questionsServerUpdatedAt =
     parseIsoOrSqliteMs(latestQ) >= nowMs ? latestQ : nowIso;
   const glossaryServerUpdatedAt = getLatestUpdatedAtIso(glossaryItems, nowIso);
-  const lastDeletedAt =
-    deletedEntries.length > 0 ? deletedEntries[deletedEntries.length - 1].deletedAt : null;
 
   const meta = {
     version,
     updatedAt: nowIso,
+    syncedAtSqlite,
     serverUpdatedAt: questionsServerUpdatedAt,
     questionsServerUpdatedAt,
     glossaryServerUpdatedAt,
@@ -1546,12 +1250,6 @@ async function syncAllBundlesToKv(env, { syncedBy = "system", trigger = "manual"
   };
   meta.etag = buildBundleEtag(meta, "all");
 
-  const autoConfigs = {
-    ai: aiCfg,
-    studyInfo: studyCfg,
-    glossary: glossaryCfg,
-  };
-
   await Promise.all([
     availableKv.put(
       "questions_bundle",
@@ -1559,6 +1257,7 @@ async function syncAllBundlesToKv(env, { syncedBy = "system", trigger = "manual"
         version,
         etag: meta.etag,
         updatedAt: nowIso,
+        syncedAtSqlite,
         serverUpdatedAt: questionsServerUpdatedAt,
         count: questions.length,
         questions,
@@ -1569,16 +1268,10 @@ async function syncAllBundlesToKv(env, { syncedBy = "system", trigger = "manual"
       JSON.stringify({
         version,
         updatedAt: nowIso,
+        syncedAtSqlite,
         serverUpdatedAt: glossaryServerUpdatedAt,
         count: glossaryItems.length,
         items: glossaryItems,
-      })
-    ),
-    availableKv.put(
-      "auto_configs_bundle",
-      JSON.stringify({
-        updatedAt: nowIso,
-        ...autoConfigs,
       })
     ),
     availableKv.put("cache_meta", JSON.stringify(meta)),
@@ -1589,6 +1282,7 @@ async function syncAllBundlesToKv(env, { syncedBy = "system", trigger = "manual"
     bindingName,
     questions,
     serverUpdatedAt: questionsServerUpdatedAt,
+    syncedAtSqlite,
     version,
     fetchedAtMs: Date.now(),
   };
@@ -1596,12 +1290,17 @@ async function syncAllBundlesToKv(env, { syncedBy = "system", trigger = "manual"
     bindingName,
     items: glossaryItems,
     serverUpdatedAt: glossaryServerUpdatedAt,
+    syncedAtSqlite,
     version,
     fetchedAtMs: Date.now(),
   };
   cachedAutoConfigsSnapshot = {
-    bindingName,
-    configs: autoConfigs,
+    db: env.DB,
+    configs: {
+      ai: aiCfg,
+      studyInfo: studyCfg,
+      glossary: glossaryCfg,
+    },
     fetchedAtMs: Date.now(),
   };
 
@@ -1609,10 +1308,12 @@ async function syncAllBundlesToKv(env, { syncedBy = "system", trigger = "manual"
     ok: true,
     kvBound: true,
     bindingName,
-    kvPutCount: 4,
+    kvPutCount,
+    newlyDeletedLoggedCount: newlyDeletedIds.length,
     version,
     etag: meta.etag,
     syncedAt: nowIso,
+    syncedAtSqlite,
     serverUpdatedAt: questionsServerUpdatedAt,
     questionsServerUpdatedAt,
     glossaryServerUpdatedAt,
@@ -2113,7 +1814,7 @@ async function generateAiQuestionsWithGemini(
 
   let existingSummary = "";
   try {
-    const bundleRes = await getKvQuestionsBundleCached(env, options?.ctx || null);
+    const bundleRes = await getQuestionsKvWithUnsyncedDelta(env, options?.ctx || null);
     const existing = Array.isArray(bundleRes?.questions)
       ? bundleRes.questions
       : await getQuestionsFromDb(db);
@@ -2915,7 +2616,7 @@ async function executeGlossaryAutoCollectionTask(
   if (extractFromQuestions !== false) {
     const [questionsRes, existingGlossarySet] = !fresh
       ? await Promise.all([
-          getKvQuestionsBundleCached(env, ctx),
+          getQuestionsKvWithUnsyncedDelta(env, ctx),
           getExistingGlossaryNormalizedSetFromKv(env, ctx),
         ])
       : [null, null];
@@ -2991,24 +2692,21 @@ async function lookupOrGenerateGlossaryTerm(
             item?.normalizedTerm ?? item?.term_normalized ?? item?.term ?? ""
           ) === validated.normalized
       );
-      if (matched) {
+      if (matched && glossaryItemHasDescription(matched)) {
         existing = { ...matched };
         dataSource = bundleRes.source.startsWith("kv") ? "kv" : "db";
-      } else if (!autoGenerate) {
-        return {
-          found: false,
-          cached: false,
-          generated: false,
-          dataSource: bundleRes.source.startsWith("kv") ? "kv" : "db",
-          glossary: null,
-          term: validated.term,
-        };
+      } else if (matched) {
+        dataSource = bundleRes.source.startsWith("kv") ? "kv" : "db";
       }
     }
   }
 
   if (!existing) {
-    existing = await getGlossaryTermFromDb(db, validated.term, { incrementLookup: false });
+    const dbRow = await getGlossaryTermFromDb(db, validated.term, { incrementLookup: false });
+    if (dbRow) {
+      existing = dbRow;
+      dataSource = "db";
+    }
   }
 
   if (!shouldForce && existing && existing.hasDescription) {
@@ -6247,7 +5945,7 @@ export default {
           url.searchParams.get("bypassKv") === "true";
         const [questionsRes, existingGlossarySet] = !fresh
           ? await Promise.all([
-              getKvQuestionsBundleCached(env, ctx),
+              getQuestionsKvWithUnsyncedDelta(env, ctx),
               getExistingGlossaryNormalizedSetFromKv(env, ctx),
             ])
           : [null, null];
@@ -6541,7 +6239,7 @@ export default {
           if (cfgRes?.configs?.ai) {
             return jsonResponse({
               ok: true,
-              dataSource: cfgRes.source.startsWith("kv") ? "kv" : "db",
+              dataSource: cfgRes.source === "memory" ? "memory" : "db",
               cronSchedule: "* * * * *",
               config: cfgRes.configs.ai,
               availableModels: SUPPORTED_AI_MODELS,
@@ -6730,12 +6428,12 @@ export default {
         if (!fresh) {
           const [cfgRes, questionsRes] = await Promise.all([
             getAutoConfigsBundleCached(env, ctx),
-            getKvQuestionsBundleCached(env, ctx),
+            getQuestionsKvWithUnsyncedDelta(env, ctx),
           ]);
           if (cfgRes?.configs?.studyInfo && Array.isArray(questionsRes?.questions)) {
             const stats = computeStudyInfoStatsFromQuestions(questionsRes.questions);
             const dataSource =
-              cfgRes.source.startsWith("kv") && questionsRes.source.startsWith("kv") ? "kv" : "db";
+              cfgRes.source === "memory" && questionsRes.source.startsWith("kv") ? "kv" : "db";
             return jsonResponse({
               ok: true,
               dataSource,
@@ -6834,7 +6532,7 @@ export default {
           }
         }
 
-        const qRes = await getKvQuestionsBundleCached(env, ctx).catch(() => null);
+        const qRes = await getQuestionsKvWithUnsyncedDelta(env, ctx).catch(() => null);
         const stats = Array.isArray(qRes?.questions)
           ? computeStudyInfoStatsFromQuestions(qRes.questions)
           : await getStudyInfoStatsFromDb(env.DB);
@@ -6916,7 +6614,7 @@ export default {
           lastError: null,
         });
         await updateAutoConfigsBundleInKv(env, ctx, { studyInfo: savedConfig }).catch(() => {});
-        const qRes = await getKvQuestionsBundleCached(env, ctx).catch(() => null);
+        const qRes = await getQuestionsKvWithUnsyncedDelta(env, ctx).catch(() => null);
         const stats = Array.isArray(qRes?.questions)
           ? computeStudyInfoStatsFromQuestions(qRes.questions)
           : await getStudyInfoStatsFromDb(env.DB);
@@ -6973,8 +6671,8 @@ export default {
         if (!fresh) {
           const [cfgRes, glossaryRes, questionsRes] = await Promise.all([
             getAutoConfigsBundleCached(env, ctx),
-            getKvGlossaryBundleCached(env, ctx),
-            getKvQuestionsBundleCached(env, ctx),
+            getGlossaryKvWithUnsyncedDelta(env, ctx),
+            getQuestionsKvWithUnsyncedDelta(env, ctx),
           ]);
           if (
             cfgRes?.configs?.glossary &&
@@ -6991,7 +6689,7 @@ export default {
               totalQuestions: questionsRes.questions.length,
             };
             const dataSource =
-              cfgRes.source.startsWith("kv") &&
+              cfgRes.source === "memory" &&
               glossaryRes.source.startsWith("kv") &&
               questionsRes.source.startsWith("kv")
                 ? "kv"
@@ -7096,8 +6794,8 @@ export default {
         }
 
         const [glossaryRes, questionsRes] = await Promise.all([
-          getKvGlossaryBundleCached(env, ctx),
-          getKvQuestionsBundleCached(env, ctx),
+          getGlossaryKvWithUnsyncedDelta(env, ctx),
+          getQuestionsKvWithUnsyncedDelta(env, ctx),
         ]);
         let stats;
         if (Array.isArray(glossaryRes?.items) && Array.isArray(questionsRes?.questions)) {
@@ -7149,7 +6847,6 @@ export default {
             keys: [
               "questions_bundle",
               "glossary_bundle",
-              "auto_configs_bundle",
               "cache_meta",
               "questions_deleted_log",
             ],
@@ -7165,7 +6862,6 @@ export default {
           keys: [
             "questions_bundle",
             "glossary_bundle",
-            "auto_configs_bundle",
             "cache_meta",
             "questions_deleted_log",
           ],
@@ -7284,8 +6980,8 @@ export default {
         await updateAutoConfigsBundleInKv(env, ctx, { glossary: savedConfig }).catch(() => {});
 
         const [glossaryRes, questionsRes] = await Promise.all([
-          getKvGlossaryBundleCached(env, ctx),
-          getKvQuestionsBundleCached(env, ctx),
+          getGlossaryKvWithUnsyncedDelta(env, ctx),
+          getQuestionsKvWithUnsyncedDelta(env, ctx),
         ]);
         let stats;
         if (Array.isArray(glossaryRes?.items) && Array.isArray(questionsRes?.questions)) {
@@ -7405,7 +7101,7 @@ export default {
           const uniqueIds = [...new Set(body.questionIds.map((id) => String(id ?? "").trim()).filter(Boolean))].slice(0, 20);
           let bundleMap = null;
           if (!fresh) {
-            const bundleRes = await getKvQuestionsBundleCached(env, ctx);
+            const bundleRes = await getQuestionsKvWithUnsyncedDelta(env, ctx);
             if (Array.isArray(bundleRes?.questions)) {
               bundleMap = new Map(bundleRes.questions.map((q) => [String(q.id), q]));
               if (bundleRes.source?.startsWith("kv")) targetSource = "kv";
@@ -7420,23 +7116,9 @@ export default {
           targets = fetched.filter((q) => q && (force || !String(q.studyInfo ?? "").trim()));
         } else {
           if (!fresh) {
-            const bundleRes = await getKvQuestionsBundleCached(env, ctx);
-            if (Array.isArray(bundleRes?.questions)) {
-              if (bundleRes.source?.startsWith("kv")) targetSource = "kv";
-              targets = bundleRes.questions
-                .filter((q) => q && !String(q.studyInfo ?? q.study_info ?? "").trim())
-                .sort(
-                  (a, b) =>
-                    Number(a?.no ?? 0) - Number(b?.no ?? 0) ||
-                    String(a?.id ?? "").localeCompare(String(b?.id ?? ""))
-                )
-                .slice(0, limit);
-            } else {
-              targets = await getQuestionsMissingStudyInfoFromDb(env.DB, limit);
-            }
-          } else {
-            targets = await getQuestionsMissingStudyInfoFromDb(env.DB, limit);
+            targetSource = "kv";
           }
+          targets = await getQuestionsMissingStudyInfoFromKvOrDb(env, limit, ctx, { fresh });
         }
 
         if (targets.length === 0) {
@@ -8567,7 +8249,7 @@ export default {
         let extractedCount = 0;
         if (config.extractFromQuestions !== false) {
           const [questionsRes, existingGlossarySet] = await Promise.all([
-            getKvQuestionsBundleCached(env, ctx),
+            getQuestionsKvWithUnsyncedDelta(env, ctx),
             getExistingGlossaryNormalizedSetFromKv(env, ctx),
           ]);
           const preloadedQuestions = Array.isArray(questionsRes?.questions)

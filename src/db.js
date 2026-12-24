@@ -314,6 +314,10 @@ export const GLOSSARY_TERMS_INDEX_SQL = `
 CREATE INDEX IF NOT EXISTS idx_glossary_terms_term
 ON glossary_terms (term_normalized)`;
 
+export const GLOSSARY_TERMS_UPDATED_AT_INDEX_SQL = `
+CREATE INDEX IF NOT EXISTS idx_glossary_terms_updated_at
+ON glossary_terms (updated_at)`;
+
 export const APP_VERSIONS_TABLE_SQL = `
 CREATE TABLE IF NOT EXISTS app_versions (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -923,6 +927,7 @@ export async function ensureQuestionsSchema(db, options = {}) {
         db.prepare(FCM_REMINDER_LOGS_DATE_INDEX_SQL),
         db.prepare(GLOSSARY_TERMS_TABLE_SQL),
         db.prepare(GLOSSARY_TERMS_INDEX_SQL),
+        db.prepare(GLOSSARY_TERMS_UPDATED_AT_INDEX_SQL),
         db.prepare(APP_VERSIONS_TABLE_SQL),
         db.prepare(APP_VERSIONS_CURRENT_INDEX_SQL),
         db.prepare(APP_VERSIONS_CREATED_INDEX_SQL),
@@ -1294,6 +1299,60 @@ export async function getQuestionsMissingStudyInfoFromDb(db, limit = 10) {
       studyInfo: String(row.study_info ?? ""),
     };
   });
+}
+
+export async function getQuestionsUpdatedSinceFromDb(db, sinceUpdatedAt) {
+  await ensureQuestionsSchema(db);
+  const normalizedSince = normalizeSqliteUtcDateTime(sinceUpdatedAt);
+  if (!normalizedSince) return [];
+
+  const res = await db
+    .prepare(
+      `SELECT id, no, category, author_key, level, topic, q, options, answer, explain, study_info, updated_at
+       FROM questions
+       WHERE updated_at >= ?1
+       ORDER BY no ASC, id ASC`
+    )
+    .bind(normalizedSince)
+    .all();
+
+  return (res?.results || []).map((row) => {
+    let parsedOptions = [];
+    try {
+      const val = JSON.parse(row.options);
+      parsedOptions = Array.isArray(val) ? val : [];
+    } catch {
+      parsedOptions = [];
+    }
+    const normalizedCategory = row.category === "anyone" ? "anyone" : "essential";
+    return {
+      id: row.id,
+      no: Number(row.no),
+      category: normalizedCategory,
+      categoryLabel: getCategoryLabel(normalizedCategory),
+      authorKey: row.author_key || "admin",
+      level: row.level,
+      topic: row.topic,
+      q: row.q,
+      options: parsedOptions,
+      answer: Number(row.answer),
+      explain: row.explain,
+      studyInfo: String(row.study_info ?? ""),
+      updatedAt: row.updated_at || null,
+    };
+  });
+}
+
+export async function getExistingQuestionIdsSubsetFromDb(db, ids = []) {
+  await ensureQuestionsSchema(db);
+  const uniqueIds = [...new Set((Array.isArray(ids) ? ids : []).map((id) => String(id ?? "").trim()).filter(Boolean))].slice(0, 100);
+  if (uniqueIds.length === 0) return new Set();
+  const placeholders = uniqueIds.map((_, idx) => `?${idx + 1}`).join(", ");
+  const res = await db
+    .prepare(`SELECT id FROM questions WHERE id IN (${placeholders})`)
+    .bind(...uniqueIds)
+    .all();
+  return new Set((res?.results || []).map((r) => String(r.id)));
 }
 
 export async function updateQuestionStudyInfoBatchInDb(db, entries, options = {}) {
@@ -2778,6 +2837,41 @@ export async function getGlossaryTermsMissingDescriptionFromDb(db, limit = 5) {
     .bind(safeLimit)
     .all();
   return (res?.results || []).map(formatGlossaryRow);
+}
+
+export async function getGlossaryTermsUpdatedSinceFromDb(db, sinceUpdatedAt) {
+  await ensureQuestionsSchema(db);
+  const normalizedSince = normalizeSqliteUtcDateTime(sinceUpdatedAt);
+  if (!normalizedSince) return [];
+  const res = await db
+    .prepare(
+      `SELECT id, term, term_normalized, category, summary, meaning, easy_explanation,
+              auction_point, example, related_terms, source, model, lookup_count, created_at, updated_at
+       FROM glossary_terms
+       WHERE updated_at >= ?1
+       ORDER BY id ASC`
+    )
+    .bind(normalizedSince)
+    .all();
+  return (res?.results || []).map(formatGlossaryRow);
+}
+
+export async function getExistingGlossaryIdsSubsetFromDb(db, ids = []) {
+  await ensureQuestionsSchema(db);
+  const uniqueIds = [
+    ...new Set(
+      (Array.isArray(ids) ? ids : [])
+        .map((id) => Number(id))
+        .filter((id) => Number.isInteger(id) && id > 0)
+    ),
+  ].slice(0, 100);
+  if (uniqueIds.length === 0) return new Set();
+  const placeholders = uniqueIds.map((_, idx) => `?${idx + 1}`).join(", ");
+  const res = await db
+    .prepare(`SELECT id FROM glossary_terms WHERE id IN (${placeholders})`)
+    .bind(...uniqueIds)
+    .all();
+  return new Set((res?.results || []).map((r) => Number(r.id)));
 }
 
 export async function getUserFavoritesFromDb(db, userKey) {
