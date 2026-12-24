@@ -200,7 +200,8 @@ export async function sendFcmNotificationToTokens(
         .filter(Boolean)
     ),
   ];
-
+  console.log("[FCM_DEBUG] notification:", JSON.stringify(notification));
+  console.log("[FCM_DEBUG] tokensCount:", cleanTokens.length, "tokensMasked:", cleanTokens.map((t) => `${t.slice(0, 6)}...${t.slice(-4)}`));
   if (cleanTokens.length === 0) {
     return {
       ok: true,
