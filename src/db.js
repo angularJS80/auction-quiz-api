@@ -3880,7 +3880,12 @@ export function getCycleTierForOffset(dayOffset) {
   return RANK_TIERS[tierIndex];
 }
 
-export async function ensureUserStartDayInDb(db, userKey, nowMs = Date.now()) {
+export async function ensureUserStartDayInDb(
+  db,
+  userKey,
+  nowMs = Date.now(),
+  { createIfMissing = false } = {}
+) {
   await ensureQuestionsSchema(db);
   const trimmedUser = String(userKey ?? "").trim();
   const fallbackDay = getKstDayOfYear(nowMs);
@@ -3896,6 +3901,11 @@ export async function ensureUserStartDayInDb(db, userKey, nowMs = Date.now()) {
     return existingStartDay;
   }
 
+  // 단순 GET 조회에서 0점 유령 user_ranks 행이 생성되지 않도록 기본값은 읽기 전용
+  if (!createIfMissing) {
+    return fallbackDay;
+  }
+
   await db
     .prepare(
       `INSERT INTO user_ranks (user_key, start_day, updated_at)
@@ -3908,6 +3918,33 @@ export async function ensureUserStartDayInDb(db, userKey, nowMs = Date.now()) {
 
   return fallbackDay;
 }
+
+export function resolveUserIdentityFlags(userKey, profileProvider) {
+  const cleanProvider = profileProvider ? String(profileProvider).trim() : null;
+  if (cleanProvider) {
+    return {
+      provider: cleanProvider,
+      isAnonymous: cleanProvider === "anonymous" || cleanProvider === "guest",
+    };
+  }
+  if (/^u_/i.test(String(userKey ?? "").trim())) {
+    return {
+      provider: "guest",
+      isAnonymous: true,
+    };
+  }
+  return {
+    provider: null,
+    isAnonymous: false,
+  };
+}
+
+const ACTIVE_RANK_ROW_SQL = `(
+  ur.total_points > 0
+  OR ur.total_answered > 0
+  OR (ur.display_name IS NOT NULL AND TRIM(ur.display_name) <> '')
+  OR (up.nickname IS NOT NULL AND TRIM(up.nickname) <> '')
+)`;
 
 function getPreviousDateString(dateStr) {
   const [y, m, d] = dateStr.split("-").map(Number);
@@ -4385,19 +4422,37 @@ function computeEffectiveStreak(storedStreak, lastGoalDate, todayStr) {
   return 0;
 }
 
-async function computeRankPosition(db, totalPoints, updatedAt) {
-  const totalRow = await db.prepare("SELECT COUNT(*) AS cnt FROM user_ranks").first();
+async function computeRankPosition(db, totalPoints, updatedAt, { includeInactive = false } = {}) {
+  const totalQuery = includeInactive
+    ? db.prepare("SELECT COUNT(*) AS cnt FROM user_ranks")
+    : db.prepare(
+        `SELECT COUNT(*) AS cnt
+         FROM user_ranks ur
+         LEFT JOIN user_profiles up ON up.user_key = ur.user_key
+         WHERE ${ACTIVE_RANK_ROW_SQL}`
+      );
+  const totalRow = await totalQuery.first();
   const totalUsers = Number(totalRow?.cnt ?? 0);
   if (totalUsers === 0) {
     return { position: null, totalUsers: 0 };
   }
-  const aheadRow = await db
-    .prepare(
-      `SELECT COUNT(*) AS cnt FROM user_ranks
-       WHERE total_points > ?1 OR (total_points = ?1 AND updated_at < ?2)`
-    )
-    .bind(totalPoints, updatedAt || "")
-    .first();
+  const aheadQuery = includeInactive
+    ? db
+        .prepare(
+          `SELECT COUNT(*) AS cnt FROM user_ranks
+           WHERE total_points > ?1 OR (total_points = ?1 AND updated_at < ?2)`
+        )
+        .bind(totalPoints, updatedAt || "")
+    : db
+        .prepare(
+          `SELECT COUNT(*) AS cnt
+           FROM user_ranks ur
+           LEFT JOIN user_profiles up ON up.user_key = ur.user_key
+           WHERE ${ACTIVE_RANK_ROW_SQL}
+             AND (ur.total_points > ?1 OR (ur.total_points = ?1 AND ur.updated_at < ?2))`
+        )
+        .bind(totalPoints, updatedAt || "");
+  const aheadRow = await aheadQuery.first();
   return {
     position: Number(aheadRow?.cnt ?? 0) + 1,
     totalUsers,
@@ -4518,8 +4573,8 @@ export async function recordRankActivityInDb(
       .prepare(
         `INSERT INTO user_ranks (
            user_key, display_name, total_points, current_streak, longest_streak,
-           total_answered, total_correct, last_goal_date, last_active_date, updated_at
-         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, datetime('now'))
+           total_answered, total_correct, last_goal_date, last_active_date, start_day, updated_at
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, datetime('now'))
          ON CONFLICT(user_key) DO UPDATE SET
            display_name = COALESCE(excluded.display_name, user_ranks.display_name),
            total_points = excluded.total_points,
@@ -4529,6 +4584,7 @@ export async function recordRankActivityInDb(
            total_correct = excluded.total_correct,
            last_goal_date = excluded.last_goal_date,
            last_active_date = excluded.last_active_date,
+           start_day = COALESCE(user_ranks.start_day, excluded.start_day),
            updated_at = datetime('now')`
       )
       .bind(
@@ -4540,7 +4596,8 @@ export async function recordRankActivityInDb(
         nextTotalAnswered,
         nextTotalCorrect,
         nextLastGoalDate,
-        todayStr
+        todayStr,
+        getKstDayOfYear(nowMs)
       ),
     db
       .prepare(
@@ -4602,7 +4659,12 @@ export async function recordRankActivityInDb(
   };
 }
 
-export async function getUserRankFromDb(db, userKey, nowMs = Date.now()) {
+export async function getUserRankFromDb(
+  db,
+  userKey,
+  nowMs = Date.now(),
+  { includeInactive = false } = {}
+) {
   await ensureQuestionsSchema(db);
   const trimmedUser = String(userKey ?? "").trim();
   const todayStr = getKstDateString(nowMs);
@@ -4611,7 +4673,7 @@ export async function getUserRankFromDb(db, userKey, nowMs = Date.now()) {
     db
       .prepare(
         `SELECT user_key, display_name, total_points, current_streak, longest_streak,
-                total_answered, total_correct, last_goal_date, last_active_date, updated_at
+                total_answered, total_correct, last_goal_date, last_active_date, start_day, updated_at
          FROM user_ranks WHERE user_key = ?1`
       )
       .bind(trimmedUser)
@@ -4623,7 +4685,15 @@ export async function getUserRankFromDb(db, userKey, nowMs = Date.now()) {
       )
       .bind(trimmedUser, todayStr)
       .first(),
-    db.prepare("SELECT COUNT(*) AS cnt FROM user_ranks").first(),
+    (includeInactive
+      ? db.prepare("SELECT COUNT(*) AS cnt FROM user_ranks")
+      : db.prepare(
+          `SELECT COUNT(*) AS cnt
+           FROM user_ranks ur
+           LEFT JOIN user_profiles up ON up.user_key = ur.user_key
+           WHERE ${ACTIVE_RANK_ROW_SQL}`
+        )
+    ).first(),
     db
       .prepare("SELECT nickname, provider FROM user_profiles WHERE user_key = ?1 LIMIT 1")
       .bind(trimmedUser)
@@ -4642,14 +4712,24 @@ export async function getUserRankFromDb(db, userKey, nowMs = Date.now()) {
   const longestStreak = Number(row?.longest_streak ?? 0);
   const accuracyRate = totalAnswered > 0 ? roundOneDecimal((totalCorrect / totalAnswered) * 100) : 0;
 
+  const profileNickname = profileRow?.nickname ? String(profileRow.nickname).trim() : null;
+  const rawDisplayName = row?.display_name ? String(row.display_name).trim() : null;
+  const identity = resolveUserIdentityFlags(trimmedUser, profileRow?.provider);
+  const isActiveRow =
+    Boolean(row) &&
+    (totalPoints > 0 || totalAnswered > 0 || Boolean(rawDisplayName) || Boolean(profileNickname));
+
   let position = null;
-  if (row) {
-    const pos = await computeRankPosition(db, totalPoints, row.updated_at);
+  if (row && (includeInactive || isActiveRow)) {
+    const pos = await computeRankPosition(db, totalPoints, row.updated_at, { includeInactive });
     position = pos.position;
   }
 
-  const profileNickname = profileRow?.nickname ? String(profileRow.nickname).trim() : null;
-  const profileProvider = profileRow?.provider ? String(profileRow.provider).trim() : null;
+  const parsedStartDay = Number(row?.start_day);
+  const startDay =
+    Number.isInteger(parsedStartDay) && parsedStartDay >= 1 && parsedStartDay <= 365
+      ? parsedStartDay
+      : null;
 
   return {
     position,
@@ -4657,8 +4737,8 @@ export async function getUserRankFromDb(db, userKey, nowMs = Date.now()) {
     userKey: trimmedUser,
     nickname: profileNickname,
     displayName: profileNickname || maskDisplayName(row?.display_name, trimmedUser),
-    provider: profileProvider,
-    isAnonymous: profileProvider === "anonymous",
+    provider: identity.provider,
+    isAnonymous: identity.isAnonymous,
     totalPoints,
     tier: resolveRankTier(totalPoints),
     currentStreak,
@@ -4666,6 +4746,7 @@ export async function getUserRankFromDb(db, userKey, nowMs = Date.now()) {
     totalAnswered,
     totalCorrect,
     accuracyRate,
+    startDay,
     today: {
       date: todayStr,
       answeredCount: Number(dailyRow?.answered_count ?? 0),
@@ -4805,10 +4886,14 @@ export async function recordCommentRankPointsInDb(
   };
 }
 
-export async function getRankLeaderboardFromDb(db, { limit = 20, currentUserKey = "", nowMs = Date.now() } = {}) {
+export async function getRankLeaderboardFromDb(
+  db,
+  { limit = 20, currentUserKey = "", includeInactive = false, nowMs = Date.now() } = {}
+) {
   await ensureQuestionsSchema(db);
   const safeLimit = Math.min(100, Math.max(1, Math.trunc(Number(limit) || 20)));
   const todayStr = getKstDateString(nowMs);
+  const whereClause = includeInactive ? "" : `WHERE ${ACTIVE_RANK_ROW_SQL}`;
 
   const [listRes, totalRow] = await Promise.all([
     db
@@ -4818,12 +4903,22 @@ export async function getRankLeaderboardFromDb(db, { limit = 20, currentUserKey 
                 up.nickname AS profile_nickname, up.provider AS profile_provider
          FROM user_ranks ur
          LEFT JOIN user_profiles up ON up.user_key = ur.user_key
+         ${whereClause}
          ORDER BY ur.total_points DESC, ur.updated_at ASC
          LIMIT ?1`
       )
       .bind(safeLimit)
       .all(),
-    db.prepare("SELECT COUNT(*) AS cnt FROM user_ranks").first(),
+    db
+      .prepare(
+        includeInactive
+          ? "SELECT COUNT(*) AS cnt FROM user_ranks"
+          : `SELECT COUNT(*) AS cnt
+             FROM user_ranks ur
+             LEFT JOIN user_profiles up ON up.user_key = ur.user_key
+             ${whereClause}`
+      )
+      .first(),
   ]);
 
   const totalUsers = Number(totalRow?.cnt ?? 0);
@@ -4833,14 +4928,14 @@ export async function getRankLeaderboardFromDb(db, { limit = 20, currentUserKey 
     const totalCorrect = Number(row.total_correct ?? 0);
     const accuracyRate = totalAnswered > 0 ? roundOneDecimal((totalCorrect / totalAnswered) * 100) : 0;
     const profileNickname = row.profile_nickname ? String(row.profile_nickname).trim() : null;
-    const profileProvider = row.profile_provider ? String(row.profile_provider).trim() : null;
+    const identity = resolveUserIdentityFlags(row.user_key, row.profile_provider);
     return {
       position: idx + 1,
       userKey: row.user_key,
       nickname: profileNickname,
       displayName: profileNickname || maskDisplayName(row.display_name, row.user_key),
-      provider: profileProvider,
-      isAnonymous: profileProvider === "anonymous",
+      provider: identity.provider,
+      isAnonymous: identity.isAnonymous,
       totalPoints,
       tier: resolveRankTier(totalPoints),
       currentStreak: computeEffectiveStreak(
@@ -4859,11 +4954,12 @@ export async function getRankLeaderboardFromDb(db, { limit = 20, currentUserKey 
   let myRank = null;
   const trimmedUser = String(currentUserKey ?? "").trim();
   if (trimmedUser) {
-    myRank = await getUserRankFromDb(db, trimmedUser, nowMs);
+    myRank = await getUserRankFromDb(db, trimmedUser, nowMs, { includeInactive });
   }
 
   return {
     totalUsers,
+    includeInactive: Boolean(includeInactive),
     leaderboard,
     myRank,
     rules: RANK_RULES,
@@ -4892,7 +4988,12 @@ export async function mergeGuestUserDataInDb(
 
   // 보안 검증: 정식(비익명) 계정은 다른 사용자가 게스트로 병합할 수 없도록 차단
   const srcProfile = await getUserProfileFromDb(db, srcKey);
-  if (srcProfile && srcProfile.provider && srcProfile.provider !== "anonymous") {
+  if (
+    srcProfile &&
+    srcProfile.provider &&
+    srcProfile.provider !== "anonymous" &&
+    srcProfile.provider !== "guest"
+  ) {
     const err = new Error("이미 정식 계정으로 등록된 사용자는 게스트 기록 병합 대상이 될 수 없습니다.");
     err.status = 403;
     throw err;

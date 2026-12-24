@@ -4,9 +4,19 @@
  * so both `/openapi.json` and `/docs` stay in sync for frontend developers.
  */
 
-export const API_VERSION = "1.48.0";
+export const API_VERSION = "1.49.0";
 
 export const API_CHANGELOG = [
+  {
+    version: "1.49.0",
+    date: "2026-12-24",
+    summary: "단순 GET 조회 시 0점 유령 user_ranks 생성 차단, 미활동 0점 행 랭킹 필터링(?includeInactive=true), u_ 비인증 키 guest 구분 표시",
+    changes: [
+      "GET /api/db/questions(및 /api/rank/me, /api/rank/leaderboard, /api/quiz/days/progress, /api/me)에서 존재하지 않는 userKey로 조회 시 user_ranks에 0점 행을 생성하지 않도록 수정(ensureUserStartDayInDb 기본 읽기 전용 + recordRankActivityInDb에서 최초 활동 시 start_day 저장)",
+      "GET /api/rank/leaderboard 및 순위 계산에서 totalPoints === 0 && totalAnswered === 0이며 닉네임·표시명도 없는 미활동 행을 기본 제외하고, 관리자 확인용 ?includeInactive=true 옵션 추가(응답에 includeInactive 포함)",
+      "GET /api/rank/me, GET /api/rank/leaderboard에서 프로필이 없는 u_... 비인증 임시 키를 provider: \"guest\", isAnonymous: true로 반환해 정식 회원과 명확히 구분",
+    ],
+  },
   {
     version: "1.48.0",
     date: "2026-12-24",
@@ -2330,7 +2340,7 @@ export function getOpenApiSpec(serverOrigin = "") {
           operationId: "getMyRank",
           summary: "내 랭크·티어·연속 학습일 및 오늘의 5문제 진행도 조회",
           description:
-            "선택 인증(`Authorization: Bearer <Supabase JWT>` — 익명 JWT 포함 — 또는 `?userKey=...` 쿼리 파라미터)으로 사용자의 현재 순위, 티어, 누적 점수, 연속 학습일, 오늘의 5문제 달성 여부를 조회합니다. 응답의 `rank.provider` 및 `rank.isAnonymous`로 정식/익명 사용자를 구분할 수 있습니다. (`/api/rank` 경로도 동일하게 동작)",
+            "선택 인증(`Authorization: Bearer <Supabase JWT>` — 익명 JWT 포함 — 또는 `?userKey=...` 쿼리 파라미터)으로 사용자의 현재 순위, 티어, 누적 점수, 연속 학습일, 오늘의 5문제 달성 여부를 조회합니다. DB에 없는 `userKey`를 조회하더라도 `user_ranks` 행을 생성하지 않고 기본값(0P, Lv1, `position: null`)만 반환합니다. 응답의 `rank.provider` 및 `rank.isAnonymous`로 정식/익명/비인증 게스트(`u_...` → `provider: \"guest\"`, `isAnonymous: true`)를 구분할 수 있습니다. (`/api/rank` 경로도 동일하게 동작)",
           parameters: [
             {
               name: "userKey",
@@ -2407,7 +2417,7 @@ export function getOpenApiSpec(serverOrigin = "") {
           operationId: "getRankLeaderboard",
           summary: "전체 랭킹 보드 조회",
           description:
-            "누적 점수 기준 상위 사용자 목록과 티어, 연속 학습일, 정답률, `provider`, `isAnonymous` 플래그를 반환합니다. 인증 토큰(익명 JWT 포함) 또는 `userKey`를 전달하면 `myRank`도 함께 반환합니다. (`/api/leaderboard` 경로도 동일하게 동작)",
+            "누적 점수 기준 상위 사용자 목록과 티어, 연속 학습일, 정답률, `provider`, `isAnonymous` 플래그를 반환합니다. 기본값에서는 `totalPoints === 0 && totalAnswered === 0`이면서 닉네임·표시명도 없는 미활동 유령 행을 제외합니다(관리자 확인 시 `?includeInactive=true` 사용). 프로필이 없는 `u_...` 비인증 임시 키는 `provider: \"guest\"`, `isAnonymous: true`로 구분 반환됩니다. 인증 토큰(익명 JWT 포함) 또는 `userKey`를 전달하면 `myRank`도 함께 반환합니다. (`/api/leaderboard` 경로도 동일하게 동작)",
           parameters: [
             {
               name: "limit",
@@ -2423,6 +2433,13 @@ export function getOpenApiSpec(serverOrigin = "") {
               description: "내 순위(`myRank`)를 함께 조회할 사용자 키 (선택)",
               schema: { type: "string" },
             },
+            {
+              name: "includeInactive",
+              in: "query",
+              required: false,
+              description: "0점·미활동·무닉네임 행 포함 여부 (기본 false, 관리자 확인용)",
+              schema: { type: "boolean", default: false },
+            },
           ],
           responses: {
             200: {
@@ -2432,6 +2449,7 @@ export function getOpenApiSpec(serverOrigin = "") {
                   example: {
                     ok: true,
                     totalUsers: 25,
+                    includeInactive: false,
                     leaderboard: [
                       {
                         position: 1,

@@ -6,7 +6,6 @@ import {
   DEFAULT_AI_MODEL,
   deleteQuestionFromDb,
   ensureQuestionsSchema,
-  ensureUserStartDayInDb,
   getAiAutoConfigFromDb,
   getCategoryLabel,
   getCommentsForQuestionFromDb,
@@ -3383,9 +3382,7 @@ export default {
               ? { tierKey: userRank.tier.key, totalPoints: userRank.totalPoints }
               : { tierKey: "lv1", totalPoints: 0 };
             if (effectiveStartDay === null) {
-              effectiveStartDay = await ensureUserStartDayInDb(env.DB, resolvedUserKey).catch(
-                () => getKstDayOfYear()
-              );
+              effectiveStartDay = userRank?.startDay ?? getKstDayOfYear();
             }
           } else if (parsed.matchRank === true) {
             rankDifficultyTarget = { tierKey: "lv1", totalPoints: 0 };
@@ -4406,10 +4403,14 @@ export default {
 
         const limit = Number(url.searchParams.get("limit") || 20);
         const queryUserKey = (url.searchParams.get("userKey") || url.searchParams.get("user_key") || "").trim();
+        const includeInactiveRaw = (url.searchParams.get("includeInactive") || "").trim().toLowerCase();
+        const includeInactive =
+          includeInactiveRaw === "true" || includeInactiveRaw === "1" || includeInactiveRaw === "yes";
         const currentUserKey = extractUserKey(request, { userKey: queryUserKey }, "", auth);
         const data = await getRankLeaderboardFromDb(env.DB, {
           limit,
           currentUserKey,
+          includeInactive,
         });
 
         return jsonResponse({
