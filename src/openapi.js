@@ -4,9 +4,18 @@
  * so both `/openapi.json` and `/docs` stay in sync for frontend developers.
  */
 
-export const API_VERSION = "1.44.0";
+export const API_VERSION = "1.45.0";
 
 export const API_CHANGELOG = [
+  {
+    version: "1.45.0",
+    date: "2026-12-23",
+    summary: "관리자 문항 용어 추출 API(/api/admin/glossary/extract-from-questions) 범위 지정·소량 단위(기본 5건) 순차 처리 지원",
+    changes: [
+      "POST /api/admin/glossary/extract-from-questions 에서 단일 문항(questionId, no), 문제 번호 범위(fromNo~toNo), 카테고리(category), 소량 단위(limit=1, 5 등, 기본값 5) 및 offset 기반 순차 추출 지원",
+      "응답에 totalTargetQuestions, processedNos, processedQuestionIds, nextOffset, hasMore, remainingQuestions, skippedExistingCount 반환",
+    ],
+  },
   {
     version: "1.44.0",
     date: "2026-12-23",
@@ -2983,9 +2992,9 @@ export function getOpenApiSpec(serverOrigin = "") {
         post: {
           tags: ["Admin"],
           operationId: "adminExtractGlossaryTermsFromQuestions",
-          summary: "[관리자] 기존 등록된 문제·학습 설명에서 용어 일괄 추출 및 용어명만 선등록",
+          summary: "[관리자] 지정 범위·개수 단위로 문제·학습 설명 용어 추출 및 선등록",
           description:
-            "기존 D1 `questions` 테이블의 주제, 본문, 보기, 해설, 학습 정보(`study_info`)를 스캔해 핵심 경매·법률 용어를 추출하고 설명 없는 상태(`term_only`)로 `glossary_terms`에 일괄 선등록합니다. 이미 설명이 있는 용어는 덮어쓰지 않습니다.",
+            "D1 `questions` 테이블의 주제, 본문, 보기, 해설, 학습 정보(`study_info`)를 스캔해 핵심 경매·법률 용어를 추출하고 설명 없는 상태(`term_only`)로 `glossary_terms`에 선등록합니다. `limit`(기본 5건, 1개/5개 등 지정 가능), `offset`, `no`(단일 번호), `fromNo`~`toNo`(번호 범위), `questionId`/`questionIds`, `category`로 처리 범위를 제한할 수 있으며, 이미 등록된 용어는 건너뛰고 응답의 `nextOffset`·`hasMore`로 이어서 실행할 수 있습니다.",
           requestBody: {
             required: false,
             content: {
@@ -2993,9 +3002,15 @@ export function getOpenApiSpec(serverOrigin = "") {
                 schema: {
                   type: "object",
                   properties: {
-                    questionIds: { type: "array", items: { type: "string" }, description: "특정 문항 ID만 스캔할 경우 지정" },
-                    limit: { type: "integer", default: 500, minimum: 1, maximum: 2000 },
-                    offset: { type: "integer", default: 0, minimum: 0 },
+                    questionId: { type: "string", description: "단일 문항 ID만 추출할 경우 지정" },
+                    questionIds: { type: "array", items: { type: "string" }, description: "특정 문항 ID 목록만 스캔할 경우 지정" },
+                    no: { type: "integer", minimum: 1, description: "단일 문항 번호(no) 지정 (예: 15)" },
+                    fromNo: { type: "integer", minimum: 1, description: "시작 문항 번호 (예: 1)" },
+                    toNo: { type: "integer", minimum: 1, description: "종료 문항 번호 (예: 50)" },
+                    category: { type: "string", enum: ["all", "essential", "anyone"], description: "카테고리 필터" },
+                    sinceUpdatedAt: { type: "string", description: "이 시각(ISO 또는 UTC YYYY-MM-DD HH:MM:SS) 이후 수정 문항만 스캔" },
+                    limit: { type: "integer", default: 5, minimum: 1, maximum: 500, description: "한 번에 처리할 문항 수 (예: 1개씩 또는 5개씩, 기본값 5)" },
+                    offset: { type: "integer", default: 0, minimum: 0, description: "조회 시작 오프셋 (이전 응답의 nextOffset 사용)" },
                     dryRun: { type: "boolean", default: false, description: "true 시 DB에 저장하지 않고 추출된 용어 목록만 미리보기" },
                   },
                 },
@@ -3003,7 +3018,8 @@ export function getOpenApiSpec(serverOrigin = "") {
             },
           },
           responses: {
-            200: { description: "기존 문항 용어 추출 및 선등록 완료" },
+            200: { description: "지정 범위 문항 용어 추출 및 선등록 완료 (nextOffset, hasMore, processedNos 포함)" },
+            400: { description: "잘못된 범위 또는 개수 파라미터", content: { "application/json": { schema: { $ref: "#/components/schemas/ErrorResponse" } } } },
             401: { description: "관리자 인증 실패", content: { "application/json": { schema: { $ref: "#/components/schemas/ErrorResponse" } } } },
           },
         },

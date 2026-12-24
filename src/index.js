@@ -3581,24 +3581,60 @@ export default {
     if (url.pathname === "/api/admin/glossary/extract-from-questions" && request.method === "POST") {
       try {
         const body = await request.json().catch(() => ({}));
+        const rawLimit =
+          body?.limit ??
+          body?.batchSize ??
+          body?.count ??
+          url.searchParams.get("limit") ??
+          5;
+        const parsedLimit = Number(rawLimit);
+        if (!Number.isInteger(parsedLimit) || parsedLimit < 1 || parsedLimit > 500) {
+          return jsonResponse(
+            { ok: false, error: "limit(또는 batchSize)는 1 이상 500 이하의 정수여야 합니다." },
+            400
+          );
+        }
+
+        const rawOffset = body?.offset ?? url.searchParams.get("offset") ?? 0;
+        const parsedOffset = Number(rawOffset);
+        if (!Number.isInteger(parsedOffset) || parsedOffset < 0) {
+          return jsonResponse(
+            { ok: false, error: "offset은 0 이상의 정수여야 합니다." },
+            400
+          );
+        }
+
         const result = await extractAndRegisterGlossaryTermsFromAllQuestionsInDb(env.DB, {
+          questionId: body?.questionId ?? body?.id ?? url.searchParams.get("questionId") ?? null,
           questionIds: Array.isArray(body?.questionIds) ? body.questionIds : [],
-          limit: body?.limit ?? 500,
-          offset: body?.offset ?? 0,
-          dryRun: body?.dryRun === true,
+          no: body?.no ?? body?.questionNo ?? url.searchParams.get("no") ?? null,
+          fromNo: body?.fromNo ?? body?.startNo ?? url.searchParams.get("fromNo") ?? null,
+          toNo: body?.toNo ?? body?.endNo ?? url.searchParams.get("toNo") ?? null,
+          category: body?.category ?? url.searchParams.get("category") ?? null,
+          sinceUpdatedAt: body?.sinceUpdatedAt ?? url.searchParams.get("sinceUpdatedAt") ?? null,
+          limit: parsedLimit,
+          offset: parsedOffset,
+          dryRun: body?.dryRun === true || url.searchParams.get("dryRun") === "true",
         });
         return jsonResponse({
           ok: true,
           ...result,
         });
       } catch (err) {
+        const status =
+          err && typeof err === "object" && typeof err.status === "number" ? err.status : 500;
         return jsonResponse(
           {
             ok: false,
-            error: "문제·학습설명 용어 일괄 추출 및 등록 중 오류가 발생했습니다.",
-            detail: err instanceof Error ? err.message : String(err),
+            error:
+              status !== 500
+                ? err.message
+                : "문제·학습설명 용어 일괄 추출 및 등록 중 오류가 발생했습니다.",
+            ...(status === 500
+              ? { detail: err instanceof Error ? err.message : String(err) }
+              : {}),
           },
-          500
+          status
         );
       }
     }

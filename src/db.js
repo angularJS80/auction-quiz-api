@@ -5967,58 +5967,186 @@ function normalizeSqliteUtcDateTime(raw) {
 
 export async function extractAndRegisterGlossaryTermsFromAllQuestionsInDb(
   db,
-  { questionIds = [], limit = 500, offset = 0, dryRun = false, sinceUpdatedAt = null } = {}
+  {
+    questionId = null,
+    questionIds = [],
+    no = null,
+    fromNo = null,
+    toNo = null,
+    category = null,
+    limit = 5,
+    offset = 0,
+    dryRun = false,
+    sinceUpdatedAt = null,
+  } = {}
 ) {
   await ensureQuestionsSchema(db);
-  const safeLimit = Math.min(2000, Math.max(1, Math.trunc(Number(limit) || 500)));
-  const safeOffset = Math.max(0, Math.trunc(Number(offset) || 0));
+  const parsedLimit = Number(limit);
+  const safeLimit = Number.isFinite(parsedLimit)
+    ? Math.min(2000, Math.max(1, Math.trunc(parsedLimit)))
+    : 5;
+  const parsedOffset = Number(offset);
+  const safeOffset = Number.isFinite(parsedOffset) ? Math.max(0, Math.trunc(parsedOffset)) : 0;
   const normalizedSince = normalizeSqliteUtcDateTime(sinceUpdatedAt);
 
-  let rows = [];
-  if (Array.isArray(questionIds) && questionIds.length > 0) {
-    const uniqueIds = [...new Set(questionIds.map((id) => String(id ?? "").trim()).filter(Boolean))].slice(0, 200);
-    if (uniqueIds.length > 0) {
-      const placeholders = uniqueIds.map((_, idx) => `?${idx + 1}`).join(", ");
-      const res = await db
-        .prepare(
-          `SELECT id, topic, q, options, explain, study_info FROM questions WHERE id IN (${placeholders})`
-        )
-        .bind(...uniqueIds)
-        .all();
-      rows = res?.results || [];
+  const mergedIds = [
+    ...(questionId ? [questionId] : []),
+    ...(Array.isArray(questionIds) ? questionIds : []),
+  ]
+    .map((id) => String(id ?? "").trim())
+    .filter(Boolean);
+  const uniqueIds = [...new Set(mergedIds)].slice(0, 200);
+
+  let effectiveFromNo = fromNo !== null && fromNo !== undefined && String(fromNo).trim() !== ""
+    ? Math.trunc(Number(fromNo))
+    : null;
+  let effectiveToNo = toNo !== null && toNo !== undefined && String(toNo).trim() !== ""
+    ? Math.trunc(Number(toNo))
+    : null;
+  if (no !== null && no !== undefined && String(no).trim() !== "") {
+    const exactNo = Math.trunc(Number(no));
+    if (!Number.isInteger(exactNo) || exactNo < 1) {
+      const err = new Error("no(문항 번호)는 1 이상의 정수여야 합니다.");
+      err.status = 400;
+      throw err;
     }
-  } else if (normalizedSince) {
-    const res = await db
-      .prepare(
-        `SELECT id, topic, q, options, explain, study_info
-         FROM questions
-         WHERE updated_at >= ?1
-         ORDER BY updated_at ASC, no ASC
-         LIMIT ?2 OFFSET ?3`
-      )
-      .bind(normalizedSince, safeLimit, safeOffset)
-      .all();
+    effectiveFromNo = exactNo;
+    effectiveToNo = exactNo;
+  }
+  if (effectiveFromNo !== null && (!Number.isInteger(effectiveFromNo) || effectiveFromNo < 1)) {
+    const err = new Error("fromNo(시작 번호)는 1 이상의 정수여야 합니다.");
+    err.status = 400;
+    throw err;
+  }
+  if (effectiveToNo !== null && (!Number.isInteger(effectiveToNo) || effectiveToNo < 1)) {
+    const err = new Error("toNo(종료 번호)는 1 이상의 정수여야 합니다.");
+    err.status = 400;
+    throw err;
+  }
+  if (effectiveFromNo !== null && effectiveToNo !== null && effectiveFromNo > effectiveToNo) {
+    const err = new Error("fromNo(시작 번호)는 toNo(종료 번호)보다 작거나 같아야 합니다.");
+    err.status = 400;
+    throw err;
+  }
+
+  let effectiveCategory = null;
+  if (category !== null && category !== undefined && String(category).trim() !== "") {
+    const normalizedCat = normalizeCategoryValue(category);
+    if (normalizedCat === undefined) {
+      const err = new Error("category는 all, essential 또는 anyone이어야 합니다.");
+      err.status = 400;
+      throw err;
+    }
+    if (normalizedCat === "essential" || normalizedCat === "anyone") {
+      effectiveCategory = normalizedCat;
+    }
+  }
+
+  let rows = [];
+  let totalTargetQuestions = 0;
+
+  if (uniqueIds.length > 0) {
+    const placeholders = uniqueIds.map((_, idx) => `?${idx + 1}`).join(", ");
+    const conditions = [`id IN (${placeholders})`];
+    const bindings = [...uniqueIds];
+    let pIdx = bindings.length + 1;
+    if (effectiveFromNo !== null) {
+      conditions.push(`no >= ?${pIdx++}`);
+      bindings.push(effectiveFromNo);
+    }
+    if (effectiveToNo !== null) {
+      conditions.push(`no <= ?${pIdx++}`);
+      bindings.push(effectiveToNo);
+    }
+    if (effectiveCategory) {
+      conditions.push(`category = ?${pIdx++}`);
+      bindings.push(effectiveCategory);
+    }
+    const whereClause = `WHERE ${conditions.join(" AND ")}`;
+    const [countRow, res] = await Promise.all([
+      db.prepare(`SELECT COUNT(*) AS cnt FROM questions ${whereClause}`).bind(...bindings).first(),
+      db
+        .prepare(
+          `SELECT id, no, topic, q, options, explain, study_info
+           FROM questions
+           ${whereClause}
+           ORDER BY no ASC
+           LIMIT ?${pIdx} OFFSET ?${pIdx + 1}`
+        )
+        .bind(...bindings, safeLimit, safeOffset)
+        .all(),
+    ]);
+    totalTargetQuestions = Number(countRow?.cnt ?? 0);
     rows = res?.results || [];
   } else {
-    const res = await db
-      .prepare(
-        `SELECT id, topic, q, options, explain, study_info
-         FROM questions
-         ORDER BY no ASC
-         LIMIT ?1 OFFSET ?2`
-      )
-      .bind(safeLimit, safeOffset)
-      .all();
+    const conditions = [];
+    const bindings = [];
+    let pIdx = 1;
+    if (normalizedSince) {
+      conditions.push(`updated_at >= ?${pIdx++}`);
+      bindings.push(normalizedSince);
+    }
+    if (effectiveFromNo !== null) {
+      conditions.push(`no >= ?${pIdx++}`);
+      bindings.push(effectiveFromNo);
+    }
+    if (effectiveToNo !== null) {
+      conditions.push(`no <= ?${pIdx++}`);
+      bindings.push(effectiveToNo);
+    }
+    if (effectiveCategory) {
+      conditions.push(`category = ?${pIdx++}`);
+      bindings.push(effectiveCategory);
+    }
+    const whereClause = conditions.length > 0 ? `WHERE ${conditions.join(" AND ")}` : "";
+    const orderByClause = normalizedSince ? "ORDER BY updated_at ASC, no ASC" : "ORDER BY no ASC";
+    const [countRow, res] = await Promise.all([
+      db.prepare(`SELECT COUNT(*) AS cnt FROM questions ${whereClause}`).bind(...bindings).first(),
+      db
+        .prepare(
+          `SELECT id, no, topic, q, options, explain, study_info
+           FROM questions
+           ${whereClause}
+           ${orderByClause}
+           LIMIT ?${pIdx} OFFSET ?${pIdx + 1}`
+        )
+        .bind(...bindings, safeLimit, safeOffset)
+        .all(),
+    ]);
+    totalTargetQuestions = Number(countRow?.cnt ?? 0);
     rows = res?.results || [];
   }
 
+  const nextOffset = safeOffset + rows.length;
+  const hasMore = nextOffset < totalTargetQuestions;
+  const remainingQuestions = Math.max(0, totalTargetQuestions - nextOffset);
+  const processedQuestionIds = rows.map((row) => String(row.id));
+  const processedNos = rows.map((row) => Number(row.no)).filter((n) => Number.isFinite(n));
+  const filters = {
+    ...(uniqueIds.length > 0 ? { questionIds: uniqueIds } : {}),
+    ...(effectiveFromNo !== null ? { fromNo: effectiveFromNo } : {}),
+    ...(effectiveToNo !== null ? { toNo: effectiveToNo } : {}),
+    ...(effectiveCategory ? { category: effectiveCategory } : {}),
+    ...(normalizedSince ? { sinceUpdatedAt: normalizedSince } : {}),
+  };
+
   if (rows.length === 0) {
     return {
+      totalTargetQuestions,
       scannedQuestions: 0,
+      limit: safeLimit,
+      offset: safeOffset,
+      nextOffset: safeOffset,
+      hasMore: false,
+      remainingQuestions,
+      processedQuestionIds: [],
+      processedNos: [],
       totalUniqueTermsFound: 0,
       newlyRegisteredCount: 0,
+      skippedExistingCount: 0,
       dryRun: Boolean(dryRun),
       sinceUpdatedAt: normalizedSince,
+      filters,
       terms: [],
     };
   }
@@ -6054,11 +6182,21 @@ export async function extractAndRegisterGlossaryTermsFromAllQuestionsInDb(
   }
 
   return {
+    totalTargetQuestions,
     scannedQuestions: rows.length,
+    limit: safeLimit,
+    offset: safeOffset,
+    nextOffset,
+    hasMore,
+    remainingQuestions,
+    processedQuestionIds,
+    processedNos,
     totalUniqueTermsFound: uniqueTerms.length,
     newlyRegisteredCount,
+    skippedExistingCount: dryRun ? 0 : Math.max(0, uniqueTerms.length - newlyRegisteredCount),
     dryRun: Boolean(dryRun),
     sinceUpdatedAt: normalizedSince,
+    filters,
     terms: uniqueTerms.map((item) => item.term),
   };
 }
