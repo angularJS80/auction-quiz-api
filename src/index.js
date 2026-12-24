@@ -1426,7 +1426,7 @@ async function dispatchCommentReplyPushNotification(env, createdComment, pushCtx
   ) {
     return { skipped: true, reason: "not_eligible_reply" };
   }
-  console.log(("[FCM_DEBUG] isFcmConfigured",isFcmConfigured(env))
+  console.log("[FCM_DEBUG] isFcmConfigured",isFcmConfigured(env));
   if (!isFcmConfigured(env)) {
     return { skipped: true, reason: "fcm_not_configured" };
   }
