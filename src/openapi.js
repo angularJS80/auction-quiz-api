@@ -4,9 +4,19 @@
  * so both `/openapi.json` and `/docs` stay in sync for frontend developers.
  */
 
-export const API_VERSION = "1.45.0";
+export const API_VERSION = "1.46.0";
 
 export const API_CHANGELOG = [
+  {
+    version: "1.46.0",
+    date: "2026-12-24",
+    summary: "관리자 KV 캐시 수동 적재 API(POST /api/admin/cache/sync-kv) 및 상태 조회 API(GET /api/admin/cache/status) 문서화·보강",
+    changes: [
+      "POST /api/admin/cache/sync-kv (관리자 Bearer JWT 필수): D1의 전체 퀴즈 문제 및 전체 용어 사전(200건 초과 페이지네이션 포함)을 Cloudflare KV(CACHE_KV 등 자동 감지)에 questions_bundle, glossary_bundle, cache_meta 키로 적재",
+      "GET /api/admin/cache/status (관리자 Bearer JWT 필수): KV 바인딩 연결 여부, 바인딩 이름, 마지막 적재 시각 및 건수(cache_meta)를 D1 읽기 없이 조회",
+      "GET /api/db/questions 응답에 serverUpdatedAt 필드를 포함하고, KV 캐시 적중/미스 여부에 따라 dataSource(kv/db)를 정확히 반환하도록 개선",
+    ],
+  },
   {
     version: "1.45.0",
     date: "2026-12-23",
@@ -2908,6 +2918,80 @@ export function getOpenApiSpec(serverOrigin = "") {
           responses: {
             200: { description: "리마인더 발송/집계 완료" },
             401: { description: "관리자 인증 실패" },
+          },
+        },
+      },
+      "/api/admin/cache/status": {
+        get: {
+          tags: ["Admin"],
+          operationId: "adminGetKvCacheStatus",
+          summary: "[관리자] Cloudflare KV 캐시 바인딩 및 마지막 적재 상태 조회",
+          description:
+            "프론트엔드 관리자 화면에서 KV 바인딩 연결 여부(`kvBound`, `bindingName`)와 마지막 적재 정보(`cache_meta`: 적재 시각, 문제/용어 건수, 실행자)를 D1 읽기 없이 확인합니다. (`Authorization: Bearer <Supabase JWT>` 관리자 토큰 필수)",
+          responses: {
+            200: {
+              description: "KV 캐시 상태 조회 성공",
+              content: {
+                "application/json": {
+                  example: {
+                    ok: true,
+                    kvBound: true,
+                    bindingName: "CACHE_KV",
+                    synced: true,
+                    keys: ["questions_bundle", "glossary_bundle", "cache_meta"],
+                    meta: {
+                      updatedAt: "2026-12-24T09:00:00.000Z",
+                      questionsServerUpdatedAt: "2026-12-24T08:50:00.000Z",
+                      glossaryServerUpdatedAt: "2026-12-24T08:45:00.000Z",
+                      questionsCount: 2000,
+                      glossaryCount: 350,
+                      syncedBy: "admin-user-uuid",
+                      trigger: "admin_manual",
+                      bindingName: "CACHE_KV",
+                    },
+                  },
+                },
+              },
+            },
+            401: { description: "관리자 인증 실패 (Bearer JWT 누락 또는 만료)" },
+            403: { description: "관리자 권한 없음" },
+            500: { description: "상태 조회 오류" },
+          },
+        },
+      },
+      "/api/admin/cache/sync-kv": {
+        post: {
+          tags: ["Admin"],
+          operationId: "adminSyncKvCache",
+          summary: "[관리자] D1 문제·용어 전체 번들을 Cloudflare KV에 수동 적재",
+          description:
+            "프론트엔드 관리자 화면에서 호출하는 수동 KV 캐시 동기화 API입니다. D1의 전체 퀴즈 문제와 전체 용어 사전(200건 단위 자동 페이지네이션)을 읽어 연결된 KV 네임스페이스(`CACHE_KV` 등 자동 감지)에 `questions_bundle`, `glossary_bundle`, `cache_meta` 키로 적재합니다. (`Authorization: Bearer <Supabase JWT>` 관리자 토큰 필수)",
+          responses: {
+            200: {
+              description: "KV 캐시 적재 성공",
+              content: {
+                "application/json": {
+                  example: {
+                    ok: true,
+                    message: "KV 캐시 적재가 성공적으로 완료되었습니다.",
+                    kvBound: true,
+                    bindingName: "CACHE_KV",
+                    kvPutCount: 3,
+                    syncedAt: "2026-12-24T09:00:00.000Z",
+                    questionsServerUpdatedAt: "2026-12-24T08:50:00.000Z",
+                    glossaryServerUpdatedAt: "2026-12-24T08:45:00.000Z",
+                    questionsCount: 2000,
+                    glossaryCount: 350,
+                    syncedBy: "admin-user-uuid",
+                    trigger: "admin_manual",
+                  },
+                },
+              },
+            },
+            401: { description: "관리자 인증 실패 (Bearer JWT 누락 또는 만료)" },
+            403: { description: "관리자 권한 없음" },
+            503: { description: "KV 네임스페이스 바인딩 미연결" },
+            500: { description: "D1 조회 또는 KV 적재 오류" },
           },
         },
       },

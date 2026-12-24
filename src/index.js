@@ -148,6 +148,119 @@ export function resolveKvBinding(env) {
   return { kv: null, bindingName: null };
 }
 
+function getLatestUpdatedAtIso(items, fallbackIso) {
+  let maxMs = NaN;
+  let maxRaw = null;
+  for (const item of items || []) {
+    const raw = item?.updatedAt || item?.updated_at || "";
+    if (!raw) continue;
+    const normalized = String(raw).includes("T")
+      ? String(raw).endsWith("Z")
+        ? String(raw)
+        : `${String(raw)}Z`
+      : `${String(raw).replace(" ", "T")}Z`;
+    const ms = Date.parse(normalized);
+    if (Number.isFinite(ms) && (!Number.isFinite(maxMs) || ms > maxMs)) {
+      maxMs = ms;
+      maxRaw = new Date(ms).toISOString();
+    }
+  }
+  return maxRaw || fallbackIso;
+}
+
+async function fetchAllGlossaryTermsForBundle(db) {
+  const pageLimit = 200;
+  const maxItems = 10000;
+  const items = [];
+  let offset = 0;
+
+  while (offset < maxItems) {
+    const page = await listGlossaryTermsFromDb(db, { limit: pageLimit, offset });
+    const batch = Array.isArray(page?.items) ? page.items : [];
+    items.push(...batch);
+    if (batch.length < pageLimit) break;
+    if (typeof page?.total === "number" && items.length >= page.total) break;
+    offset += pageLimit;
+  }
+
+  return items;
+}
+
+async function syncAllBundlesToKv(env, { syncedBy = "system", trigger = "manual" } = {}) {
+  const { kv: availableKv, bindingName } = resolveKvBinding(env);
+  if (!availableKv || typeof availableKv.put !== "function") {
+    return {
+      ok: false,
+      kvBound: false,
+      bindingName: null,
+      kvPutCount: 0,
+      syncedAt: null,
+      questionsServerUpdatedAt: null,
+      glossaryServerUpdatedAt: null,
+      questionsCount: 0,
+      glossaryCount: 0,
+      syncedBy,
+      trigger,
+    };
+  }
+
+  const nowIso = new Date().toISOString();
+  const [questions, glossaryItems] = await Promise.all([
+    getQuestionsFromDb(env.DB, {}),
+    fetchAllGlossaryTermsForBundle(env.DB),
+  ]);
+
+  const questionsServerUpdatedAt = getLatestUpdatedAtIso(questions, nowIso);
+  const glossaryServerUpdatedAt = getLatestUpdatedAtIso(glossaryItems, nowIso);
+
+  const meta = {
+    updatedAt: nowIso,
+    questionsServerUpdatedAt,
+    glossaryServerUpdatedAt,
+    questionsCount: questions.length,
+    glossaryCount: glossaryItems.length,
+    syncedBy,
+    trigger,
+    bindingName,
+  };
+
+  await Promise.all([
+    availableKv.put(
+      "questions_bundle",
+      JSON.stringify({
+        updatedAt: nowIso,
+        serverUpdatedAt: questionsServerUpdatedAt,
+        count: questions.length,
+        questions,
+      })
+    ),
+    availableKv.put(
+      "glossary_bundle",
+      JSON.stringify({
+        updatedAt: nowIso,
+        serverUpdatedAt: glossaryServerUpdatedAt,
+        count: glossaryItems.length,
+        items: glossaryItems,
+      })
+    ),
+    availableKv.put("cache_meta", JSON.stringify(meta)),
+  ]);
+
+  return {
+    ok: true,
+    kvBound: true,
+    bindingName,
+    kvPutCount: 3,
+    syncedAt: nowIso,
+    questionsServerUpdatedAt,
+    glossaryServerUpdatedAt,
+    questionsCount: questions.length,
+    glossaryCount: glossaryItems.length,
+    syncedBy,
+    trigger,
+  };
+}
+
 function htmlResponse(html, status = 200) {
   return new Response(html, {
     status,
@@ -2328,6 +2441,7 @@ export default {
 
         let dbQuestions = null;
         let cachedFromKv = false;
+        let serverUpdatedAt = null;
         const isStandardQuery =
           !parsed.search &&
           !parsed.topic &&
@@ -2348,13 +2462,25 @@ export default {
                 }
                 dbQuestions = list;
                 cachedFromKv = true;
+                serverUpdatedAt = parsedCache.serverUpdatedAt || parsedCache.updatedAt || null;
               }
             } else if (env.DB) {
-              // KV에 아직 데이터가 없으면 최초 1회 D1에서 로드 후 자동으로 KV에 적재
+              // KV에 아직 데이터가 없으면 D1에서 로드해 응답하고 백그라운드로 KV에 자동 적재
               const allQuestions = await getQuestionsFromDb(env.DB, {});
               const nowIso = new Date().toISOString();
-              const bundle = { updatedAt: nowIso, count: allQuestions.length, questions: allQuestions };
-              const putPromise = kv.put("questions_bundle", JSON.stringify(bundle)).catch(() => null);
+              const bundleUpdatedAt = getLatestUpdatedAtIso(allQuestions, nowIso);
+              serverUpdatedAt = bundleUpdatedAt;
+              const bundle = {
+                updatedAt: nowIso,
+                serverUpdatedAt: bundleUpdatedAt,
+                count: allQuestions.length,
+                questions: allQuestions,
+              };
+              const putPromise = kv
+                .put("questions_bundle", JSON.stringify(bundle))
+                .catch((kvErr) => {
+                  console.error("[KV_CACHE] questions_bundle write failed:", kvErr);
+                });
               if (ctx && typeof ctx.waitUntil === "function") {
                 ctx.waitUntil(putPromise);
               } else {
@@ -2365,9 +2491,11 @@ export default {
                 list = list.filter((q) => q.category === parsed.categoryFilter);
               }
               dbQuestions = list;
-              cachedFromKv = true;
+              cachedFromKv = false;
             }
-          } catch {}
+          } catch (kvErr) {
+            console.error("[KV_CACHE] questions_bundle read failed:", kvErr);
+          }
         }
 
         if (!dbQuestions) {
@@ -2379,6 +2507,10 @@ export default {
             authorKey: parsed.authorKey,
             sort: parsed.sort,
           });
+        }
+
+        if (!serverUpdatedAt) {
+          serverUpdatedAt = getLatestUpdatedAtIso(dbQuestions, new Date().toISOString());
         }
 
         const payload = buildAdaptiveOrStandardPayload(dbQuestions);
@@ -2394,6 +2526,7 @@ export default {
           ...payload,
           ...categoryMeta,
           ...filterMeta,
+          serverUpdatedAt,
           dataSource: cachedFromKv ? "kv" : "db",
         });
       } catch (err) {
@@ -4400,42 +4533,80 @@ export default {
       }
     }
 
-    if (
-      url.pathname === "/api/admin/cache/sync-kv" &&
-      (request.method === "GET" || request.method === "POST")
-    ) {
-      if (!env.DB) {
-        return jsonResponse({ ok: false, error: "D1 바인딩(DB)이 연결되어 있지 않습니다." }, 500);
-      }
+    if (url.pathname === "/api/admin/cache/status" && request.method === "GET") {
       try {
-        const questions = await getQuestionsFromDb(env.DB, {});
-        const glossaryList = await listGlossaryTermsFromDb(env.DB, { limit: 2000, offset: 0 });
-        const nowIso = new Date().toISOString();
-
-        let kvPutCount = 0;
         const { kv: availableKv, bindingName } = resolveKvBinding(env);
-        if (availableKv && typeof availableKv.put === "function") {
-          await Promise.all([
-            availableKv.put("questions_bundle", JSON.stringify({ updatedAt: nowIso, count: questions.length, questions })),
-            availableKv.put("glossary_bundle", JSON.stringify({ updatedAt: nowIso, count: glossaryList.items.length, items: glossaryList.items })),
-          ]);
-          kvPutCount = 2;
+        if (!availableKv || typeof availableKv.get !== "function") {
+          return jsonResponse({
+            ok: true,
+            kvBound: false,
+            bindingName: null,
+            synced: false,
+            meta: null,
+            keys: ["questions_bundle", "glossary_bundle", "cache_meta"],
+          });
+        }
+
+        const metaRaw = await availableKv.get("cache_meta");
+        let meta = null;
+        if (metaRaw) {
+          try {
+            meta = JSON.parse(metaRaw);
+          } catch {
+            meta = null;
+          }
         }
 
         return jsonResponse({
           ok: true,
-          message:
-            kvPutCount > 0
-              ? "KV 캐시 적재가 성공적으로 완료되었습니다."
-              : "KV 바인딩(CACHE_KV 또는 KV)을 찾지 못해 적재되지 않았습니다. Cloudflare 설정을 확인해주세요.",
-          syncedAt: nowIso,
-          questionsCount: questions.length,
-          glossaryCount: glossaryList.items.length,
-          kvBound: Boolean(availableKv && typeof availableKv.put === "function"),
-          bindingName: bindingName || null,
-          kvPutCount,
+          kvBound: true,
+          bindingName,
+          synced: Boolean(meta),
+          meta,
+          keys: ["questions_bundle", "glossary_bundle", "cache_meta"],
         });
       } catch (err) {
+        return jsonResponse(
+          {
+            ok: false,
+            error: "KV 캐시 상태를 조회하는 중 오류가 발생했습니다.",
+            detail: err instanceof Error ? err.message : String(err),
+          },
+          500
+        );
+      }
+    }
+
+    if (url.pathname === "/api/admin/cache/sync-kv" && request.method === "POST") {
+      if (!env.DB) {
+        return jsonResponse({ ok: false, error: "D1 바인딩(DB)이 연결되어 있지 않습니다." }, 500);
+      }
+      try {
+        const result = await syncAllBundlesToKv(env, {
+          syncedBy: adminAuth?.sub || "admin",
+          trigger: "admin_manual",
+        });
+
+        if (!result.kvBound) {
+          return jsonResponse(
+            {
+              ok: false,
+              error:
+                "KV 바인딩(CACHE_KV 등)을 찾지 못해 적재되지 않았습니다. Cloudflare Worker 설정에서 KV 네임스페이스 바인딩을 확인해 주세요.",
+              kvBound: false,
+              bindingName: null,
+              kvPutCount: 0,
+            },
+            503
+          );
+        }
+
+        return jsonResponse({
+          ...result,
+          message: "KV 캐시 적재가 성공적으로 완료되었습니다.",
+        });
+      } catch (err) {
+        console.error("[KV_CACHE] admin sync-kv failed:", err);
         return jsonResponse(
           {
             ok: false,
