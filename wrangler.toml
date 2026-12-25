@@ -11,7 +11,7 @@ keep_vars = true
 
 [[kv_namespaces]]
 binding = "CACHE_KV"
-id = "action_quiz"
+id = "8d1590be1b434bbfa1c45140fd15f1b9"
 
 [vars]
 SUPABASE_URL = "https://wxrqseanitmsdgbcdwxj.supabase.co"
