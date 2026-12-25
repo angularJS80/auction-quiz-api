@@ -6273,7 +6273,7 @@ function formatGlossaryRow(row) {
 }
 
 export async function seedGlossaryTermsIfEmpty(db) {
-  const countRow = await db.prepare("SELECT COUNT(*) AS cnt FROM glossary_terms").first();
+  const countRow = await db.prepare("SELECT COUNT(*) AS cnt FROM glossary_terms LIMIT 1").first();
   if (Number(countRow?.cnt ?? 0) > 0) {
     return 0;
   }
