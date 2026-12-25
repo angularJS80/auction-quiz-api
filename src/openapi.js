@@ -4,9 +4,20 @@
  * so both `/openapi.json` and `/docs` stay in sync for frontend developers.
  */
 
-export const API_VERSION = "1.56.0";
+export const API_VERSION = "1.57.0";
 
 export const API_CHANGELOG = [
+  {
+    version: "1.57.0",
+    date: "2026-12-25",
+    summary: "사용자별 광고 모드(user_profiles.ad_mode_enabled, 기본 false) 및 관리자 On/Off 제어 API 추가",
+    changes: [
+      "user_profiles 테이블에 ad_mode_enabled(INTEGER NOT NULL DEFAULT 0, 기본값 false) 컬럼 추가 (기존 DB 자동 마이그레이션 포함)",
+      "관리자 사용자별 광고 모드 제어 API 추가: GET/PUT/PATCH/POST /api/admin/users/{userKey}/ad-mode (별칭 /api/admin/users/ad-mode) — 변경 시 D1과 인메모리 캐시에 동시 반영",
+      "GET /api/me에 adModeEnabled(개인), globalAdModeEnabled(전체), effectiveAdModeEnabled(전체 && 개인) 반환 추가",
+      "GET /api/ad-mode에 Authorization Bearer 또는 ?userKey= 전달 시 userAdModeEnabled·effectiveEnabled(전체 && 개인)·유형별 effectiveAdTypes(전체 && 개인) 결합 반환 추가 (인메모리 캐시 우선)",
+    ],
+  },
   {
     version: "1.56.0",
     date: "2026-12-25",
@@ -5327,6 +5338,89 @@ export function getOpenApiSpec(serverOrigin = "") {
             401: { description: "관리자 인증 필요" },
             403: { description: "관리자 권한 없음 또는 관리자 계정 제거 시도 차단" },
             500: { description: "제거 실패" },
+          },
+        },
+      },
+      "/api/admin/users/{userKey}/ad-mode": {
+        get: {
+          tags: ["Admin"],
+          operationId: "adminGetUserAdMode",
+          summary: "[관리자] 특정 사용자의 개인 광고 모드 여부 조회",
+          description:
+            "특정 사용자의 `user_profiles.ad_mode_enabled` 값(기본값 `false`), 전체 광고 모드(`globalAdModeEnabled`), 최종 적용 값(`effectiveAdModeEnabled = 전체 && 개인`)을 인메모리 캐시 우선으로 조회합니다. (`GET /api/admin/users/ad-mode?userKey=...` 별칭 동일 지원)",
+          parameters: [
+            {
+              name: "userKey",
+              in: "path",
+              required: true,
+              schema: { type: "string", example: "web-user-1024" },
+            },
+            {
+              name: "fresh",
+              in: "query",
+              required: false,
+              schema: { type: "boolean", default: false },
+            },
+          ],
+          responses: {
+            200: { description: "조회 성공" },
+            400: { description: "userKey 누락 또는 잘못된 인코딩" },
+            401: { description: "관리자 인증 실패" },
+          },
+        },
+        put: {
+          tags: ["Admin"],
+          operationId: "adminSetUserAdMode",
+          summary: "[관리자] 특정 사용자의 개인 광고 모드 On/Off 변경",
+          description:
+            "관리자가 특정 사용자의 `user_profiles.ad_mode_enabled` 값을 On/Off 하고 인메모리 캐시에 즉시 반영합니다. (`PATCH`, `POST` 및 `/api/admin/users/ad-mode` 별칭 동일 지원)",
+          parameters: [
+            {
+              name: "userKey",
+              in: "path",
+              required: true,
+              schema: { type: "string", example: "web-user-1024" },
+            },
+          ],
+          requestBody: {
+            required: true,
+            content: {
+              "application/json": {
+                schema: {
+                  type: "object",
+                  properties: {
+                    adModeEnabled: { type: "boolean", description: "개인 광고 모드 On/Off (enabled 별칭 지원)" },
+                    enabled: { type: "boolean", description: "adModeEnabled 별칭" },
+                  },
+                },
+                example: { adModeEnabled: true },
+              },
+            },
+          },
+          responses: {
+            200: { description: "변경 성공" },
+            400: { description: "잘못된 요청 값" },
+            401: { description: "관리자 인증 실패" },
+          },
+        },
+        patch: {
+          tags: ["Admin"],
+          operationId: "adminPatchUserAdMode",
+          summary: "[관리자] 특정 사용자의 개인 광고 모드 On/Off 변경 (PUT과 동일)",
+          responses: {
+            200: { description: "변경 성공" },
+            400: { description: "잘못된 요청 값" },
+            401: { description: "관리자 인증 실패" },
+          },
+        },
+        post: {
+          tags: ["Admin"],
+          operationId: "adminPostUserAdMode",
+          summary: "[관리자] 특정 사용자의 개인 광고 모드 On/Off 변경 (PUT과 동일)",
+          responses: {
+            200: { description: "변경 성공" },
+            400: { description: "잘못된 요청 값" },
+            401: { description: "관리자 인증 실패" },
           },
         },
       },

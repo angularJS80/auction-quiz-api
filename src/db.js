@@ -247,6 +247,7 @@ CREATE TABLE IF NOT EXISTS user_profiles (
   email TEXT,
   provider TEXT,
   needs_nickname_setup INTEGER NOT NULL DEFAULT 1,
+  ad_mode_enabled INTEGER NOT NULL DEFAULT 0,
   created_at TEXT NOT NULL DEFAULT (datetime('now')),
   updated_at TEXT NOT NULL DEFAULT (datetime('now'))
 )`;
@@ -877,6 +878,16 @@ async function migrateUserRanksColumnsIfNeeded(db) {
   }
 }
 
+async function migrateUserProfilesColumnsIfNeeded(db) {
+  const pragmaRes = await db.prepare("PRAGMA table_info(user_profiles)").all();
+  const existingCols = new Set((pragmaRes?.results || []).map((col) => col.name));
+  if (!existingCols.has("ad_mode_enabled")) {
+    await db
+      .prepare("ALTER TABLE user_profiles ADD COLUMN ad_mode_enabled INTEGER NOT NULL DEFAULT 0")
+      .run();
+  }
+}
+
 async function migrateQuestionsColumnsIfNeeded(db) {
   const pragmaRes = await db.prepare("PRAGMA table_info(questions)").all();
   const existingCols = new Set((pragmaRes?.results || []).map((col) => col.name));
@@ -1020,6 +1031,7 @@ export async function ensureQuestionsSchema(db, options = {}) {
       await migrateSubmissionsColumnsIfNeeded(db);
       await migrateUserDailyProgressColumnsIfNeeded(db);
       await migrateUserRanksColumnsIfNeeded(db);
+      await migrateUserProfilesColumnsIfNeeded(db);
       await migrateAiAutoConfigColumnsIfNeeded(db);
       await migrateAutoConfigModelsIfNeeded(db);
       await seedGlossaryTermsIfEmpty(db);
@@ -4524,7 +4536,7 @@ export async function getUserProfileFromDb(db, userKey) {
 
   const row = await db
     .prepare(
-      `SELECT user_key, nickname, nickname_normalized, email, provider, needs_nickname_setup, created_at, updated_at
+      `SELECT user_key, nickname, nickname_normalized, email, provider, needs_nickname_setup, ad_mode_enabled, created_at, updated_at
        FROM user_profiles
        WHERE user_key = ?1
        LIMIT 1`
@@ -4539,9 +4551,56 @@ export async function getUserProfileFromDb(db, userKey) {
     email: row.email ? String(row.email) : null,
     provider: row.provider ? String(row.provider) : null,
     needsNickname: !row.nickname || !String(row.nickname).trim() || Boolean(row.needs_nickname_setup),
+    adModeEnabled: Boolean(row.ad_mode_enabled),
     createdAt: row.created_at || null,
     updatedAt: row.updated_at || null,
   };
+}
+
+export async function getUserAdModeFromDb(db, userKey) {
+  await ensureQuestionsSchema(db);
+  const trimmedUser = String(userKey ?? "").trim();
+  if (!trimmedUser) {
+    return { userKey: "", adModeEnabled: false, exists: false, updatedAt: null };
+  }
+  const row = await db
+    .prepare("SELECT user_key, ad_mode_enabled, updated_at FROM user_profiles WHERE user_key = ?1 LIMIT 1")
+    .bind(trimmedUser)
+    .first();
+  if (!row) {
+    return { userKey: trimmedUser, adModeEnabled: false, exists: false, updatedAt: null };
+  }
+  return {
+    userKey: String(row.user_key),
+    adModeEnabled: Boolean(row.ad_mode_enabled),
+    exists: true,
+    updatedAt: row.updated_at || null,
+  };
+}
+
+export async function updateUserAdModeInDb(db, userKey, rawEnabled) {
+  await ensureQuestionsSchema(db);
+  const trimmedUser = String(userKey ?? "").trim();
+  if (!trimmedUser || trimmedUser.length > 200) {
+    const err = new Error("유효한 userKey가 필요합니다.");
+    err.status = 400;
+    throw err;
+  }
+  const nextEnabled = parseAdModeBoolean(rawEnabled, "adModeEnabled");
+
+  await db
+    .prepare(
+      `INSERT INTO user_profiles (
+         user_key, needs_nickname_setup, ad_mode_enabled, created_at, updated_at
+       ) VALUES (?1, 1, ?2, datetime('now'), datetime('now'))
+       ON CONFLICT(user_key) DO UPDATE SET
+         ad_mode_enabled = excluded.ad_mode_enabled,
+         updated_at = datetime('now')`
+    )
+    .bind(trimmedUser, nextEnabled ? 1 : 0)
+    .run();
+
+  return getUserAdModeFromDb(db, trimmedUser);
 }
 
 export async function syncUserProfileAndResolveNicknameInDb(
@@ -4592,6 +4651,7 @@ export async function syncUserProfileAndResolveNicknameInDb(
       nicknameMessage: null,
       email: cleanEmail || existing.email || null,
       provider: cleanProvider || existing.provider || null,
+      adModeEnabled: Boolean(existing.adModeEnabled),
       createdAt: existing.createdAt,
       updatedAt: existing.updatedAt,
     };
@@ -4663,6 +4723,7 @@ export async function syncUserProfileAndResolveNicknameInDb(
             : "소셜 계정의 기본 닉네임이 중복되지 않아 자동으로 설정되었습니다.",
           email: cleanEmail || saved?.email || null,
           provider: cleanProvider || saved?.provider || null,
+          adModeEnabled: Boolean(saved?.adModeEnabled),
           createdAt: saved?.createdAt || null,
           updatedAt: saved?.updatedAt || null,
         };
@@ -4693,6 +4754,7 @@ export async function syncUserProfileAndResolveNicknameInDb(
           : `소셜 계정의 기본 닉네임('${candidate}')을 사용할 수 없습니다(${check.message}). 새 닉네임을 입력해 주세요.`,
       email: cleanEmail || latest?.email || null,
       provider: cleanProvider || latest?.provider || null,
+      adModeEnabled: Boolean(latest?.adModeEnabled),
       createdAt: latest?.createdAt || null,
       updatedAt: latest?.updatedAt || null,
     };
@@ -4709,6 +4771,7 @@ export async function syncUserProfileAndResolveNicknameInDb(
     nicknameMessage: "서비스에서 사용할 닉네임을 중복 검사 후 입력해 주세요.",
     email: cleanEmail || latest?.email || null,
     provider: cleanProvider || latest?.provider || null,
+    adModeEnabled: Boolean(latest?.adModeEnabled),
     createdAt: latest?.createdAt || null,
     updatedAt: latest?.updatedAt || null,
   };
@@ -4800,6 +4863,7 @@ export async function updateUserNicknameInDb(
     nicknameStatus: "SET",
     email: saved?.email || cleanEmail || null,
     provider: saved?.provider || cleanProvider || null,
+    adModeEnabled: Boolean(saved?.adModeEnabled),
     updatedAt: saved?.updatedAt || null,
   };
 }
@@ -5627,14 +5691,18 @@ export async function mergeGuestUserDataInDb(
       db
         .prepare(
           `INSERT INTO user_profiles (
-             user_key, nickname, nickname_normalized, email, provider, needs_nickname_setup, created_at, updated_at
-           ) VALUES (?1, ?2, ?3, ?4, ?5, 0, datetime('now'), datetime('now'))
+             user_key, nickname, nickname_normalized, email, provider, needs_nickname_setup, ad_mode_enabled, created_at, updated_at
+           ) VALUES (?1, ?2, ?3, ?4, ?5, 0, ?6, datetime('now'), datetime('now'))
            ON CONFLICT(user_key) DO UPDATE SET
              nickname = COALESCE(NULLIF(TRIM(user_profiles.nickname), ''), excluded.nickname),
              nickname_normalized = COALESCE(user_profiles.nickname_normalized, excluded.nickname_normalized),
              email = COALESCE(excluded.email, user_profiles.email),
              provider = COALESCE(excluded.provider, user_profiles.provider),
              needs_nickname_setup = 0,
+             ad_mode_enabled = CASE
+               WHEN user_profiles.ad_mode_enabled = 1 OR excluded.ad_mode_enabled = 1 THEN 1
+               ELSE 0
+             END,
              updated_at = datetime('now')`
         )
         .bind(
@@ -5642,7 +5710,8 @@ export async function mergeGuestUserDataInDb(
           srcProfile.nickname,
           String(srcProfile.nickname).trim().replace(/\s+/g, " ").toLowerCase(),
           email ? String(email).trim() : null,
-          provider ? String(provider).trim() : null
+          provider ? String(provider).trim() : null,
+          srcProfile.adModeEnabled ? 1 : 0
         )
     );
   } else if (srcProfile) {

@@ -71,6 +71,7 @@ import {
   getGlossaryTermsMissingDescriptionFromDb,
   getQuizDaysProgressFromDb,
   getRankLeaderboardFromDb,
+  getUserAdModeFromDb,
   getUserFavoritesFromDb,
   getUserNotificationSettingsFromDb,
   getUserRankFromDb,
@@ -92,6 +93,7 @@ import {
   tryAcquireGlossaryAutoRunLock,
   updateGlossaryAutoConfigInDb,
   updateQuestionInDb,
+  updateUserAdModeInDb,
   updateUserNicknameInDb,
   upsertGlossaryTermToDb,
   upsertUserNotificationSettingsAndTokenInDb,
@@ -211,6 +213,7 @@ const QUESTIONS_BUNDLE_MEMORY_TTL_MS = 60 * 1000;
 const GLOSSARY_BUNDLE_MEMORY_TTL_MS = 60 * 1000;
 const AUTO_CONFIGS_MEMORY_TTL_MS = 5 * 60 * 1000;
 const AD_MODE_MEMORY_TTL_MS = 5 * 60 * 1000;
+const USER_AD_MODE_CACHE_MAX = 1000;
 const DELETED_LOG_MAX_ENTRIES = 500;
 const DELETED_LOG_RETENTION_MS = 90 * 24 * 60 * 60 * 1000;
 let cachedMetaSnapshot = null;
@@ -218,6 +221,8 @@ let cachedQuestionsBundleSnapshot = null;
 let cachedGlossaryBundleSnapshot = null;
 let cachedAutoConfigsSnapshot = null;
 let cachedAdModeSnapshot = null;
+let cachedUserAdModeMap = new Map();
+let cachedUserAdModeDb = null;
 
 function formatUtcSqliteDateTime(ms = Date.now()) {
   const safeMs = Number.isFinite(ms) ? ms : Date.now();
@@ -230,6 +235,8 @@ function invalidateCacheMetaMemory() {
   cachedGlossaryBundleSnapshot = null;
   cachedAutoConfigsSnapshot = null;
   cachedAdModeSnapshot = null;
+  cachedUserAdModeMap.clear();
+  cachedUserAdModeDb = null;
 }
 
 async function getAdModeConfigCached(env, { forceFresh = false } = {}) {
@@ -271,6 +278,61 @@ function setAdModeConfigMemory(env, config) {
     config,
     fetchedAtMs: Date.now(),
   };
+}
+
+async function getUserAdModeCached(env, userKey, { forceFresh = false } = {}) {
+  const trimmedUser = String(userKey ?? "").trim();
+  if (!env?.DB || !trimmedUser) {
+    return {
+      userKey: trimmedUser,
+      adModeEnabled: false,
+      exists: false,
+      updatedAt: null,
+      source: "memory",
+    };
+  }
+
+  if (cachedUserAdModeDb !== env.DB) {
+    cachedUserAdModeMap.clear();
+    cachedUserAdModeDb = env.DB;
+  }
+
+  const nowMs = Date.now();
+  if (!forceFresh) {
+    const cached = cachedUserAdModeMap.get(trimmedUser);
+    if (cached && nowMs - cached.fetchedAtMs < AD_MODE_MEMORY_TTL_MS) {
+      return {
+        ...cached.state,
+        source: "memory",
+      };
+    }
+  }
+
+  const state = await getUserAdModeFromDb(env.DB, trimmedUser);
+  setUserAdModeMemory(env, trimmedUser, state);
+  return {
+    ...state,
+    source: "d1",
+  };
+}
+
+function setUserAdModeMemory(env, userKey, state) {
+  const trimmedUser = String(userKey ?? "").trim();
+  if (!env?.DB || !trimmedUser || !state) return;
+  if (cachedUserAdModeDb !== env.DB) {
+    cachedUserAdModeMap.clear();
+    cachedUserAdModeDb = env.DB;
+  }
+  if (cachedUserAdModeMap.size >= USER_AD_MODE_CACHE_MAX && !cachedUserAdModeMap.has(trimmedUser)) {
+    const oldestKey = cachedUserAdModeMap.keys().next().value;
+    if (oldestKey !== undefined) {
+      cachedUserAdModeMap.delete(oldestKey);
+    }
+  }
+  cachedUserAdModeMap.set(trimmedUser, {
+    state,
+    fetchedAtMs: Date.now(),
+  });
 }
 
 function parseIsoOrSqliteMs(raw) {
@@ -3165,15 +3227,58 @@ export default {
       try {
         const forceFresh = url.searchParams.get("fresh") === "true";
         const { config, source } = await getAdModeConfigCached(env, { forceFresh });
+
+        const hasAuthHeader = Boolean(request.headers.get("Authorization"));
+        const queryUserKey = String(
+          url.searchParams.get("userKey") ?? url.searchParams.get("user_key") ?? ""
+        ).trim();
+        let targetUserKey = "";
+        if (hasAuthHeader) {
+          const auth = await resolveRequestAuth(request, env);
+          if (auth.error) {
+            return jsonResponse({ ok: false, error: auth.error }, 401);
+          }
+          targetUserKey = auth.sub || auth.userKey || "";
+        } else if (queryUserKey && queryUserKey.length <= 200) {
+          targetUserKey = queryUserKey;
+        }
+
+        if (!targetUserKey) {
+          return jsonResponse(
+            {
+              ok: true,
+              apiVersion: API_VERSION,
+              source,
+              globalEnabled: config.enabled,
+              effectiveEnabled: config.enabled,
+              ...config,
+            },
+            200,
+            { "Cache-Control": forceFresh ? "no-store" : "public, max-age=30" }
+          );
+        }
+
+        const userState = await getUserAdModeCached(env, targetUserKey, { forceFresh });
+        const effectiveEnabled = Boolean(config.enabled && userState.adModeEnabled);
+        const effectiveAdTypes = Object.fromEntries(
+          Object.entries(config.adTypes).map(([key, val]) => [key, effectiveEnabled && Boolean(val)])
+        );
+
         return jsonResponse(
           {
             ok: true,
             apiVersion: API_VERSION,
             source,
+            userSource: userState.source,
+            userKey: targetUserKey,
+            globalEnabled: config.enabled,
+            userAdModeEnabled: Boolean(userState.adModeEnabled),
+            effectiveEnabled,
             ...config,
+            effectiveAdTypes,
           },
           200,
-          { "Cache-Control": forceFresh ? "no-store" : "public, max-age=30" }
+          { "Cache-Control": "no-store" }
         );
       } catch (err) {
         return jsonResponse(
@@ -3215,7 +3320,22 @@ export default {
           socialNicknameCandidate: auth.socialNicknameCandidate ?? null,
           isAdmin: auth.isAdmin,
         }).catch(() => null);
+        if (profileState) {
+          setUserAdModeMemory(env, targetUserKey, {
+            userKey: targetUserKey,
+            adModeEnabled: Boolean(profileState.adModeEnabled),
+            exists: true,
+            updatedAt: profileState.updatedAt || null,
+          });
+        }
       }
+
+      let globalAdModeEnabled = false;
+      if (env.DB) {
+        const adRes = await getAdModeConfigCached(env).catch(() => null);
+        globalAdModeEnabled = Boolean(adRes?.config?.enabled);
+      }
+      const userAdModeEnabled = Boolean(profileState?.adModeEnabled);
 
       const finalProvider =
         profileState?.provider ?? resolvedAuthProvider ?? (auth.isAnonymous ? "anonymous" : null);
@@ -3234,6 +3354,9 @@ export default {
         autoAssignedNickname: Boolean(profileState?.autoAssignedNickname),
         suggestedNickname: profileState?.suggestedNickname ?? auth.socialNicknameCandidate ?? null,
         nicknameMessage: profileState?.nicknameMessage ?? null,
+        adModeEnabled: userAdModeEnabled,
+        globalAdModeEnabled,
+        effectiveAdModeEnabled: Boolean(globalAdModeEnabled && userAdModeEnabled),
         isAdmin: auth.isAdmin,
         role: auth.isAdmin ? "admin" : auth.authenticated ? "user" : "guest",
       });
@@ -3677,6 +3800,7 @@ export default {
           String(deleteAuthUserRaw).trim() === "1";
 
         const result = await deleteUserInDb(env.DB, userKey);
+        cachedUserAdModeMap.delete(userKey);
         const authCleanup = shouldDeleteAuthUser
           ? await deleteSupabaseAuthUser(userKey, env, { onlyAnonymous: false })
           : { deleted: false, reason: "NOT_REQUESTED" };
@@ -7823,6 +7947,143 @@ export default {
           {
             ok: false,
             error: status !== 500 ? err.message : "광고 모드 설정을 저장하는 중 오류가 발생했습니다.",
+            ...(status === 500 ? { detail: err instanceof Error ? err.message : String(err) } : {}),
+          },
+          status
+        );
+      }
+    }
+
+    const userAdModeMatch = url.pathname.match(/^\/api\/admin\/users\/([^/]+)\/ad-mode$/);
+    const isAdminUserAdModePath =
+      url.pathname === "/api/admin/users/ad-mode" || Boolean(userAdModeMatch);
+
+    if (isAdminUserAdModePath && request.method === "GET") {
+      try {
+        let pathUserKey = "";
+        if (userAdModeMatch) {
+          try {
+            pathUserKey = decodeURIComponent(userAdModeMatch[1]).trim();
+          } catch {
+            return jsonResponse(
+              { ok: false, error: "유효하지 않은 userKey 경로 인코딩입니다." },
+              400
+            );
+          }
+        }
+        const queryUserKey = String(
+          url.searchParams.get("userKey") ?? url.searchParams.get("user_key") ?? ""
+        ).trim();
+        const userKey = pathUserKey || queryUserKey;
+        if (!userKey || userKey.length > 200) {
+          return jsonResponse({ ok: false, error: "조회할 사용자의 userKey가 필요합니다." }, 400);
+        }
+        const forceFresh = url.searchParams.get("fresh") === "true";
+        const [globalRes, userState] = await Promise.all([
+          getAdModeConfigCached(env, { forceFresh }),
+          getUserAdModeCached(env, userKey, { forceFresh }),
+        ]);
+        const globalAdModeEnabled = Boolean(globalRes.config.enabled);
+        const adModeEnabled = Boolean(userState.adModeEnabled);
+        return jsonResponse(
+          {
+            ok: true,
+            userKey,
+            adModeEnabled,
+            globalAdModeEnabled,
+            effectiveAdModeEnabled: Boolean(globalAdModeEnabled && adModeEnabled),
+            exists: Boolean(userState.exists),
+            source: userState.source,
+            updatedAt: userState.updatedAt || null,
+          },
+          200,
+          { "Cache-Control": "no-store" }
+        );
+      } catch (err) {
+        return jsonResponse(
+          {
+            ok: false,
+            error: "사용자 광고 모드 조회 중 오류가 발생했습니다.",
+            detail: err instanceof Error ? err.message : String(err),
+          },
+          500
+        );
+      }
+    }
+
+    if (
+      isAdminUserAdModePath &&
+      (request.method === "PUT" || request.method === "PATCH" || request.method === "POST")
+    ) {
+      try {
+        const body = await request.json().catch(() => null);
+        if (!body || typeof body !== "object" || Array.isArray(body)) {
+          return jsonResponse({ ok: false, error: "JSON 객체 형식의 요청 본문이 필요합니다." }, 400);
+        }
+        let pathUserKey = "";
+        if (userAdModeMatch) {
+          try {
+            pathUserKey = decodeURIComponent(userAdModeMatch[1]).trim();
+          } catch {
+            return jsonResponse(
+              { ok: false, error: "유효하지 않은 userKey 경로 인코딩입니다." },
+              400
+            );
+          }
+        }
+        const queryUserKey = String(
+          url.searchParams.get("userKey") ?? url.searchParams.get("user_key") ?? ""
+        ).trim();
+        const userKey = String(
+          body.userKey ?? body.user_key ?? pathUserKey ?? queryUserKey ?? ""
+        ).trim();
+        if (!userKey || userKey.length > 200) {
+          return jsonResponse({ ok: false, error: "변경할 사용자의 userKey가 필요합니다." }, 400);
+        }
+        const rawEnabled =
+          body.adModeEnabled !== undefined
+            ? body.adModeEnabled
+            : body.ad_mode_enabled !== undefined
+              ? body.ad_mode_enabled
+              : body.enabled;
+        if (rawEnabled === undefined) {
+          return jsonResponse(
+            { ok: false, error: "adModeEnabled(또는 enabled) boolean 값이 필요합니다." },
+            400
+          );
+        }
+
+        const updatedState = await updateUserAdModeInDb(env.DB, userKey, rawEnabled);
+        setUserAdModeMemory(env, userKey, updatedState);
+        const globalRes = await getAdModeConfigCached(env).catch(() => null);
+        const globalAdModeEnabled = Boolean(globalRes?.config?.enabled);
+
+        return jsonResponse(
+          {
+            ok: true,
+            message: updatedState.adModeEnabled
+              ? "사용자 광고 모드가 활성화(ON)되었습니다."
+              : "사용자 광고 모드가 비활성화(OFF)되었습니다.",
+            userKey: updatedState.userKey,
+            adModeEnabled: updatedState.adModeEnabled,
+            globalAdModeEnabled,
+            effectiveAdModeEnabled: Boolean(globalAdModeEnabled && updatedState.adModeEnabled),
+            source: "d1",
+            updatedAt: updatedState.updatedAt || null,
+          },
+          200,
+          { "Cache-Control": "no-store" }
+        );
+      } catch (err) {
+        const status =
+          err && typeof err === "object" && typeof err.status === "number" ? err.status : 500;
+        return jsonResponse(
+          {
+            ok: false,
+            error:
+              status !== 500
+                ? err.message
+                : "사용자 광고 모드 설정을 저장하는 중 오류가 발생했습니다.",
             ...(status === 500 ? { detail: err instanceof Error ? err.message : String(err) } : {}),
           },
           status
