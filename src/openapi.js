@@ -4,9 +4,19 @@
  * so both `/openapi.json` and `/docs` stay in sync for frontend developers.
  */
 
-export const API_VERSION = "1.55.0";
+export const API_VERSION = "1.56.0";
 
 export const API_CHANGELOG = [
+  {
+    version: "1.56.0",
+    date: "2026-12-25",
+    summary: "광고 모드(전체 On/Off·테스트 모드·광고 유형별 제어) D1 저장 및 인메모리 캐시 API 추가",
+    changes: [
+      "ad_mode_config 테이블(D1 싱글톤 id=1)을 추가해 전체 광고 모드(enabled), 테스트 모드(testMode), 안드로이드 구글 광고 유형별(banner, interstitial, rewarded, rewarded_interstitial, native, app_open) 활성 상태를 저장",
+      "공개 조회 GET /api/ad-mode (별칭 /api/ads/config, /api/ad-config) 추가: 인메모리 캐시(5분 TTL, ?fresh=true 지원)로 D1 읽기를 최소화하고, enabled=false 시 모든 유형이 false로 계산된 effectiveAdTypes를 함께 반환",
+      "관리자 제어 GET/PUT/PATCH/POST /api/admin/ad-mode (별칭 /api/admin/ads/config, /api/admin/ad-config) 추가: 변경 즉시 D1과 인메모리 캐시에 동시 반영",
+    ],
+  },
   {
     version: "1.55.0",
     date: "2026-12-25",
@@ -613,6 +623,58 @@ export function getOpenApiSpec(serverOrigin = "") {
     ],
     "x-changelog": API_CHANGELOG,
     paths: {
+      "/api/ad-mode": {
+        get: {
+          tags: ["System"],
+          operationId: "getAdModeConfig",
+          summary: "광고 모드 및 광고 유형별 활성 상태 조회 (전체 공개·인메모리 캐시)",
+          description:
+            "로그인 없이 프론트엔드·안드로이드 앱이 백엔드의 광고 모드 설정(`enabled`, `testMode`, `adTypes`, `effectiveAdTypes`)을 조회합니다. D1 `ad_mode_config`에서 1회 로드 후 워커 인메모리 캐시(5분 TTL)에서 우선 서빙합니다. (`?fresh=true` 시 D1 직접 조회, `/api/ads/config`·`/api/ad-config` 별칭 동일 지원)",
+          parameters: [
+            {
+              name: "fresh",
+              in: "query",
+              required: false,
+              schema: { type: "boolean", default: false },
+              description: "true 전달 시 메모리 캐시를 우회해 D1에서 최신 설정 조회",
+            },
+          ],
+          responses: {
+            200: {
+              description: "광고 모드 설정 조회 성공",
+              content: {
+                "application/json": {
+                  example: {
+                    ok: true,
+                    apiVersion: "1.56.0",
+                    source: "memory",
+                    enabled: true,
+                    testMode: false,
+                    adTypes: {
+                      banner: true,
+                      interstitial: true,
+                      rewarded: true,
+                      rewarded_interstitial: false,
+                      native: true,
+                      app_open: false,
+                    },
+                    effectiveAdTypes: {
+                      banner: true,
+                      interstitial: true,
+                      rewarded: true,
+                      rewarded_interstitial: false,
+                      native: true,
+                      app_open: false,
+                    },
+                    updatedBy: "admin",
+                    updatedAt: "2026-12-25 00:55:00",
+                  },
+                },
+              },
+            },
+          },
+        },
+      },
       "/api/app-version": {
         get: {
           tags: ["System"],
@@ -3241,6 +3303,88 @@ export function getOpenApiSpec(serverOrigin = "") {
               description: "관리자 인증 실패",
               content: { "application/json": { schema: { $ref: "#/components/schemas/ErrorResponse" } } },
             },
+          },
+        },
+      },
+      "/api/admin/ad-mode": {
+        get: {
+          tags: ["Admin"],
+          operationId: "adminGetAdModeConfig",
+          summary: "[관리자] 광고 모드 및 광고 유형별 설정 조회",
+          description:
+            "현재 광고 모드 설정(`enabled`, `testMode`, `adTypes`, `effectiveAdTypes`, `supportedAdTypes`)을 조회합니다. 인메모리 캐시에서 우선 반환하며 `?fresh=true`로 D1 직접 조회가 가능합니다. (`/api/admin/ads/config`, `/api/admin/ad-config` 별칭 동일 지원)",
+          parameters: [
+            {
+              name: "fresh",
+              in: "query",
+              required: false,
+              schema: { type: "boolean", default: false },
+            },
+          ],
+          responses: {
+            200: { description: "광고 모드 조회 성공" },
+            401: { description: "관리자 인증 실패" },
+          },
+        },
+        put: {
+          tags: ["Admin"],
+          operationId: "adminUpdateAdModeConfig",
+          summary: "[관리자] 광고 모드 전체 On/Off·테스트 모드·광고 유형별 설정 변경",
+          description:
+            "D1 `ad_mode_config`에 저장하고 현재 워커 인메모리 캐시에 즉시 반영합니다. `adTypes`는 전달된 키만 병합 업데이트됩니다. (`PATCH`, `POST` 및 `/api/admin/ads/config`, `/api/admin/ad-config` 별칭 동일 지원)",
+          requestBody: {
+            required: true,
+            content: {
+              "application/json": {
+                schema: {
+                  type: "object",
+                  properties: {
+                    enabled: { type: "boolean", description: "전체 광고 모드 On/Off" },
+                    testMode: { type: "boolean", description: "구글 테스트 광고 모드 여부" },
+                    adTypes: {
+                      type: "object",
+                      additionalProperties: { type: "boolean" },
+                      description:
+                        "광고 유형별 활성 여부 (banner, interstitial, rewarded, rewarded_interstitial, native, app_open 등)",
+                    },
+                  },
+                },
+                example: {
+                  enabled: true,
+                  testMode: false,
+                  adTypes: {
+                    banner: true,
+                    interstitial: false,
+                    rewarded: true,
+                  },
+                },
+              },
+            },
+          },
+          responses: {
+            200: { description: "광고 모드 저장 성공" },
+            400: { description: "잘못된 요청 값" },
+            401: { description: "관리자 인증 실패" },
+          },
+        },
+        patch: {
+          tags: ["Admin"],
+          operationId: "adminPatchAdModeConfig",
+          summary: "[관리자] 광고 모드 설정 부분 수정 (PUT과 동일)",
+          responses: {
+            200: { description: "광고 모드 저장 성공" },
+            400: { description: "잘못된 요청 값" },
+            401: { description: "관리자 인증 실패" },
+          },
+        },
+        post: {
+          tags: ["Admin"],
+          operationId: "adminPostAdModeConfig",
+          summary: "[관리자] 광고 모드 설정 저장 (PUT과 동일)",
+          responses: {
+            200: { description: "광고 모드 저장 성공" },
+            400: { description: "잘못된 요청 값" },
+            401: { description: "관리자 인증 실패" },
           },
         },
       },

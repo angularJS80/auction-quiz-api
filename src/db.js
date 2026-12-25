@@ -304,6 +304,29 @@ export const FCM_REMINDER_LOGS_DATE_INDEX_SQL = `
 CREATE INDEX IF NOT EXISTS idx_fcm_reminder_logs_date
 ON fcm_reminder_logs (reminder_date)`;
 
+export const AD_MODE_CONFIG_TABLE_SQL = `
+CREATE TABLE IF NOT EXISTS ad_mode_config (
+  id INTEGER PRIMARY KEY CHECK (id = 1),
+  enabled INTEGER NOT NULL DEFAULT 0,
+  test_mode INTEGER NOT NULL DEFAULT 0,
+  ad_types_json TEXT NOT NULL DEFAULT '{}',
+  updated_by TEXT,
+  updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+)`;
+
+export const SUPPORTED_AD_TYPES = [
+  { code: "banner", label: "배너 광고", defaultEnabled: true },
+  { code: "interstitial", label: "전면 광고", defaultEnabled: true },
+  { code: "rewarded", label: "보상형 광고", defaultEnabled: true },
+  { code: "rewarded_interstitial", label: "보상형 전면 광고", defaultEnabled: false },
+  { code: "native", label: "네이티브 광고", defaultEnabled: true },
+  { code: "app_open", label: "앱 오프닝 광고", defaultEnabled: false },
+];
+
+export const DEFAULT_AD_TYPES = Object.freeze(
+  Object.fromEntries(SUPPORTED_AD_TYPES.map((item) => [item.code, item.defaultEnabled]))
+);
+
 export const GLOSSARY_TERMS_TABLE_SQL = `
 CREATE TABLE IF NOT EXISTS glossary_terms (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -984,6 +1007,7 @@ export async function ensureQuestionsSchema(db, options = {}) {
         db.prepare(FCM_REMINDER_LOGS_TABLE_SQL),
         db.prepare(FCM_REMINDER_LOGS_DATE_INDEX_SQL),
         db.prepare(FCM_REMINDER_CONFIG_TABLE_SQL),
+        db.prepare(AD_MODE_CONFIG_TABLE_SQL),
         db.prepare(GLOSSARY_TERMS_TABLE_SQL),
         db.prepare(GLOSSARY_TERMS_INDEX_SQL),
         db.prepare(GLOSSARY_TERMS_UPDATED_AT_INDEX_SQL),
@@ -2962,6 +2986,131 @@ export async function updateFcmReminderConfigInDb(db, patch, updatedBy = "admin"
     .run();
 
   return getFcmReminderConfigFromDb(db);
+}
+
+function parseAdModeBoolean(value, fieldName) {
+  if (typeof value === "boolean") return value;
+  if (value === 1 || value === "1" || value === "true") return true;
+  if (value === 0 || value === "0" || value === "false") return false;
+  const err = new Error(`${fieldName} 값은 boolean(true 또는 false)이어야 합니다.`);
+  err.status = 400;
+  throw err;
+}
+
+function normalizeAdTypesObject(raw) {
+  const result = { ...DEFAULT_AD_TYPES };
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+    return result;
+  }
+  for (const [rawKey, rawVal] of Object.entries(raw)) {
+    const key = String(rawKey ?? "").trim().toLowerCase();
+    if (!/^[a-z][a-z0-9_]{0,39}$/.test(key)) continue;
+    if (typeof rawVal === "boolean") {
+      result[key] = rawVal;
+    } else if (rawVal === 1 || rawVal === "1" || rawVal === "true") {
+      result[key] = true;
+    } else if (rawVal === 0 || rawVal === "0" || rawVal === "false") {
+      result[key] = false;
+    }
+  }
+  return result;
+}
+
+function formatAdModeConfigRow(row) {
+  const enabled = Boolean(row?.enabled);
+  const testMode = Boolean(row?.test_mode);
+  let parsedJson = {};
+  if (row?.ad_types_json) {
+    try {
+      const parsed = JSON.parse(row.ad_types_json);
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+        parsedJson = parsed;
+      }
+    } catch {
+      parsedJson = {};
+    }
+  }
+  const adTypes = normalizeAdTypesObject(parsedJson);
+  const effectiveAdTypes = Object.fromEntries(
+    Object.entries(adTypes).map(([key, val]) => [key, enabled && Boolean(val)])
+  );
+  return {
+    enabled,
+    testMode,
+    adTypes,
+    effectiveAdTypes,
+    supportedAdTypes: SUPPORTED_AD_TYPES,
+    updatedBy: row?.updated_by || null,
+    updatedAt: row?.updated_at || null,
+  };
+}
+
+export async function getAdModeConfigFromDb(db) {
+  await ensureQuestionsSchema(db);
+  const selectSql = `SELECT id, enabled, test_mode, ad_types_json, updated_by, updated_at FROM ad_mode_config WHERE id = 1`;
+  let row = await db.prepare(selectSql).first();
+  if (!row) {
+    await db
+      .prepare(
+        "INSERT OR IGNORE INTO ad_mode_config (id, enabled, test_mode, ad_types_json) VALUES (1, 0, 0, ?1)"
+      )
+      .bind(JSON.stringify(DEFAULT_AD_TYPES))
+      .run();
+    row = await db.prepare(selectSql).first();
+  }
+  return formatAdModeConfigRow(row);
+}
+
+export async function updateAdModeConfigInDb(db, patch, updatedBy = "admin") {
+  const current = await getAdModeConfigFromDb(db);
+  let nextEnabled = current.enabled;
+  if (patch.enabled !== undefined) {
+    nextEnabled = parseAdModeBoolean(patch.enabled, "enabled");
+  }
+
+  let nextTestMode = current.testMode;
+  if (patch.testMode !== undefined || patch.test_mode !== undefined) {
+    nextTestMode = parseAdModeBoolean(patch.testMode ?? patch.test_mode, "testMode");
+  }
+
+  const nextAdTypes = { ...current.adTypes };
+  const rawAdTypesPatch = patch.adTypes ?? patch.ad_types;
+  if (rawAdTypesPatch !== undefined) {
+    if (!rawAdTypesPatch || typeof rawAdTypesPatch !== "object" || Array.isArray(rawAdTypesPatch)) {
+      const err = new Error("adTypes 값은 객체 형식(예: { banner: true, interstitial: false })이어야 합니다.");
+      err.status = 400;
+      throw err;
+    }
+    for (const [rawKey, rawVal] of Object.entries(rawAdTypesPatch)) {
+      const key = String(rawKey ?? "").trim().toLowerCase();
+      if (!/^[a-z][a-z0-9_]{0,39}$/.test(key)) {
+        const err = new Error(`유효하지 않은 광고 유형 키입니다: ${rawKey}`);
+        err.status = 400;
+        throw err;
+      }
+      nextAdTypes[key] = parseAdModeBoolean(rawVal, `adTypes.${key}`);
+    }
+  }
+
+  await db
+    .prepare(
+      `UPDATE ad_mode_config
+       SET enabled = ?1,
+           test_mode = ?2,
+           ad_types_json = ?3,
+           updated_by = ?4,
+           updated_at = datetime('now')
+       WHERE id = 1`
+    )
+    .bind(
+      nextEnabled ? 1 : 0,
+      nextTestMode ? 1 : 0,
+      JSON.stringify(nextAdTypes),
+      String(updatedBy || "admin")
+    )
+    .run();
+
+  return getAdModeConfigFromDb(db);
 }
 
 export async function getGlossaryTermsMissingDescriptionFromDb(db, limit = 5) {

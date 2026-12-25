@@ -7,6 +7,7 @@ import {
   applyStatsToQuestions,
   deleteQuestionFromDb,
   ensureQuestionsSchema,
+  getAdModeConfigFromDb,
   getAiAutoConfigFromDb,
   getCategoryLabel,
   getCommentsForQuestionFromDb,
@@ -37,6 +38,7 @@ import {
   shuffleQuestionsAnswersInDb,
   tryAcquireAiAutoRunLock,
   tryAcquireStudyInfoAutoRunLock,
+  updateAdModeConfigInDb,
   updateAiAutoConfigInDb,
   updateQuestionStudyInfoBatchInDb,
   updateStudyInfoAutoConfigInDb,
@@ -208,12 +210,14 @@ const META_MEMORY_TTL_MS = 60 * 1000;
 const QUESTIONS_BUNDLE_MEMORY_TTL_MS = 60 * 1000;
 const GLOSSARY_BUNDLE_MEMORY_TTL_MS = 60 * 1000;
 const AUTO_CONFIGS_MEMORY_TTL_MS = 5 * 60 * 1000;
+const AD_MODE_MEMORY_TTL_MS = 5 * 60 * 1000;
 const DELETED_LOG_MAX_ENTRIES = 500;
 const DELETED_LOG_RETENTION_MS = 90 * 24 * 60 * 60 * 1000;
 let cachedMetaSnapshot = null;
 let cachedQuestionsBundleSnapshot = null;
 let cachedGlossaryBundleSnapshot = null;
 let cachedAutoConfigsSnapshot = null;
+let cachedAdModeSnapshot = null;
 
 function formatUtcSqliteDateTime(ms = Date.now()) {
   const safeMs = Number.isFinite(ms) ? ms : Date.now();
@@ -225,6 +229,48 @@ function invalidateCacheMetaMemory() {
   cachedQuestionsBundleSnapshot = null;
   cachedGlossaryBundleSnapshot = null;
   cachedAutoConfigsSnapshot = null;
+  cachedAdModeSnapshot = null;
+}
+
+async function getAdModeConfigCached(env, { forceFresh = false } = {}) {
+  if (!env?.DB) {
+    throw new Error("D1 바인딩(DB)이 연결되어 있지 않습니다.");
+  }
+
+  const nowMs = Date.now();
+  if (
+    !forceFresh &&
+    cachedAdModeSnapshot &&
+    cachedAdModeSnapshot.db === env.DB &&
+    nowMs - cachedAdModeSnapshot.fetchedAtMs < AD_MODE_MEMORY_TTL_MS &&
+    cachedAdModeSnapshot.config
+  ) {
+    return {
+      config: cachedAdModeSnapshot.config,
+      source: "memory",
+    };
+  }
+
+  const config = await getAdModeConfigFromDb(env.DB);
+  cachedAdModeSnapshot = {
+    db: env.DB,
+    config,
+    fetchedAtMs: Date.now(),
+  };
+
+  return {
+    config,
+    source: "d1",
+  };
+}
+
+function setAdModeConfigMemory(env, config) {
+  if (!env?.DB || !config) return;
+  cachedAdModeSnapshot = {
+    db: env.DB,
+    config,
+    fetchedAtMs: Date.now(),
+  };
 }
 
 function parseIsoOrSqliteMs(raw) {
@@ -3097,6 +3143,43 @@ export default {
           {
             ok: false,
             error: "웹앱 버전 조회 중 오류가 발생했습니다.",
+            detail: err instanceof Error ? err.message : String(err),
+          },
+          500
+        );
+      }
+    }
+
+    if (
+      (url.pathname === "/api/ad-mode" ||
+        url.pathname === "/api/ads/config" ||
+        url.pathname === "/api/ad-config") &&
+      request.method === "GET"
+    ) {
+      if (!env.DB) {
+        return jsonResponse(
+          { ok: false, error: "D1 바인딩(DB)이 연결되어 있지 않습니다." },
+          500
+        );
+      }
+      try {
+        const forceFresh = url.searchParams.get("fresh") === "true";
+        const { config, source } = await getAdModeConfigCached(env, { forceFresh });
+        return jsonResponse(
+          {
+            ok: true,
+            apiVersion: API_VERSION,
+            source,
+            ...config,
+          },
+          200,
+          { "Cache-Control": forceFresh ? "no-store" : "public, max-age=30" }
+        );
+      } catch (err) {
+        return jsonResponse(
+          {
+            ok: false,
+            error: "광고 모드 설정 조회 중 오류가 발생했습니다.",
             detail: err instanceof Error ? err.message : String(err),
           },
           500
@@ -7667,6 +7750,79 @@ export default {
           {
             ok: false,
             error: status !== 500 ? err.message : "웹앱 버전을 수정하는 중 오류가 발생했습니다.",
+            ...(status === 500 ? { detail: err instanceof Error ? err.message : String(err) } : {}),
+          },
+          status
+        );
+      }
+    }
+
+    if (
+      (url.pathname === "/api/admin/ad-mode" ||
+        url.pathname === "/api/admin/ads/config" ||
+        url.pathname === "/api/admin/ad-config") &&
+      request.method === "GET"
+    ) {
+      try {
+        const forceFresh = url.searchParams.get("fresh") === "true";
+        const { config, source } = await getAdModeConfigCached(env, { forceFresh });
+        return jsonResponse(
+          {
+            ok: true,
+            apiVersion: API_VERSION,
+            source,
+            ...config,
+          },
+          200,
+          { "Cache-Control": "no-store" }
+        );
+      } catch (err) {
+        return jsonResponse(
+          {
+            ok: false,
+            error: "광고 모드 설정을 조회하는 중 오류가 발생했습니다.",
+            detail: err instanceof Error ? err.message : String(err),
+          },
+          500
+        );
+      }
+    }
+
+    if (
+      (url.pathname === "/api/admin/ad-mode" ||
+        url.pathname === "/api/admin/ads/config" ||
+        url.pathname === "/api/admin/ad-config") &&
+      (request.method === "PUT" || request.method === "PATCH" || request.method === "POST")
+    ) {
+      try {
+        const body = await request.json().catch(() => null);
+        if (!body || typeof body !== "object" || Array.isArray(body)) {
+          return jsonResponse({ ok: false, error: "JSON 객체 형식의 요청 본문이 필요합니다." }, 400);
+        }
+
+        const updatedBy = adminAuth?.sub || adminAuth?.userKey || "admin";
+        const config = await updateAdModeConfigInDb(env.DB, body, updatedBy);
+        setAdModeConfigMemory(env, config);
+
+        return jsonResponse(
+          {
+            ok: true,
+            message: config.enabled
+              ? "광고 모드가 활성화(ON)되었습니다."
+              : "광고 모드가 비활성화(OFF)되었습니다.",
+            source: "d1",
+            ...config,
+          },
+          200,
+          { "Cache-Control": "no-store" }
+        );
+      } catch (err) {
+        const status =
+          err && typeof err === "object" && typeof err.status === "number" ? err.status : 500;
+        return jsonResponse(
+          {
+            ok: false,
+            error: status !== 500 ? err.message : "광고 모드 설정을 저장하는 중 오류가 발생했습니다.",
             ...(status === 500 ? { detail: err instanceof Error ? err.message : String(err) } : {}),
           },
           status
