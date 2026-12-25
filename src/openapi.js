@@ -4,9 +4,19 @@
  * so both `/openapi.json` and `/docs` stay in sync for frontend developers.
  */
 
-export const API_VERSION = "1.54.0";
+export const API_VERSION = "1.55.0";
 
 export const API_CHANGELOG = [
+  {
+    version: "1.55.0",
+    date: "2026-12-25",
+    summary: "학습정보(has_study_info)·용어설명(has_glossary_desc) 플래그 컬럼 및 복합 인덱스 도입",
+    changes: [
+      "questions 테이블에 has_study_info(0/1) 컬럼과 idx_questions_has_study_info(has_study_info, no, id) 복합 인덱스를 추가해 TRIM/COALESCE 기반 조건·집계 쿼리 제거",
+      "glossary_terms 테이블에 has_glossary_desc(0/1) 컬럼과 idx_glossary_terms_has_desc(has_glossary_desc, lookup_count DESC, id ASC) 복합 인덱스를 추가해 summary/meaning 비어있음 판별·통계·정렬 쿼리를 인덱스 탐색으로 전환",
+      "모든 문제·용어 INSERT/UPDATE/SEED 경로에서 플래그 값을 자동 동기화하며, 스키마 초기화 시 기존 행 백필 UPDATE는 컬럼 최초 추가 시점에만 1회 실행되도록 제한",
+    ],
+  },
   {
     version: "1.54.0",
     date: "2026-12-24",
