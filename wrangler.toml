@@ -9,6 +9,10 @@ database_id = "ac1e3cc0-cfdc-4ae5-91b3-a60fa327f7cd"
 
 keep_vars = true
 
+[[kv_namespaces]]
+binding = "CACHE_KV"
+id = "action_quiz"
+
 [vars]
 SUPABASE_URL = "https://glbthfxfitadxwimmdat.supabase.co"
 SUPABASE_PUBLISHABLE_KEY = "sb_publishable_ZCnepEI6erhNsr9_flD1HA_F1zP1ULD"
