@@ -4,9 +4,19 @@
  * so both `/openapi.json` and `/docs` stay in sync for frontend developers.
  */
 
-export const API_VERSION = "1.60.0";
+export const API_VERSION = "1.61.0";
 
 export const API_CHANGELOG = [
+  {
+    version: "1.61.0",
+    date: "2026-12-26",
+    summary: "회원 탈퇴 API(DELETE /api/me, 별칭 /api/auth/me) 추가",
+    changes: [
+      "DELETE /api/me (별칭 /api/auth/me): 로그인된 사용자 본인(Authorization: Bearer <Supabase JWT>)의 D1 전체 데이터(submissions, user_ranks, user_daily_progress, favorites, question_reactions, question_comments, user_profiles, user_notification_settings, user_fcm_tokens, fcm_reminder_logs)를 일괄 삭제하고, 관련 인메모리 캐시(광고 모드, 문제 댓글 플래그)를 무효화·동기화",
+      "Workers 시크릿 SUPABASE_SERVICE_ROLE_KEY 설정 시 Supabase Auth 계정도 함께 삭제하며, 응답에 supabaseAccountDeleted 및 미삭제 사유(supabaseDeleteReason)를 포함",
+      "보안 정책: 비인증 요청 401 차단, 쿼리/본문 userKey는 무시하고 JWT sub 본인 계정만 삭제, 관리자 계정(ADMIN_USER_IDS) 자가 탈퇴는 403 차단",
+    ],
+  },
   {
     version: "1.60.0",
     date: "2026-12-25",
@@ -826,6 +836,69 @@ export function getOpenApiSpec(serverOrigin = "") {
             },
             401: {
               description: "전달된 JWT 토큰이 유효하지 않거나 만료됨",
+              content: {
+                "application/json": {
+                  schema: { $ref: "#/components/schemas/ErrorResponse" },
+                },
+              },
+            },
+          },
+        },
+        delete: {
+          tags: ["User"],
+          operationId: "deleteCurrentUser",
+          summary: "회원 탈퇴 (본인 계정 및 모든 데이터 삭제)",
+          description:
+            "로그인된 사용자 본인(`Authorization: Bearer <Supabase JWT>`)의 D1 모든 데이터(`submissions`, `user_ranks`, `user_daily_progress`, `favorites`, `question_reactions`, `question_comments`, `user_profiles`, `user_notification_settings`, `user_fcm_tokens`, `fcm_reminder_logs`)를 삭제하고 관련 캐시 및 `questions.is_comment` 플래그를 동기화합니다.\n\nWorkers 시크릿 `SUPABASE_SERVICE_ROLE_KEY`가 설정되어 있으면 Supabase Auth 계정도 함께 삭제됩니다. (별칭: `DELETE /api/auth/me`)\n\n보안상 쿼리/본문의 `userKey`는 무시하고 반드시 JWT의 `sub` 본인 계정만 삭제하며, 관리자 계정(`ADMIN_USER_IDS`)은 탈퇴가 차단됩니다(`403`).",
+          security: [{ BearerAuth: [] }],
+          responses: {
+            200: {
+              description: "회원 탈퇴 완료",
+              content: {
+                "application/json": {
+                  example: {
+                    ok: true,
+                    deleted: true,
+                    withdrawn: true,
+                    userKey: "22222222-2222-4222-8222-222222222222",
+                    sub: "22222222-2222-4222-8222-222222222222",
+                    deletedCount: 15,
+                    deletedByTable: {
+                      submissions: 8,
+                      user_ranks: 1,
+                      user_daily_progress: 2,
+                      favorites: 1,
+                      question_reactions: 0,
+                      question_comments: 1,
+                      user_profiles: 1,
+                      user_notification_settings: 1,
+                      user_fcm_tokens: 0,
+                      fcm_reminder_logs: 0,
+                    },
+                    supabaseAccountDeleted: true,
+                    message: "회원 탈퇴가 완료되었습니다. 모든 서비스 데이터와 계정이 삭제되었습니다.",
+                  },
+                },
+              },
+            },
+            401: {
+              description: "인증 토큰 누락, 만료 또는 유효하지 않음",
+              content: {
+                "application/json": {
+                  schema: { $ref: "#/components/schemas/ErrorResponse" },
+                },
+              },
+            },
+            403: {
+              description: "관리자 계정은 자가 탈퇴 불가",
+              content: {
+                "application/json": {
+                  schema: { $ref: "#/components/schemas/ErrorResponse" },
+                },
+              },
+            },
+            500: {
+              description: "서버 오류",
               content: {
                 "application/json": {
                   schema: { $ref: "#/components/schemas/ErrorResponse" },

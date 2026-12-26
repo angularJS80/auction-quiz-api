@@ -3595,6 +3595,91 @@ export default {
       });
     }
 
+    if ((url.pathname === "/api/me" || url.pathname === "/api/auth/me") && request.method === "DELETE") {
+      if (!env.DB) {
+        return jsonResponse(
+          { ok: false, error: "D1 바인딩(DB)이 연결되어 있지 않습니다." },
+          500
+        );
+      }
+      const auth = await resolveRequestAuth(request, env);
+      if (auth.error) {
+        return jsonResponse(
+          {
+            ok: false,
+            error: auth.error,
+          },
+          401
+        );
+      }
+      if (!auth.authenticated || !auth.sub) {
+        return jsonResponse(
+          {
+            ok: false,
+            error: "회원 탈퇴를 위해서는 유효한 로그인 인증 토큰(Authorization: Bearer <Supabase JWT>)이 필요합니다.",
+          },
+          401
+        );
+      }
+
+      const userKey = String(auth.sub).trim();
+      if (auth.isAdmin || isAdminSub(userKey, env)) {
+        return jsonResponse(
+          {
+            ok: false,
+            error: "관리자 계정은 탈퇴할 수 없습니다.",
+            code: "FORBIDDEN_DELETE_TARGET",
+          },
+          403
+        );
+      }
+
+      try {
+        const result = await deleteUserInDb(env.DB, userKey);
+        cachedUserAdModeMap.delete(userKey);
+        if (
+          Array.isArray(result?.affectedCommentQuestionIds) &&
+          result.affectedCommentQuestionIds.length > 0
+        ) {
+          invalidateQuestionCommentCache(result.affectedCommentQuestionIds);
+        }
+        const authCleanup = await deleteSupabaseAuthUser(userKey, env, {
+          onlyAnonymous: false,
+        });
+
+        return jsonResponse({
+          ok: true,
+          deleted: true,
+          withdrawn: true,
+          userKey: result.userKey,
+          sub: userKey,
+          deletedCount: result.deletedCount,
+          deletedByTable: result.deletedByTable,
+          supabaseAccountDeleted: authCleanup.deleted,
+          ...(authCleanup.reason ? { supabaseDeleteReason: authCleanup.reason } : {}),
+          message: authCleanup.deleted
+            ? "회원 탈퇴가 완료되었습니다. 모든 서비스 데이터와 계정이 삭제되었습니다."
+            : "서비스 데이터가 모두 삭제되었습니다. (Supabase Auth 계정 자체 삭제는 SUPABASE_SERVICE_ROLE_KEY 설정 시 함께 수행됩니다.)",
+        });
+      } catch (err) {
+        const status =
+          err && typeof err === "object" && typeof err.status === "number" ? err.status : 500;
+        return jsonResponse(
+          {
+            ok: false,
+            error:
+              status !== 500
+                ? err.message
+                : "회원 탈퇴 처리 중 오류가 발생했습니다.",
+            ...(status === 500
+              ? { detail: err instanceof Error ? err.message : String(err) }
+              : {}),
+          },
+          status
+        );
+      }
+    }
+
     if (
       (url.pathname === "/api/nicknames/check" || url.pathname === "/api/profile/nickname/check") &&
       request.method === "GET"
