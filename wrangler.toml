@@ -19,6 +19,6 @@ SUPABASE_PUBLISHABLE_KEY = "sb_publishable_dTsexmVvwDSLB_y9FzHKQw_JYoA0xA7"
 ADMIN_USER_IDS = "baca379a-6c7d-420e-95d0-30d16b716606"
 IS_START_SYNC_TO_KV = "false"
 # GEMINI_API_KEY는 보안을 위해 코드에 넣지 않고 Cloudflare 대시보드(Variables and Secrets) 또는 `wrangler secret put GEMINI_API_KEY`로 설정하세요.
-
+IS_START_SYNC_TO_KV = "false"
 [triggers]
 crons = ["* * * * *"]
