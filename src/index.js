@@ -16,6 +16,7 @@ import {
   getGlossaryTermsUpdatedSinceFromDb,
   getKstDayOfYear,
   getQuestionByIdFromDb,
+  getQuestionCommentFlagsFromDb,
   getQuestionsFromDb,
   getQuestionsMissingStudyInfoFromDb,
   getQuestionsSchemaStatus,
@@ -214,6 +215,8 @@ const GLOSSARY_BUNDLE_MEMORY_TTL_MS = 60 * 1000;
 const AUTO_CONFIGS_MEMORY_TTL_MS = 5 * 60 * 1000;
 const AD_MODE_MEMORY_TTL_MS = 5 * 60 * 1000;
 const USER_AD_MODE_CACHE_MAX = 1000;
+const QUESTION_COMMENT_FLAG_TTL_MS = 5 * 60 * 1000;
+const QUESTION_COMMENT_FLAG_CACHE_MAX = 5000;
 const DELETED_LOG_MAX_ENTRIES = 500;
 const DELETED_LOG_RETENTION_MS = 90 * 24 * 60 * 60 * 1000;
 let cachedMetaSnapshot = null;
@@ -223,10 +226,141 @@ let cachedAutoConfigsSnapshot = null;
 let cachedAdModeSnapshot = null;
 let cachedUserAdModeMap = new Map();
 let cachedUserAdModeDb = null;
+let cachedQuestionCommentFlagMap = new Map();
+let cachedQuestionCommentFlagDb = null;
+let commentCacheEpoch = 0;
 
 function formatUtcSqliteDateTime(ms = Date.now()) {
   const safeMs = Number.isFinite(ms) ? ms : Date.now();
   return new Date(safeMs).toISOString().slice(0, 19).replace("T", " ");
+}
+
+function resetQuestionCommentFlagCacheIfDbChanged(db) {
+  if (db && cachedQuestionCommentFlagDb !== db) {
+    cachedQuestionCommentFlagMap.clear();
+    cachedQuestionCommentFlagDb = db;
+  }
+}
+
+function setQuestionCommentFlagCacheEntry(db, questionId, isComment, nowMs = Date.now()) {
+  const qId = String(questionId ?? "").trim();
+  if (!qId || !db) return;
+  resetQuestionCommentFlagCacheIfDbChanged(db);
+  if (cachedQuestionCommentFlagMap.has(qId)) {
+    cachedQuestionCommentFlagMap.delete(qId);
+  } else if (cachedQuestionCommentFlagMap.size >= QUESTION_COMMENT_FLAG_CACHE_MAX) {
+    const oldestKey = cachedQuestionCommentFlagMap.keys().next().value;
+    if (oldestKey !== undefined) {
+      cachedQuestionCommentFlagMap.delete(oldestKey);
+    }
+  }
+  cachedQuestionCommentFlagMap.set(qId, {
+    isComment: Boolean(isComment),
+    cachedAtMs: nowMs,
+  });
+}
+
+function primeQuestionCommentFlagsCache(db, questions, nowMs = Date.now()) {
+  if (!db || !Array.isArray(questions) || questions.length === 0) return;
+  resetQuestionCommentFlagCacheIfDbChanged(db);
+  for (const q of questions) {
+    if (!q || typeof q !== "object") continue;
+    const qId = String(q.id ?? "").trim();
+    if (!qId || typeof q.isComment !== "boolean") continue;
+    setQuestionCommentFlagCacheEntry(db, qId, q.isComment, nowMs);
+  }
+}
+
+export function invalidateQuestionCommentCache(questionIdOrIds = null) {
+  commentCacheEpoch += 1;
+  if (questionIdOrIds === null || questionIdOrIds === undefined) {
+    cachedQuestionCommentFlagMap.clear();
+    if (Array.isArray(cachedQuestionsBundleSnapshot?.questions)) {
+      for (const q of cachedQuestionsBundleSnapshot.questions) {
+        if (q && typeof q === "object" && "isComment" in q) {
+          delete q.isComment;
+        }
+      }
+    }
+    return;
+  }
+
+  const ids = Array.isArray(questionIdOrIds) ? questionIdOrIds : [questionIdOrIds];
+  const targetSet = new Set(ids.map((id) => String(id ?? "").trim()).filter(Boolean));
+  if (targetSet.size === 0) return;
+
+  for (const qId of targetSet) {
+    cachedQuestionCommentFlagMap.delete(qId);
+  }
+
+  if (Array.isArray(cachedQuestionsBundleSnapshot?.questions)) {
+    for (const q of cachedQuestionsBundleSnapshot.questions) {
+      if (q && typeof q === "object" && targetSet.has(String(q.id ?? "").trim())) {
+        delete q.isComment;
+      }
+    }
+  }
+}
+
+export async function attachQuestionCommentFlags(env, questions, { forceFresh = false } = {}) {
+  const list = Array.isArray(questions) ? questions : [];
+  if (list.length === 0) return list;
+
+  const db = env?.DB || null;
+  const nowMs = Date.now();
+  if (db) {
+    resetQuestionCommentFlagCacheIfDbChanged(db);
+  }
+
+  const resolvedFlags = new Map();
+  const missingIds = [];
+  const missingSeen = new Set();
+
+  for (const q of list) {
+    const qId = String(q?.id ?? "").trim();
+    if (!qId) continue;
+
+    if (!forceFresh && db) {
+      const cached = cachedQuestionCommentFlagMap.get(qId);
+      if (cached && nowMs - cached.cachedAtMs < QUESTION_COMMENT_FLAG_TTL_MS) {
+        resolvedFlags.set(qId, cached.isComment);
+        continue;
+      }
+    }
+
+    if (!missingSeen.has(qId)) {
+      missingSeen.add(qId);
+      missingIds.push(qId);
+    }
+  }
+
+  if (missingIds.length > 0 && db) {
+    const dbFlagMap = await getQuestionCommentFlagsFromDb(db, missingIds);
+    const fetchedAtMs = Date.now();
+    for (const qId of missingIds) {
+      const flag = Boolean(dbFlagMap.get(qId));
+      resolvedFlags.set(qId, flag);
+      setQuestionCommentFlagCacheEntry(db, qId, flag, fetchedAtMs);
+    }
+    if (Array.isArray(cachedQuestionsBundleSnapshot?.questions)) {
+      for (const cachedQ of cachedQuestionsBundleSnapshot.questions) {
+        const cId = String(cachedQ?.id ?? "").trim();
+        if (cId && dbFlagMap.has(cId)) {
+          cachedQ.isComment = Boolean(dbFlagMap.get(cId));
+        }
+      }
+    }
+  }
+
+  return list.map((q) => {
+    const qId = String(q?.id ?? "").trim();
+    const isComment =
+      qId && resolvedFlags.has(qId) ? Boolean(resolvedFlags.get(qId)) : Boolean(q?.isComment);
+    return {
+      ...q,
+      isComment,
+    };
+  });
 }
 
 function invalidateCacheMetaMemory() {
@@ -237,6 +371,8 @@ function invalidateCacheMetaMemory() {
   cachedAdModeSnapshot = null;
   cachedUserAdModeMap.clear();
   cachedUserAdModeDb = null;
+  invalidateQuestionCommentCache();
+  cachedQuestionCommentFlagDb = null;
 }
 
 async function getAdModeConfigCached(env, { forceFresh = false } = {}) {
@@ -508,6 +644,7 @@ async function getKvQuestionsBundleCached(env, ctx = null) {
     try {
       const rawQuestions = await getQuestionsFromDb(env.DB, {});
       questions = rawQuestions.map((q) => stripUserSubmissionFields(q));
+      primeQuestionCommentFlagsCache(env.DB, questions, nowMs);
       source = "db";
       serverUpdatedAt = getLatestUpdatedAtIso(questions, null);
       syncedAtSqlite = formatUtcSqliteDateTime(nowMs - 2000);
@@ -1116,7 +1253,7 @@ function buildBundleEtag(meta, category = "all") {
   const version = meta?.version || meta?.questionsServerUpdatedAt || meta?.updatedAt || "empty";
   const count = meta?.questionsCount ?? 0;
   const lastDeleted = meta?.lastDeletedAt || "";
-  return buildStrongEtag(`qbundle:${category}:${version}:${count}:${lastDeleted}`);
+  return buildStrongEtag(`qbundle:${category}:${version}:${count}:${lastDeleted}:ce${commentCacheEpoch}`);
 }
 
 function buildMetaEtag(meta) {
@@ -1394,6 +1531,7 @@ async function syncAllBundlesToKv(env, { syncedBy = "system", trigger = "manual"
     version,
     fetchedAtMs: Date.now(),
   };
+  primeQuestionCommentFlagsCache(env.DB, questions, cachedQuestionsBundleSnapshot.fetchedAtMs);
   cachedGlossaryBundleSnapshot = {
     bindingName,
     items: glossaryItems,
@@ -3706,6 +3844,12 @@ export default {
         }
 
         const result = await resetUserActivityInDb(env.DB, userKey);
+        if (
+          Array.isArray(result?.affectedCommentQuestionIds) &&
+          result.affectedCommentQuestionIds.length > 0
+        ) {
+          invalidateQuestionCommentCache(result.affectedCommentQuestionIds);
+        }
         return jsonResponse({
           ok: true,
           reset: true,
@@ -3801,6 +3945,12 @@ export default {
 
         const result = await deleteUserInDb(env.DB, userKey);
         cachedUserAdModeMap.delete(userKey);
+        if (
+          Array.isArray(result?.affectedCommentQuestionIds) &&
+          result.affectedCommentQuestionIds.length > 0
+        ) {
+          invalidateQuestionCommentCache(result.affectedCommentQuestionIds);
+        }
         const authCleanup = shouldDeleteAuthUser
           ? await deleteSupabaseAuthUser(userKey, env, { onlyAnonymous: false })
           : { deleted: false, reason: "NOT_REQUESTED" };
@@ -3942,6 +4092,7 @@ export default {
           });
           questions = res.questions;
           summary = res.summary;
+          primeQuestionCommentFlagsCache(env.DB, questions);
         }
 
         const responsePayload = buildQuestionsResponse(
@@ -3950,6 +4101,7 @@ export default {
           parsed.dayNum,
           parsed.limitNum
         );
+        responsePayload.questions = await attachQuestionCommentFlags(env, responsePayload.questions);
         return jsonResponse({
           ok: responsePayload.ok,
           dataSource: responsePayload.dataSource,
@@ -4153,6 +4305,7 @@ export default {
           }
           const rawQuestions = await getQuestionsFromDb(env.DB, {});
           allPublicQuestions = rawQuestions.map((q) => stripUserSubmissionFields(q));
+          primeQuestionCommentFlagsCache(env.DB, allPublicQuestions);
           serverUpdatedAt = getLatestUpdatedAtIso(allPublicQuestions, null);
         }
 
@@ -4162,7 +4315,8 @@ export default {
         }
 
         if (sinceUpdatedAt) {
-          const changed = filterQuestionsSince(filtered, sinceMs);
+          const changedRaw = filterQuestionsSince(filtered, sinceMs);
+          const changed = await attachQuestionCommentFlags(env, changedRaw);
           let deletedIds = [];
           const shouldReadDeletedLog =
             kv && (!Number.isFinite(metaLastDeletedMs) || metaLastDeletedMs >= sinceMs);
@@ -4171,7 +4325,7 @@ export default {
             deletedIds = filterDeletedIdsSince(deletedLog, sinceMs);
           }
           const deltaEtag = buildStrongEtag(
-            `qdelta:${categoryKey}:${version || ""}:${serverUpdatedAt || ""}:${sinceUpdatedAt}:${changed.length}:${deletedIds.length}`
+            `qdelta:${categoryKey}:${version || ""}:${serverUpdatedAt || ""}:${sinceUpdatedAt}:${changed.length}:${deletedIds.length}:ce${commentCacheEpoch}`
           );
           return jsonResponse(
             {
@@ -4210,6 +4364,8 @@ export default {
           return notModifiedResponse(bundleEtag, { "Cache-Control": cacheControl });
         }
 
+        const filteredWithComments = await attachQuestionCommentFlags(env, filtered);
+
         return jsonResponse(
           {
             ok: true,
@@ -4218,10 +4374,10 @@ export default {
             serverUpdatedAt,
             category: categoryKey,
             incremental: false,
-            total: filtered.length,
-            count: filtered.length,
+            total: filteredWithComments.length,
+            count: filteredWithComments.length,
             deletedIds: [],
-            questions: filtered,
+            questions: filteredWithComments,
           },
           200,
           {
@@ -4544,9 +4700,11 @@ export default {
             });
             statsQuestions = res.questions;
             statsSummary = res.summary;
+            primeQuestionCommentFlagsCache(env.DB, statsQuestions);
           }
 
           const payload = buildAdaptiveOrStandardPayload(statsQuestions, statsSource);
+          payload.questions = await attachQuestionCommentFlags(env, payload.questions);
           if (
             shouldAutoStudyInfo &&
             Array.isArray(payload.questions) &&
@@ -4596,6 +4754,7 @@ export default {
             sort: parsed.sort,
             ...(parsed.sinceUpdatedAt && !kv ? { sinceUpdatedAt: parsed.sinceUpdatedAt } : {}),
           });
+          primeQuestionCommentFlagsCache(env.DB, dbQuestions);
         }
 
         if (!serverUpdatedAt) {
@@ -4616,6 +4775,7 @@ export default {
         }
 
         const payload = buildAdaptiveOrStandardPayload(dbQuestions, cachedFromKv ? "kv" : "db");
+        payload.questions = await attachQuestionCommentFlags(env, payload.questions);
         if (
           shouldAutoStudyInfo &&
           Array.isArray(payload.questions) &&
@@ -4628,7 +4788,7 @@ export default {
         const responseEtag = isAnonymousStandardRequest
           ? parsed.sinceUpdatedAt
             ? buildStrongEtag(
-                `qdb-delta:${categoryKey}:${bundleVersion || ""}:${serverUpdatedAt || ""}:${parsed.sinceUpdatedAt}:${dbQuestions.length}:${deletedIds.length}`
+                `qdb-delta:${categoryKey}:${bundleVersion || ""}:${serverUpdatedAt || ""}:${parsed.sinceUpdatedAt}:${dbQuestions.length}:${deletedIds.length}:ce${commentCacheEpoch}`
               )
             : buildBundleEtag(
                 {
@@ -4725,6 +4885,9 @@ export default {
         const created = await insertQuestionToDb(env.DB, validated.data, {
           existingGlossaryNormalizedSet: existingGlossarySet,
         });
+        if (created?.question?.id) {
+          setQuestionCommentFlagCacheEntry(env.DB, created.question.id, false);
+        }
         await recordQuestionsMutationInKv(env, ctx, {
           action: "create",
           upsertedQuestions: [created.question],
@@ -4787,18 +4950,34 @@ export default {
         return jsonResponse({ ok: false, error: "문항 ID가 필요합니다." }, 400);
       }
       try {
+        const freshParam = (
+          url.searchParams.get("fresh") ??
+          url.searchParams.get("bypassKv") ??
+          ""
+        )
+          .trim()
+          .toLowerCase();
+        const forceFresh = freshParam === "true" || freshParam === "1";
+
         let question = null;
         let questionSource = "db";
-        const bundleRes = await getKvQuestionsBundleCached(env, ctx);
-        if (Array.isArray(bundleRes.questions)) {
-          question = bundleRes.questions.find((q) => String(q.id) === questionId) || null;
-          if (question) {
-            questionSource = bundleRes.source.startsWith("kv") ? "kv" : "db";
+        let fetchedDirectlyFromDb = false;
+        if (!forceFresh) {
+          const bundleRes = await getKvQuestionsBundleCached(env, ctx);
+          if (Array.isArray(bundleRes.questions)) {
+            question = bundleRes.questions.find((q) => String(q.id) === questionId) || null;
+            if (question) {
+              questionSource = bundleRes.source.startsWith("kv") ? "kv" : "db";
+            }
           }
         }
         if (!question && env.DB) {
           question = await getQuestionByIdFromDb(env.DB, questionId);
           questionSource = "db";
+          fetchedDirectlyFromDb = Boolean(question);
+          if (question) {
+            primeQuestionCommentFlagsCache(env.DB, [question]);
+          }
         }
         if (!question) {
           return jsonResponse({ ok: false, error: "해당 ID의 문제를 찾을 수 없습니다." }, 404);
@@ -4842,10 +5021,14 @@ export default {
           }
         }
 
+        const [questionWithCommentFlag] = await attachQuestionCommentFlags(env, [enrichedQuestion], {
+          forceFresh: forceFresh && !fetchedDirectlyFromDb,
+        });
+
         return jsonResponse({
           ok: true,
           dataSource: questionSource,
-          question: enrichedQuestion,
+          question: questionWithCommentFlag,
         });
       } catch (err) {
         return jsonResponse(
@@ -5549,6 +5732,7 @@ export default {
             parentId,
             authorName,
           });
+          invalidateQuestionCommentCache(created.questionId || questionId);
 
           const rank = await recordCommentRankPointsInDb(env.DB, {
             userKey,
@@ -5579,6 +5763,7 @@ export default {
           return jsonResponse(
             {
               ok: true,
+              isComment: true,
               comment: created,
               ...(rank ? { rank } : {}),
             },
@@ -5628,6 +5813,9 @@ export default {
         }
 
         const result = await deleteCommentFromDb(env.DB, commentId, userKey, auth.isAdmin);
+        if (result?.questionId) {
+          invalidateQuestionCommentCache(result.questionId);
+        }
         return jsonResponse({
           ok: true,
           ...result,
@@ -7426,6 +7614,7 @@ export default {
             });
             questions = res.questions;
             summary = res.summary;
+            primeQuestionCommentFlagsCache(env.DB, questions);
           }
 
           const payload = buildQuestionsResponse(
@@ -7434,6 +7623,7 @@ export default {
             parsed.dayNum,
             parsed.limitNum
           );
+          payload.questions = await attachQuestionCommentFlags(env, payload.questions);
           return jsonResponse({
             ...payload,
             ...categoryMeta,
@@ -7468,6 +7658,7 @@ export default {
             authorKey: parsed.authorKey,
             sort: parsed.sort,
           });
+          primeQuestionCommentFlagsCache(env.DB, dbQuestions);
         }
         const payload = buildQuestionsResponse(
           dbQuestions,
@@ -7475,6 +7666,7 @@ export default {
           parsed.dayNum,
           parsed.limitNum
         );
+        payload.questions = await attachQuestionCommentFlags(env, payload.questions);
         return jsonResponse({
           ...payload,
           ...categoryMeta,
@@ -7509,6 +7701,9 @@ export default {
         const created = await insertQuestionToDb(env.DB, validated.data, {
           existingGlossaryNormalizedSet: existingGlossarySet,
         });
+        if (created?.question?.id) {
+          setQuestionCommentFlagCacheEntry(env.DB, created.question.id, false);
+        }
         await recordQuestionsMutationInKv(env, ctx, {
           action: "create",
           upsertedQuestions: [created.question],
@@ -7567,6 +7762,7 @@ export default {
         const seedQuestions = Array.isArray(body.questions) ? body.questions : [];
         const reseed = body.reseed === true && seedQuestions.length > 0;
         const result = await resetQuestionsInDb(env.DB, seedQuestions, { reseed });
+        invalidateQuestionCommentCache();
         await recordQuestionsMutationInKv(env, ctx, {
           action: "reset",
           fullRefresh: true,
@@ -7655,6 +7851,7 @@ export default {
       try {
         if (request.method === "DELETE") {
           const deleted = await deleteQuestionFromDb(env.DB, targetId);
+          invalidateQuestionCommentCache(targetId);
           await recordQuestionsMutationInKv(env, ctx, {
             action: "delete",
             deletedIds: [targetId],
@@ -7682,6 +7879,9 @@ export default {
             newlyRegisteredGlossaryCount += Number(reg?.insertedCount ?? 0);
           },
         });
+        if (updated?.id) {
+          setQuestionCommentFlagCacheEntry(env.DB, updated.id, Boolean(updated.isComment));
+        }
         await recordQuestionsMutationInKv(env, ctx, {
           action: "update",
           upsertedQuestions: [updated],

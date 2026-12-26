@@ -4,9 +4,19 @@
  * so both `/openapi.json` and `/docs` stay in sync for frontend developers.
  */
 
-export const API_VERSION = "1.57.0";
+export const API_VERSION = "1.58.0";
 
 export const API_CHANGELOG = [
+  {
+    version: "1.58.0",
+    date: "2026-12-25",
+    summary: "문제 조회 시 의견(댓글) 존재 여부 플래그(isComment) 반환 및 댓글 변경 시 인메모리 캐시 무효화·동기화",
+    changes: [
+      "문제 목록·단건·번들·관리자 조회 응답의 각 문항에 의견/댓글 존재 여부 플래그(isComment: boolean)를 추가 (요청/반환 문항 ID 기준 청크 단위 IN (...) 인덱스 조회)",
+      "인메모리 문항별 댓글 플래그 캐시와 기존 번들 캐시를 연동해 반복 조회 시 D1 추가 읽기 없이 메모리에서 isComment를 반환",
+      "댓글 생성(POST /api/questions/{id}/comments) 및 삭제(DELETE /api/comments/{id}, 마지막 댓글·대댓글 삭제 포함) 시 해당 questionId 캐시를 즉시 무효화하고 최신 isComment 상태를 반환·동기화",
+    ],
+  },
   {
     version: "1.57.0",
     date: "2026-12-25",
@@ -1964,6 +1974,7 @@ export function getOpenApiSpec(serverOrigin = "") {
                 "application/json": {
                   example: {
                     ok: true,
+                    isComment: true,
                     comment: {
                       id: 3,
                       questionId: "q_1",
@@ -2010,7 +2021,7 @@ export function getOpenApiSpec(serverOrigin = "") {
           operationId: "deleteQuestionComment",
           summary: "질문·의견 또는 답변 삭제",
           description:
-            "작성자 본인 또는 관리자 권한으로 특정 질문/의견(또는 답변)을 삭제합니다. 하위 답변들도 함께 삭제됩니다. (`Authorization: Bearer <Supabase JWT>` 필요)",
+            "작성자 본인 또는 관리자 권한으로 특정 질문/의견(또는 답변)을 삭제합니다. 하위 답변들도 함께 삭제되며, 삭제 후 해당 문항(`questionId`)의 남은 의견 유무(`isComment`)를 동기화하고 인메모리 캐시를 무효화합니다. (`Authorization: Bearer <Supabase JWT>` 필요)",
           parameters: [
             {
               name: "id",
@@ -2032,6 +2043,8 @@ export function getOpenApiSpec(serverOrigin = "") {
                     ok: true,
                     deleted: true,
                     id: 3,
+                    questionId: "q_1",
+                    isComment: false,
                   },
                 },
               },
@@ -5749,6 +5762,11 @@ export function getOpenApiSpec(serverOrigin = "") {
               type: "integer",
               description: "해당 문제를 관심 체크한 전체 사용자 수",
               example: 12,
+            },
+            isComment: {
+              type: "boolean",
+              description: "해당 문제에 등록된 질문·의견(댓글)이 1개 이상 존재하는지 여부",
+              example: true,
             },
             isSubmitted: {
               type: "boolean",

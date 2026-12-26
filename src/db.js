@@ -1184,6 +1184,51 @@ function escapeLikePattern(value) {
   return String(value ?? "").replace(/[\\%_]/g, "\\$&");
 }
 
+const COMMENT_FLAG_IN_BATCH = 80;
+
+export async function getQuestionCommentFlagsFromDb(db, questionIds = []) {
+  await ensureQuestionsSchema(db);
+  const uniqueIds = [];
+  const seen = new Set();
+  for (const rawId of Array.isArray(questionIds) ? questionIds : []) {
+    const qId = String(rawId ?? "").trim();
+    if (!qId || seen.has(qId)) continue;
+    seen.add(qId);
+    uniqueIds.push(qId);
+  }
+
+  const flagMap = new Map();
+  if (!db || uniqueIds.length === 0) {
+    return flagMap;
+  }
+
+  for (const qId of uniqueIds) {
+    flagMap.set(qId, false);
+  }
+
+  for (let i = 0; i < uniqueIds.length; i += COMMENT_FLAG_IN_BATCH) {
+    const chunk = uniqueIds.slice(i, i + COMMENT_FLAG_IN_BATCH);
+    const placeholders = chunk.map((_, idx) => `?${idx + 1}`).join(", ");
+    const res = await db
+      .prepare(
+        `SELECT DISTINCT question_id
+         FROM question_comments
+         WHERE question_id IN (${placeholders})`
+      )
+      .bind(...chunk)
+      .all();
+
+    for (const row of res?.results || []) {
+      const qId = String(row.question_id ?? "").trim();
+      if (qId) {
+        flagMap.set(qId, true);
+      }
+    }
+  }
+
+  return flagMap;
+}
+
 export async function getQuestionsFromDb(db, options = {}) {
   const {
     category = null,
@@ -1293,7 +1338,16 @@ export async function getQuestionsFromDb(db, options = {}) {
     favoriteMap.set(f.question_id, Number(f.count ?? 0));
   }
 
-  return (qRes?.results || []).map((row) => {
+  const questionRows = qRes?.results || [];
+  const commentFlagMap =
+    questionRows.length > 0
+      ? await getQuestionCommentFlagsFromDb(
+          db,
+          questionRows.map((row) => row.id)
+        )
+      : new Map();
+
+  return questionRows.map((row) => {
     let parsedOptions = [];
     try {
       const val = JSON.parse(row.options);
@@ -1320,6 +1374,7 @@ export async function getQuestionsFromDb(db, options = {}) {
       updatedAt: row.updated_at || null,
       feedback,
       favoriteCount,
+      isComment: Boolean(commentFlagMap.get(String(row.id))),
     };
   });
 }
@@ -1337,6 +1392,8 @@ export async function getQuestionByIdFromDb(db, id) {
     .first();
 
   if (!row) return null;
+
+  const commentFlagMap = await getQuestionCommentFlagsFromDb(db, [row.id]);
 
   let parsedOptions = [];
   try {
@@ -1361,6 +1418,7 @@ export async function getQuestionByIdFromDb(db, id) {
     explain: row.explain,
     studyInfo: String(row.study_info ?? ""),
     updatedAt: row.updated_at || null,
+    isComment: Boolean(commentFlagMap.get(String(row.id))),
   };
 }
 
@@ -1378,7 +1436,16 @@ export async function getQuestionsMissingStudyInfoFromDb(db, limit = 10) {
     .bind(safeLimit)
     .all();
 
-  return (res?.results || []).map((row) => {
+  const rows = res?.results || [];
+  const commentFlagMap =
+    rows.length > 0
+      ? await getQuestionCommentFlagsFromDb(
+          db,
+          rows.map((row) => row.id)
+        )
+      : new Map();
+
+  return rows.map((row) => {
     let parsedOptions = [];
     try {
       const val = JSON.parse(row.options);
@@ -1400,6 +1467,7 @@ export async function getQuestionsMissingStudyInfoFromDb(db, limit = 10) {
       answer: Number(row.answer),
       explain: row.explain,
       studyInfo: String(row.study_info ?? ""),
+      isComment: Boolean(commentFlagMap.get(String(row.id))),
     };
   });
 }
@@ -1419,7 +1487,16 @@ export async function getQuestionsUpdatedSinceFromDb(db, sinceUpdatedAt) {
     .bind(normalizedSince)
     .all();
 
-  return (res?.results || []).map((row) => {
+  const rows = res?.results || [];
+  const commentFlagMap =
+    rows.length > 0
+      ? await getQuestionCommentFlagsFromDb(
+          db,
+          rows.map((row) => row.id)
+        )
+      : new Map();
+
+  return rows.map((row) => {
     let parsedOptions = [];
     try {
       const val = JSON.parse(row.options);
@@ -1442,6 +1519,7 @@ export async function getQuestionsUpdatedSinceFromDb(db, sinceUpdatedAt) {
       explain: row.explain,
       studyInfo: String(row.study_info ?? ""),
       updatedAt: row.updated_at || null,
+      isComment: Boolean(commentFlagMap.get(String(row.id))),
     };
   });
 }
@@ -1610,6 +1688,7 @@ export async function insertQuestionToDb(db, input, options = {}) {
       answer: input.answer,
       explain: input.explain,
       studyInfo,
+      isComment: false,
     },
   };
 }
@@ -1720,6 +1799,8 @@ export async function updateQuestionInDb(db, id, patch, options = {}) {
     console.warn("updateQuestion glossary term extraction warning:", err);
   }
 
+  const commentFlagMap = await getQuestionCommentFlagsFromDb(db, [id]);
+
   return {
     id,
     no: nextNo,
@@ -1733,6 +1814,7 @@ export async function updateQuestionInDb(db, id, patch, options = {}) {
     answer: nextAnswer,
     explain: nextExplain,
     studyInfo: nextStudyInfo,
+    isComment: Boolean(commentFlagMap.get(String(id))),
   };
 }
 
@@ -3395,7 +3477,10 @@ export async function deleteCommentFromDb(db, commentId, userKey, isAdmin = fals
     throw err;
   }
 
-  const comment = await db.prepare("SELECT id, user_key FROM question_comments WHERE id = ?1").bind(cId).first();
+  const comment = await db
+    .prepare("SELECT id, question_id, user_key FROM question_comments WHERE id = ?1")
+    .bind(cId)
+    .first();
   if (!comment) {
     const err = new Error("댓글을 찾을 수 없습니다.");
     err.status = 404;
@@ -3408,12 +3493,36 @@ export async function deleteCommentFromDb(db, commentId, userKey, isAdmin = fals
     throw err;
   }
 
-  await db.batch([
+  const questionId = String(comment.question_id ?? "").trim();
+
+  const batchStatements = [
     db.prepare("DELETE FROM question_comments WHERE id = ?1").bind(cId),
     db.prepare("DELETE FROM question_comments WHERE parent_id = ?1").bind(cId),
-  ]);
+  ];
+  if (questionId) {
+    batchStatements.push(
+      db
+        .prepare("SELECT 1 AS has_comment FROM question_comments WHERE question_id = ?1 LIMIT 1")
+        .bind(questionId)
+    );
+  }
 
-  return { deleted: true, id: cId };
+  const batchResults = await db.batch(batchStatements);
+
+  let isComment = false;
+  if (questionId) {
+    if (Array.isArray(batchResults?.[2]?.results)) {
+      isComment = batchResults[2].results.length > 0;
+    } else {
+      const remainingRow = await db
+        .prepare("SELECT 1 AS has_comment FROM question_comments WHERE question_id = ?1 LIMIT 1")
+        .bind(questionId)
+        .first();
+      isComment = Boolean(remainingRow);
+    }
+  }
+
+  return { deleted: true, id: cId, questionId, isComment };
 }
 
 export async function gradeQuizSetInDb(db, { userKey, answers, source = "android", quizDay = null }) {
@@ -4039,6 +4148,14 @@ export async function resetUserActivityInDb(db, userKey) {
     throw new Error("userKey가 필요합니다.");
   }
 
+  const affectedCommentRes = await db
+    .prepare("SELECT DISTINCT question_id FROM question_comments WHERE user_key = ?1")
+    .bind(trimmedUser)
+    .all();
+  const affectedCommentQuestionIds = (affectedCommentRes?.results || [])
+    .map((r) => String(r.question_id ?? "").trim())
+    .filter(Boolean);
+
   const results = await db.batch([
     db.prepare("DELETE FROM submissions WHERE user_key = ?1").bind(trimmedUser),
     db.prepare("DELETE FROM user_ranks WHERE user_key = ?1").bind(trimmedUser),
@@ -4054,6 +4171,7 @@ export async function resetUserActivityInDb(db, userKey) {
       (sum, result) => sum + Number(result?.meta?.changes ?? 0),
       0
     ),
+    affectedCommentQuestionIds,
   };
 }
 
@@ -4065,6 +4183,14 @@ export async function deleteUserInDb(db, userKey) {
     err.status = 400;
     throw err;
   }
+
+  const affectedCommentRes = await db
+    .prepare("SELECT DISTINCT question_id FROM question_comments WHERE user_key = ?1")
+    .bind(trimmedUser)
+    .all();
+  const affectedCommentQuestionIds = (affectedCommentRes?.results || [])
+    .map((r) => String(r.question_id ?? "").trim())
+    .filter(Boolean);
 
   const tables = [
     ["submissions", "DELETE FROM submissions WHERE user_key = ?1"],
@@ -4095,6 +4221,7 @@ export async function deleteUserInDb(db, userKey) {
     userKey: trimmedUser,
     deletedCount,
     deletedByTable,
+    affectedCommentQuestionIds,
   };
 }
 
