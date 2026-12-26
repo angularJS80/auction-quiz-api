@@ -1,14 +1,23 @@
 import { GoogleGenAI } from "@google/genai";
 import { API_VERSION, getOpenApiSpec } from "./openapi.js";
 import { renderDocsHtml } from "./docsPage.js";
-import { deleteSupabaseAuthUser, isAdminSub, resolveRequestAuth } from "./auth.js";
+import {
+  deleteSupabaseAuthUser,
+  getSupabaseUserLastActiveMs,
+  isAdminSub,
+  isStrictSupabaseAnonymousUser,
+  listSupabaseAuthUsersPage,
+  resolveRequestAuth,
+} from "./auth.js";
 import {
   DEFAULT_AI_MODEL,
   applyStatsToQuestions,
   deleteQuestionFromDb,
   ensureQuestionsSchema,
+  filterUserKeysWithRecentD1Activity,
   getAdModeConfigFromDb,
   getAiAutoConfigFromDb,
+  getAnonymousCleanupAutoConfigFromDb,
   getCategoryLabel,
   getCommentsForQuestionFromDb,
   getExistingGlossaryIdsSubsetFromDb,
@@ -31,16 +40,20 @@ import {
   normalizeCategoryValue,
   normalizeGlossaryTermKey,
   recordAiAutoRunResultInDb,
+  recordAnonymousCleanupAutoRunResultInDb,
   recordStudyInfoAutoRunResultInDb,
   resetQuestionsInDb,
   saveQuestionFeedbackToDb,
   seedQuestionsToDb,
   setQuestionFavoriteInDb,
   shuffleQuestionsAnswersInDb,
+  submitSingleQuizAnswerInDb,
   tryAcquireAiAutoRunLock,
+  tryAcquireAnonymousCleanupAutoRunLock,
   tryAcquireStudyInfoAutoRunLock,
   updateAdModeConfigInDb,
   updateAiAutoConfigInDb,
+  updateAnonymousCleanupAutoConfigInDb,
   updateQuestionStudyInfoBatchInDb,
   updateStudyInfoAutoConfigInDb,
   FCM_TOPICS,
@@ -238,6 +251,15 @@ let startupKvSyncDb = null;
 
 export function isStartSyncToKvEnabled(env) {
   const raw = String(env?.IS_START_SYNC_TO_KV ?? "").trim().toLowerCase();
+  return raw === "true" || raw === "1" || raw === "yes" || raw === "on";
+}
+
+export function isAnonymousCleanupBatchEnabled(env) {
+  const raw = String(
+    env?.IS_ANONYMOUS_CLEANUP_ENABLED ?? env?.ANONYMOUS_CLEANUP_ENABLED ?? ""
+  )
+    .trim()
+    .toLowerCase();
   return raw === "true" || raw === "1" || raw === "yes" || raw === "on";
 }
 
@@ -1176,7 +1198,7 @@ async function getAutoConfigsBundleCached(env, _ctx = null, { forceFresh = false
     return {
       kv: null,
       bindingName: null,
-      configs: { ai: null, studyInfo: null, glossary: null },
+      configs: { ai: null, studyInfo: null, glossary: null, anonymousCleanup: null },
       source: "memory",
     };
   }
@@ -1189,7 +1211,8 @@ async function getAutoConfigsBundleCached(env, _ctx = null, { forceFresh = false
     nowMs - cachedAutoConfigsSnapshot.fetchedAtMs < AUTO_CONFIGS_MEMORY_TTL_MS &&
     cachedAutoConfigsSnapshot.configs?.ai &&
     cachedAutoConfigsSnapshot.configs?.studyInfo &&
-    cachedAutoConfigsSnapshot.configs?.glossary
+    cachedAutoConfigsSnapshot.configs?.glossary &&
+    cachedAutoConfigsSnapshot.configs?.anonymousCleanup
   ) {
     return {
       kv: null,
@@ -1199,12 +1222,13 @@ async function getAutoConfigsBundleCached(env, _ctx = null, { forceFresh = false
     };
   }
 
-  const [ai, studyInfo, glossary] = await Promise.all([
+  const [ai, studyInfo, glossary, anonymousCleanup] = await Promise.all([
     getAiAutoConfigFromDb(env.DB),
     getStudyInfoAutoConfigFromDb(env.DB),
     getGlossaryAutoConfigFromDb(env.DB),
+    getAnonymousCleanupAutoConfigFromDb(env.DB),
   ]);
-  const configs = { ai, studyInfo, glossary };
+  const configs = { ai, studyInfo, glossary, anonymousCleanup };
   cachedAutoConfigsSnapshot = {
     db: env.DB,
     configs,
@@ -1228,11 +1252,14 @@ async function updateAutoConfigsBundleInKv(env, _ctx = null, partial = {}) {
   const nextAi = partial.ai !== undefined ? partial.ai : base?.ai || null;
   const nextStudyInfo = partial.studyInfo !== undefined ? partial.studyInfo : base?.studyInfo || null;
   const nextGlossary = partial.glossary !== undefined ? partial.glossary : base?.glossary || null;
+  const nextAnonymousCleanup =
+    partial.anonymousCleanup !== undefined ? partial.anonymousCleanup : base?.anonymousCleanup || null;
 
   const resolvedConfigs = {
     ai: nextAi,
     studyInfo: nextStudyInfo,
     glossary: nextGlossary,
+    anonymousCleanup: nextAnonymousCleanup,
   };
 
   if (env?.DB) {
@@ -1243,6 +1270,11 @@ async function updateAutoConfigsBundleInKv(env, _ctx = null, partial = {}) {
     }
     if (!resolvedConfigs.glossary) {
       missingPromises.push(getGlossaryAutoConfigFromDb(env.DB).then((v) => ["glossary", v]));
+    }
+    if (!resolvedConfigs.anonymousCleanup) {
+      missingPromises.push(
+        getAnonymousCleanupAutoConfigFromDb(env.DB).then((v) => ["anonymousCleanup", v])
+      );
     }
     if (missingPromises.length > 0) {
       const entries = await Promise.all(missingPromises).catch(() => []);
@@ -1495,14 +1527,16 @@ async function syncAllBundlesToKv(env, { syncedBy = "system", trigger = "manual"
     }
   }
 
-  const [rawQuestions, glossaryItems, deletedEntries, aiCfg, studyCfg, glossaryCfg] = await Promise.all([
-    getQuestionsFromDb(env.DB, {}),
-    fetchAllGlossaryTermsForBundle(env.DB),
-    readDeletedQuestionsLog(availableKv),
-    getAiAutoConfigFromDb(env.DB),
-    getStudyInfoAutoConfigFromDb(env.DB),
-    getGlossaryAutoConfigFromDb(env.DB),
-  ]);
+  const [rawQuestions, glossaryItems, deletedEntries, aiCfg, studyCfg, glossaryCfg, anonymousCleanupCfg] =
+    await Promise.all([
+      getQuestionsFromDb(env.DB, {}),
+      fetchAllGlossaryTermsForBundle(env.DB),
+      readDeletedQuestionsLog(availableKv),
+      getAiAutoConfigFromDb(env.DB),
+      getStudyInfoAutoConfigFromDb(env.DB),
+      getGlossaryAutoConfigFromDb(env.DB),
+      getAnonymousCleanupAutoConfigFromDb(env.DB),
+    ]);
 
   const questions = rawQuestions.map((q) => stripUserSubmissionFields(q));
   const currentQuestionIdSet = new Set(questions.map((q) => String(q.id)));
@@ -1591,6 +1625,7 @@ async function syncAllBundlesToKv(env, { syncedBy = "system", trigger = "manual"
       ai: aiCfg,
       studyInfo: studyCfg,
       glossary: glossaryCfg,
+      anonymousCleanup: anonymousCleanupCfg,
     },
     fetchedAtMs: Date.now(),
   };
@@ -1687,6 +1722,59 @@ function extractUserKey(request, body = {}, defaultKey = "anonymous", auth = nul
   }
 
   return defaultKey;
+}
+
+function parseBooleanLikeFlag(value) {
+  if (typeof value === "boolean") return value;
+  if (typeof value === "number") return value === 1;
+  const normalized = String(value ?? "").trim().toLowerCase();
+  return normalized === "true" || normalized === "1" || normalized === "yes";
+}
+
+function resolveSubmissionSolveMode(body = {}, url = null) {
+  const rawMode =
+    body.mode ??
+    body.solveMode ??
+    body.solve_mode ??
+    body.attemptMode ??
+    body.attempt_mode ??
+    body.attemptType ??
+    body.attempt_type ??
+    url?.searchParams?.get("mode") ??
+    "";
+  const normalized = String(rawMode ?? "").trim().toLowerCase();
+  if (normalized) {
+    if (
+      normalized === "retry" ||
+      normalized === "re_solve" ||
+      normalized === "resubmit" ||
+      normalized === "reattempt" ||
+      normalized === "다시풀기"
+    ) {
+      return "retry";
+    }
+    if (
+      normalized === "review" ||
+      normalized === "wrong_review" ||
+      normalized === "wrong-review" ||
+      normalized === "복습"
+    ) {
+      return "review";
+    }
+    if (normalized !== "normal" && normalized !== "first") {
+      const err = new Error("mode는 normal, retry, review 중 하나여야 합니다.");
+      err.status = 400;
+      throw err;
+    }
+  }
+
+  if (parseBooleanLikeFlag(body.isRetry ?? body.is_retry)) {
+    return "retry";
+  }
+  if (parseBooleanLikeFlag(body.isReview ?? body.is_review)) {
+    return "review";
+  }
+  return "normal";
 }
 
 function parseQuestionsQuery(url) {
@@ -2930,6 +3018,230 @@ ${termsBlock}
   };
 }
 
+async function executeAnonymousUserCleanupBatch(
+  db,
+  env,
+  {
+    inactiveDays = 7,
+    batchSize = 20,
+    dryRun = false,
+    maxPages = 10,
+    perPage = 200,
+    nowMs = Date.now(),
+  } = {}
+) {
+  const supabaseUrl = String(env?.SUPABASE_URL ?? "").trim().replace(/\/+$/, "");
+  const serviceRoleKey = String(env?.SUPABASE_SERVICE_ROLE_KEY ?? "").trim();
+  if (!supabaseUrl || !serviceRoleKey) {
+    const err = new Error(
+      "SUPABASE_URL 또는 SUPABASE_SERVICE_ROLE_KEY 환경변수가 설정되어 있지 않아 익명 사용자 정리 배치를 실행할 수 없습니다."
+    );
+    err.status = 503;
+    throw err;
+  }
+
+  const safeInactiveDays = Math.min(365, Math.max(1, Math.trunc(Number(inactiveDays) || 7)));
+  const safeBatchSize = Math.min(200, Math.max(1, Math.trunc(Number(batchSize) || 20)));
+  const safeMaxPages = Math.min(50, Math.max(1, Math.trunc(Number(maxPages) || 10)));
+  const safePerPage = Math.min(1000, Math.max(1, Math.trunc(Number(perPage) || 200)));
+  const safeNowMs = Number.isFinite(nowMs) ? nowMs : Date.now();
+  const cutoffMs = safeNowMs - safeInactiveDays * 24 * 60 * 60 * 1000;
+  const cutoffAt = new Date(cutoffMs).toISOString();
+
+  let scannedUsers = 0;
+  let scannedAnonymousUsers = 0;
+  let pagesScanned = 0;
+  let stoppedEarlyByPageCap = false;
+  const authStaleCandidates = [];
+  const seenCandidateIds = new Set();
+
+  let page = 1;
+  while (page <= safeMaxPages) {
+    const pageRes = await listSupabaseAuthUsersPage(env, { page, perPage: safePerPage });
+    if (!pageRes.ok) {
+      const err = new Error(
+        `Supabase Auth 사용자 목록 조회에 실패했습니다. (${pageRes.reason || "LIST_FAILED"}${pageRes.status ? `, HTTP ${pageRes.status}` : ""})`
+      );
+      err.status = pageRes.reason === "SERVICE_ROLE_KEY_NOT_CONFIGURED" ? 503 : 502;
+      throw err;
+    }
+
+    pagesScanned += 1;
+    const users = Array.isArray(pageRes.users) ? pageRes.users : [];
+    scannedUsers += users.length;
+
+    for (const user of users) {
+      if (!isStrictSupabaseAnonymousUser(user, env)) {
+        continue;
+      }
+      scannedAnonymousUsers += 1;
+      const userId = String(user.id ?? "").trim();
+      if (!userId || seenCandidateIds.has(userId)) {
+        continue;
+      }
+      const lastAuthActiveMs = getSupabaseUserLastActiveMs(user);
+      if (lastAuthActiveMs === null || lastAuthActiveMs > cutoffMs) {
+        continue;
+      }
+      seenCandidateIds.add(userId);
+      authStaleCandidates.push({
+        userKey: userId,
+        createdAt: user.created_at || null,
+        lastSignInAt: user.last_sign_in_at || null,
+        updatedAt: user.updated_at || null,
+        lastAuthActiveAt: new Date(lastAuthActiveMs).toISOString(),
+      });
+    }
+
+    if (authStaleCandidates.length >= safeBatchSize * 3) {
+      stoppedEarlyByPageCap = users.length > 0;
+      break;
+    }
+    if (users.length === 0) {
+      break;
+    }
+    const reachedLastPage =
+      pageRes.lastPage !== null
+        ? page >= pageRes.lastPage
+        : pageRes.nextPage === null && users.length < safePerPage;
+    if (reachedLastPage) {
+      break;
+    }
+    const nextPage = pageRes.nextPage !== null ? pageRes.nextPage : page + 1;
+    if (nextPage <= page) {
+      break;
+    }
+    if (page >= safeMaxPages) {
+      stoppedEarlyByPageCap = true;
+      break;
+    }
+    page = nextPage;
+  }
+
+  const recentD1Set =
+    authStaleCandidates.length > 0
+      ? await filterUserKeysWithRecentD1Activity(
+          db,
+          authStaleCandidates.map((c) => c.userKey),
+          cutoffMs
+        )
+      : new Set();
+
+  const skippedRecentD1UserKeys = [];
+  const eligibleCandidates = [];
+  for (const candidate of authStaleCandidates) {
+    if (recentD1Set.has(candidate.userKey)) {
+      skippedRecentD1UserKeys.push(candidate.userKey);
+    } else {
+      eligibleCandidates.push(candidate);
+    }
+  }
+
+  const targets = eligibleCandidates.slice(0, safeBatchSize);
+  const hasMoreCandidates =
+    eligibleCandidates.length > safeBatchSize || stoppedEarlyByPageCap;
+
+  if (dryRun) {
+    return {
+      ok: true,
+      dryRun: true,
+      inactiveDays: safeInactiveDays,
+      batchSize: safeBatchSize,
+      cutoffAt,
+      pagesScanned,
+      scannedUsers,
+      scannedAnonymousUsers,
+      authStaleCandidatesCount: authStaleCandidates.length,
+      skippedRecentD1Count: skippedRecentD1UserKeys.length,
+      targetCount: targets.length,
+      deletedCount: 0,
+      supabaseDeletedCount: 0,
+      d1DeletedRowsCount: 0,
+      failedCount: 0,
+      hasMoreCandidates,
+      targets,
+      deletedUserKeys: [],
+      errors: [],
+    };
+  }
+
+  let deletedCount = 0;
+  let supabaseDeletedCount = 0;
+  let d1DeletedRowsCount = 0;
+  const deletedUserKeys = [];
+  const deletedUsers = [];
+  const errors = [];
+
+  for (const target of targets) {
+    const authCleanup = await deleteSupabaseAuthUser(target.userKey, env, {
+      onlyAnonymous: true,
+    });
+    if (!authCleanup.deleted && authCleanup.reason !== "USER_NOT_FOUND") {
+      errors.push({
+        userKey: target.userKey,
+        stage: "supabase_auth",
+        reason: authCleanup.reason || "UNKNOWN",
+        ...(authCleanup.status ? { status: authCleanup.status } : {}),
+      });
+      continue;
+    }
+
+    try {
+      const d1Result = await deleteUserInDb(db, target.userKey);
+      cachedUserAdModeMap.delete(target.userKey);
+      if (
+        Array.isArray(d1Result?.affectedCommentQuestionIds) &&
+        d1Result.affectedCommentQuestionIds.length > 0
+      ) {
+        invalidateQuestionCommentCache(d1Result.affectedCommentQuestionIds);
+      }
+
+      deletedCount += 1;
+      if (authCleanup.deleted) {
+        supabaseDeletedCount += 1;
+      }
+      const d1Rows = Number(d1Result?.deletedCount ?? 0);
+      d1DeletedRowsCount += d1Rows;
+      deletedUserKeys.push(target.userKey);
+      deletedUsers.push({
+        userKey: target.userKey,
+        lastAuthActiveAt: target.lastAuthActiveAt,
+        supabaseDeleted: Boolean(authCleanup.deleted),
+        ...(authCleanup.reason ? { supabaseReason: authCleanup.reason } : {}),
+        d1DeletedRows: d1Rows,
+      });
+    } catch (d1Err) {
+      errors.push({
+        userKey: target.userKey,
+        stage: "d1_cleanup",
+        reason: d1Err instanceof Error ? d1Err.message : String(d1Err),
+      });
+    }
+  }
+
+  return {
+    ok: true,
+    dryRun: false,
+    inactiveDays: safeInactiveDays,
+    batchSize: safeBatchSize,
+    cutoffAt,
+    pagesScanned,
+    scannedUsers,
+    scannedAnonymousUsers,
+    authStaleCandidatesCount: authStaleCandidates.length,
+    skippedRecentD1Count: skippedRecentD1UserKeys.length,
+    targetCount: targets.length,
+    deletedCount,
+    supabaseDeletedCount,
+    d1DeletedRowsCount,
+    failedCount: errors.length,
+    hasMoreCandidates,
+    deletedUserKeys,
+    deletedUsers,
+    errors,
+  };
+}
+
 async function executeGlossaryAutoCollectionTask(
   db,
   env,
@@ -4061,6 +4373,8 @@ export default {
         deleteUserMatch &&
           deleteUserMatch[1] !== "reset-activity" &&
           deleteUserMatch[1] !== "delete" &&
+          deleteUserMatch[1] !== "anonymous-cleanup-config" &&
+          deleteUserMatch[1] !== "cleanup-anonymous" &&
           request.method === "DELETE"
       );
     if (isDeleteUserRequest) {
@@ -7612,6 +7926,295 @@ export default {
       }
     }
 
+    const isAnonymousCleanupConfigPath =
+      url.pathname === "/api/admin/users/anonymous-cleanup-config" ||
+      url.pathname === "/api/admin/anonymous-cleanup/config" ||
+      url.pathname === "/api/admin/users/cleanup-anonymous/config";
+
+    if (isAnonymousCleanupConfigPath && request.method === "GET") {
+      try {
+        const freshParam = (
+          url.searchParams.get("fresh") ??
+          url.searchParams.get("bypassKv") ??
+          ""
+        )
+          .trim()
+          .toLowerCase();
+        const fresh = freshParam === "true" || freshParam === "1";
+
+        const envEnabled = isAnonymousCleanupBatchEnabled(env);
+        const serviceRoleKeyConfigured = Boolean(
+          String(env?.SUPABASE_SERVICE_ROLE_KEY ?? "").trim()
+        );
+
+        if (!fresh) {
+          const cfgRes = await getAutoConfigsBundleCached(env, ctx);
+          if (cfgRes?.configs?.anonymousCleanup) {
+            const config = cfgRes.configs.anonymousCleanup;
+            return jsonResponse({
+              ok: true,
+              dataSource: cfgRes.source === "memory" ? "memory" : "db",
+              cronSchedule: "* * * * *",
+              envVarName: "IS_ANONYMOUS_CLEANUP_ENABLED",
+              envEnabled,
+              effectiveEnabled: Boolean(envEnabled && config.enabled),
+              serviceRoleKeyConfigured,
+              config,
+            });
+          }
+        }
+
+        const config = await getAnonymousCleanupAutoConfigFromDb(env.DB);
+        await updateAutoConfigsBundleInKv(env, ctx, { anonymousCleanup: config }).catch(() => {});
+        return jsonResponse({
+          ok: true,
+          dataSource: "db",
+          cronSchedule: "* * * * *",
+          envVarName: "IS_ANONYMOUS_CLEANUP_ENABLED",
+          envEnabled,
+          effectiveEnabled: Boolean(envEnabled && config.enabled),
+          serviceRoleKeyConfigured,
+          config,
+        });
+      } catch (err) {
+        return jsonResponse(
+          {
+            ok: false,
+            error: "익명 사용자 정리 배치 설정을 조회하는 중 오류가 발생했습니다.",
+            detail: err instanceof Error ? err.message : String(err),
+          },
+          500
+        );
+      }
+    }
+
+    if (
+      isAnonymousCleanupConfigPath &&
+      (request.method === "PUT" || request.method === "PATCH" || request.method === "POST")
+    ) {
+      try {
+        const body = await request.json().catch(() => null);
+        if (!body || typeof body !== "object" || Array.isArray(body)) {
+          return jsonResponse({ ok: false, error: "JSON 객체 형식의 요청 본문이 필요합니다." }, 400);
+        }
+
+        const updatedBy = adminAuth?.sub || adminAuth?.userKey || "admin";
+        let config = await updateAnonymousCleanupAutoConfigInDb(env.DB, body, updatedBy);
+        await updateAutoConfigsBundleInKv(env, ctx, { anonymousCleanup: config }).catch(() => {});
+
+        let immediateResult = null;
+        if (body.runImmediately === true || body.runNow === true) {
+          const dryRun =
+            body.dryRun === true ||
+            String(body.dryRun ?? "").trim().toLowerCase() === "true";
+          const nowMs = Date.now();
+          const nowIso = new Date(nowMs).toISOString();
+          const nextRunAt = config.enabled
+            ? new Date(nowMs + config.intervalMinutes * 60 * 1000).toISOString()
+            : null;
+
+          try {
+            immediateResult = await executeAnonymousUserCleanupBatch(env.DB, env, {
+              inactiveDays: config.inactiveDays,
+              batchSize: config.batchSize,
+              dryRun,
+              nowMs,
+            });
+            if (!dryRun) {
+              config = await recordAnonymousCleanupAutoRunResultInDb(env.DB, {
+                lastRunAt: nowIso,
+                nextRunAt,
+                lastStatus: immediateResult.failedCount > 0 && immediateResult.deletedCount === 0 ? "error" : "success",
+                lastScannedCount: immediateResult.scannedUsers,
+                lastDeletedCount: immediateResult.deletedCount,
+                lastError:
+                  immediateResult.failedCount > 0
+                    ? `${immediateResult.failedCount}건 삭제 실패`
+                    : null,
+              });
+              await updateAutoConfigsBundleInKv(env, ctx, { anonymousCleanup: config }).catch(() => {});
+            }
+          } catch (runErr) {
+            if (!dryRun) {
+              config = await recordAnonymousCleanupAutoRunResultInDb(env.DB, {
+                lastRunAt: nowIso,
+                nextRunAt,
+                lastStatus: "error",
+                lastScannedCount: 0,
+                lastDeletedCount: 0,
+                lastError: runErr instanceof Error ? runErr.message : String(runErr),
+              });
+              await updateAutoConfigsBundleInKv(env, ctx, { anonymousCleanup: config }).catch(() => {});
+            }
+            throw runErr;
+          }
+        }
+
+        const envEnabled = isAnonymousCleanupBatchEnabled(env);
+        return jsonResponse({
+          ok: true,
+          dataSource: "db",
+          cronSchedule: "* * * * *",
+          envVarName: "IS_ANONYMOUS_CLEANUP_ENABLED",
+          envEnabled,
+          effectiveEnabled: Boolean(envEnabled && config.enabled),
+          serviceRoleKeyConfigured: Boolean(String(env?.SUPABASE_SERVICE_ROLE_KEY ?? "").trim()),
+          config,
+          ...(immediateResult ? { execution: immediateResult } : {}),
+        });
+      } catch (err) {
+        const status = err && typeof err === "object" && typeof err.status === "number" ? err.status : 500;
+        return jsonResponse(
+          {
+            ok: false,
+            error:
+              status !== 500
+                ? err.message
+                : "익명 사용자 정리 배치 설정을 저장하는 중 오류가 발생했습니다.",
+            ...(status === 500 ? { detail: err instanceof Error ? err.message : String(err) } : {}),
+          },
+          status
+        );
+      }
+    }
+
+    const isAnonymousCleanupRunPath =
+      url.pathname === "/api/admin/users/anonymous-cleanup/run-now" ||
+      url.pathname === "/api/admin/users/anonymous-cleanup-config/run-now" ||
+      url.pathname === "/api/admin/anonymous-cleanup/run-now" ||
+      url.pathname === "/api/admin/users/cleanup-anonymous";
+
+    if (isAnonymousCleanupRunPath && request.method === "POST") {
+      const nowMs = Date.now();
+      const nowIso = new Date(nowMs).toISOString();
+      const cfgRes = await getAutoConfigsBundleCached(env, ctx).catch(() => null);
+      let config =
+        cfgRes?.configs?.anonymousCleanup || (await getAnonymousCleanupAutoConfigFromDb(env.DB));
+      const nextRunAt = config.enabled
+        ? new Date(nowMs + config.intervalMinutes * 60 * 1000).toISOString()
+        : null;
+
+      let body = {};
+      const rawText = await request.text();
+      if (rawText.trim()) {
+        try {
+          body = JSON.parse(rawText);
+          if (!body || typeof body !== "object" || Array.isArray(body)) {
+            return jsonResponse({ ok: false, error: "JSON 객체 형식의 요청 본문이 필요합니다." }, 400);
+          }
+        } catch {
+          return jsonResponse({ ok: false, error: "유효한 JSON 본문이 아닙니다." }, 400);
+        }
+      }
+
+      const rawInactiveDays =
+        body.inactiveDays ??
+        body.inactive_days ??
+        url.searchParams.get("inactiveDays") ??
+        config.inactiveDays;
+      const runInactiveDays = Number(rawInactiveDays);
+      if (!Number.isInteger(runInactiveDays) || runInactiveDays < 1 || runInactiveDays > 365) {
+        return jsonResponse(
+          { ok: false, error: "inactiveDays는 1 이상 365 이하의 정수(일 단위)여야 합니다." },
+          400
+        );
+      }
+
+      const rawBatchSize =
+        body.batchSize ??
+        body.batch_size ??
+        url.searchParams.get("batchSize") ??
+        config.batchSize;
+      const runBatchSize = Number(rawBatchSize);
+      if (!Number.isInteger(runBatchSize) || runBatchSize < 1 || runBatchSize > 200) {
+        return jsonResponse(
+          { ok: false, error: "batchSize는 1 이상 200 이하의 정수여야 합니다." },
+          400
+        );
+      }
+
+      const rawMaxPages =
+        body.maxPages ?? body.max_pages ?? url.searchParams.get("maxPages") ?? 10;
+      const runMaxPages = Number(rawMaxPages);
+      if (!Number.isInteger(runMaxPages) || runMaxPages < 1 || runMaxPages > 50) {
+        return jsonResponse(
+          { ok: false, error: "maxPages는 1 이상 50 이하의 정수여야 합니다." },
+          400
+        );
+      }
+
+      const dryRunRaw =
+        body.dryRun ?? body.dry_run ?? url.searchParams.get("dryRun") ?? false;
+      const dryRun =
+        dryRunRaw === true ||
+        String(dryRunRaw).trim().toLowerCase() === "true" ||
+        String(dryRunRaw).trim() === "1";
+
+      try {
+        const result = await executeAnonymousUserCleanupBatch(env.DB, env, {
+          inactiveDays: runInactiveDays,
+          batchSize: runBatchSize,
+          maxPages: runMaxPages,
+          dryRun,
+          nowMs,
+        });
+
+        if (!dryRun) {
+          config = await recordAnonymousCleanupAutoRunResultInDb(env.DB, {
+            lastRunAt: nowIso,
+            nextRunAt,
+            lastStatus:
+              result.failedCount > 0 && result.deletedCount === 0 ? "error" : "success",
+            lastScannedCount: result.scannedUsers,
+            lastDeletedCount: result.deletedCount,
+            lastError:
+              result.failedCount > 0 ? `${result.failedCount}건 삭제 실패` : null,
+          });
+          await updateAutoConfigsBundleInKv(env, ctx, { anonymousCleanup: config }).catch(() => {});
+        }
+
+        const envEnabled = isAnonymousCleanupBatchEnabled(env);
+        return jsonResponse({
+          ...result,
+          dataSource: "db",
+          envVarName: "IS_ANONYMOUS_CLEANUP_ENABLED",
+          envEnabled,
+          effectiveEnabled: Boolean(envEnabled && config.enabled),
+          config,
+          message: dryRun
+            ? `정리 대상 익명 사용자 ${result.targetCount}명을 사전 조회했습니다. (dryRun=true, 실제 삭제 없음)`
+            : `최근 이용시간 ${runInactiveDays}일 이상 지난 익명 사용자 ${result.deletedCount}명을 정리했습니다.`,
+        });
+      } catch (err) {
+        if (!dryRun) {
+          const errCfg = await recordAnonymousCleanupAutoRunResultInDb(env.DB, {
+            lastRunAt: nowIso,
+            nextRunAt,
+            lastStatus: "error",
+            lastScannedCount: 0,
+            lastDeletedCount: 0,
+            lastError: err instanceof Error ? err.message : String(err),
+          }).catch(() => null);
+          if (errCfg) {
+            await updateAutoConfigsBundleInKv(env, ctx, { anonymousCleanup: errCfg }).catch(() => {});
+          }
+        }
+
+        const status = err && typeof err === "object" && typeof err.status === "number" ? err.status : 500;
+        return jsonResponse(
+          {
+            ok: false,
+            error:
+              status !== 500
+                ? err.message
+                : "익명 사용자 정리 수동 실행 중 오류가 발생했습니다.",
+            detail: err instanceof Error ? err.message : String(err),
+          },
+          status
+        );
+      }
+    }
+
     if (url.pathname === "/api/admin/questions/ai-generate" && request.method === "POST") {
       try {
         let body = {};
@@ -8482,24 +9085,29 @@ export default {
           return jsonResponse({ ok: false, error: auth.error }, 401);
         }
 
-        const body = await request.json();
+        const body = await request.json().catch(() => null);
+        if (!body || typeof body !== "object" || Array.isArray(body)) {
+          return jsonResponse({ ok: false, error: "JSON 객체 형식의 요청 본문이 필요합니다." }, 400);
+        }
 
         const userKey = extractUserKey(request, body, "", auth);
         const questionId = String(body.questionId ?? body.question_id ?? "").trim();
         const selectedOption = String(
           body.selectedOption ?? body.selected_option ?? ""
         ).trim();
-        const rawCorrect = body.isCorrect ?? body.is_correct ?? false;
-        const isCorrect =
-          rawCorrect === true || rawCorrect === 1 || rawCorrect === "1" || rawCorrect === "true"
-            ? 1
-            : 0;
+        const selectedIndex = body.selectedIndex ?? body.selected_index;
+        const hasSelectedIndex =
+          selectedIndex !== undefined &&
+          selectedIndex !== null &&
+          String(selectedIndex).trim() !== "";
+        const solveMode = resolveSubmissionSolveMode(body, url);
         const rawSource = String(body.source ?? "android").trim().toLowerCase();
         const source = rawSource === "web" ? "web" : "android";
         const rawQuizDay = body.day ?? body.quizDay ?? body.quiz_day;
-        const parsedQuizDay = rawQuizDay === undefined || rawQuizDay === null || String(rawQuizDay).trim() === ""
-          ? null
-          : Number(rawQuizDay);
+        const parsedQuizDay =
+          rawQuizDay === undefined || rawQuizDay === null || String(rawQuizDay).trim() === ""
+            ? null
+            : Number(rawQuizDay);
         if (
           parsedQuizDay !== null &&
           (!Number.isInteger(parsedQuizDay) || parsedQuizDay < 1 || parsedQuizDay > 365)
@@ -8507,7 +9115,7 @@ export default {
           return jsonResponse({ ok: false, error: "day는 1 이상 365 이하의 정수여야 합니다." }, 400);
         }
 
-        if (!userKey || !questionId || !selectedOption) {
+        if (!userKey || !questionId || (!selectedOption && !hasSelectedIndex)) {
           return jsonResponse(
             {
               ok: false,
@@ -8527,63 +9135,28 @@ export default {
           );
         }
 
-        let resolvedSubmissionCategory = null;
+        let preloadedQuestions = null;
         if (Array.isArray(cachedQuestionsBundleSnapshot?.questions)) {
-          const matchedInMemory = cachedQuestionsBundleSnapshot.questions.find(
-            (q) => String(q?.id ?? "").trim() === questionId
-          );
-          if (matchedInMemory) {
-            resolvedSubmissionCategory =
-              matchedInMemory.category === "anyone" ? "anyone" : "essential";
-          }
-        }
-        if (!resolvedSubmissionCategory) {
+          preloadedQuestions = cachedQuestionsBundleSnapshot.questions;
+        } else {
           const { kv: availableKv } = resolveKvBinding(env);
           if (availableKv && typeof availableKv.get === "function") {
             const bundleRes = await getKvQuestionsBundleCached(env, ctx).catch(() => null);
-            const matchedInKv = Array.isArray(bundleRes?.questions)
-              ? bundleRes.questions.find((q) => String(q?.id ?? "").trim() === questionId)
-              : null;
-            if (matchedInKv) {
-              resolvedSubmissionCategory =
-                matchedInKv.category === "anyone" ? "anyone" : "essential";
+            if (Array.isArray(bundleRes?.questions)) {
+              preloadedQuestions = bundleRes.questions;
             }
           }
         }
 
-        const normalizedBodyCategory = normalizeCategoryValue(body.category);
-        const fallbackCategory =
-          normalizedBodyCategory === "anyone" ? "anyone" : "essential";
-
-        const result = resolvedSubmissionCategory
-          ? await env.DB.prepare(
-              `INSERT INTO submissions (user_key, question_id, category, selected_option, is_correct, source, quiz_day)
-               VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)`
-            )
-              .bind(
-                userKey,
-                questionId,
-                resolvedSubmissionCategory,
-                selectedOption,
-                isCorrect,
-                source,
-                parsedQuizDay
-              )
-              .run()
-          : await env.DB.prepare(
-              `INSERT INTO submissions (user_key, question_id, category, selected_option, is_correct, source, quiz_day)
-               VALUES (?1, ?2, COALESCE((SELECT category FROM questions WHERE id = ?2 LIMIT 1), ?7), ?3, ?4, ?5, ?6)`
-            )
-              .bind(
-                userKey,
-                questionId,
-                selectedOption,
-                isCorrect,
-                source,
-                parsedQuizDay,
-                fallbackCategory
-              )
-              .run();
+        const submitRes = await submitSingleQuizAnswerInDb(env.DB, {
+          userKey,
+          questionId,
+          selectedOption,
+          selectedIndex,
+          source,
+          quizDay: parsedQuizDay,
+          preloadedQuestions,
+        });
 
         const rawFallbackNickname = String(body.nickname ?? body.nickName ?? "")
           .trim()
@@ -8592,31 +9165,41 @@ export default {
         const explicitDisplayName = String(
           body.displayName ?? body.display_name ?? auth.email ?? ""
         ).trim();
-        const useFallbackNickname = !auth.authenticated && !explicitDisplayName && Boolean(rawFallbackNickname);
+        const useFallbackNickname =
+          !auth.authenticated && !explicitDisplayName && Boolean(rawFallbackNickname);
         const displayName = explicitDisplayName || (useFallbackNickname ? rawFallbackNickname : null);
         const rank = await recordRankActivityInDb(env.DB, {
           userKey,
-          answeredCount: 1,
-          correctCount: isCorrect,
+          items: [{ questionId: submitRes.questionId, isCorrect: submitRes.isCorrect }],
+          solveMode,
           displayName,
           fallbackDisplayNameOnlyIfEmpty: useFallbackNickname,
         }).catch(() => null);
 
         return jsonResponse({
           ok: true,
-          id: result.meta?.last_row_id ?? null,
+          id: submitRes.submissionId,
           userKey,
+          questionId: submitRes.questionId,
+          selectedIndex: submitRes.selectedIndex,
+          correctIndex: submitRes.correctIndex,
+          isCorrect: submitRes.isCorrect,
+          solveMode,
           ...(auth.sub ? { sub: auth.sub, email: auth.email } : {}),
           ...(rank ? { rank } : {}),
         });
       } catch (err) {
+        const status =
+          err && typeof err === "object" && typeof err.status === "number" ? err.status : 500;
         return jsonResponse(
           {
             ok: false,
-            error: "요청 처리 중 오류가 발생했습니다.",
-            detail: err instanceof Error ? err.message : String(err),
+            error: status !== 500 ? err.message : "요청 처리 중 오류가 발생했습니다.",
+            ...(status === 500
+              ? { detail: err instanceof Error ? err.message : String(err) }
+              : {}),
           },
-          500
+          status
         );
       }
     }
@@ -8976,6 +9559,7 @@ export default {
           );
         }
 
+        const solveMode = resolveSubmissionSolveMode(body, url);
         const rawSource = String(body.source ?? "android").trim().toLowerCase();
         const source = rawSource === "web" ? "web" : "android";
         const rawQuizDay = body.day ?? body.quizDay ?? body.quiz_day;
@@ -9009,6 +9593,7 @@ export default {
           quizDay: parsedQuizDay,
           preloadedQuestions,
         });
+        const { answeredItems, ...publicGradeResult } = gradeResult;
 
         const rawFallbackNickname = String(body.nickname ?? body.nickName ?? "")
           .trim()
@@ -9023,6 +9608,8 @@ export default {
           userKey,
           answeredCount: gradeResult.answeredCount,
           correctCount: gradeResult.correctCount,
+          items: answeredItems,
+          solveMode,
           displayName,
           fallbackDisplayNameOnlyIfEmpty: useFallbackNickname,
         }).catch(() => null);
@@ -9030,8 +9617,9 @@ export default {
         return jsonResponse({
           ok: true,
           userKey,
+          solveMode,
           ...(auth.sub ? { sub: auth.sub, email: auth.email } : {}),
-          ...gradeResult,
+          ...publicGradeResult,
           ...(rank ? { rank } : {}),
         });
       } catch (err) {
@@ -9280,6 +9868,51 @@ export default {
       }
     };
 
+    const runAnonymousCleanupAutoTask = async (config) => {
+      const nowMs = Date.now();
+      if (!isAnonymousCleanupBatchEnabled(env)) return;
+      if (!isDue(config, nowMs) || isLockedRunning(config, nowMs)) return;
+
+      await ensureQuestionsSchema(env.DB);
+      const lock = await tryAcquireAnonymousCleanupAutoRunLock(env.DB);
+      if (!lock.acquired) return;
+
+      const nowIso = new Date(nowMs).toISOString();
+      const nextRunAt = new Date(nowMs + config.intervalMinutes * 60 * 1000).toISOString();
+
+      try {
+        const result = await executeAnonymousUserCleanupBatch(env.DB, env, {
+          inactiveDays: config.inactiveDays,
+          batchSize: config.batchSize,
+          dryRun: false,
+          nowMs,
+        });
+
+        const savedCfg = await recordAnonymousCleanupAutoRunResultInDb(env.DB, {
+          lastRunAt: nowIso,
+          nextRunAt,
+          lastStatus:
+            result.failedCount > 0 && result.deletedCount === 0 ? "error" : "success",
+          lastScannedCount: result.scannedUsers,
+          lastDeletedCount: result.deletedCount,
+          lastError: result.failedCount > 0 ? `${result.failedCount}건 삭제 실패` : null,
+        });
+        await updateAutoConfigsBundleInKv(env, ctx, { anonymousCleanup: savedCfg }).catch(() => {});
+      } catch (err) {
+        const errCfg = await recordAnonymousCleanupAutoRunResultInDb(env.DB, {
+          lastRunAt: nowIso,
+          nextRunAt,
+          lastStatus: "error",
+          lastScannedCount: 0,
+          lastDeletedCount: 0,
+          lastError: err instanceof Error ? err.message : String(err),
+        }).catch(() => null);
+        if (errCfg) {
+          await updateAutoConfigsBundleInKv(env, ctx, { anonymousCleanup: errCfg }).catch(() => {});
+        }
+      }
+    };
+
     const runTask = async () => {
       if (!env.DB) return;
       if (isStartSyncToKvEnabled(env)) {
@@ -9300,6 +9933,12 @@ export default {
           isDue(configs.glossary, nowMs) &&
           !isLockedRunning(configs.glossary, nowMs)
       );
+      const anonymousCleanupDue = Boolean(
+        isAnonymousCleanupBatchEnabled(env) &&
+          configs.anonymousCleanup &&
+          isDue(configs.anonymousCleanup, nowMs) &&
+          !isLockedRunning(configs.anonymousCleanup, nowMs)
+      );
 
       const rawHour = Number(env?.FCM_REMINDER_KST_HOUR ?? 19);
       const reminderHour = Number.isFinite(rawHour)
@@ -9312,7 +9951,7 @@ export default {
         kst.kstHour < 23 &&
         nowMs - lastDailyReminderCronPollAtMs >= 15 * 60 * 1000;
 
-      if (!aiDue && !studyDue && !glossaryDue && !shouldPollReminder) {
+      if (!aiDue && !studyDue && !glossaryDue && !anonymousCleanupDue && !shouldPollReminder) {
         return;
       }
 
@@ -9320,6 +9959,7 @@ export default {
       if (aiDue) tasks.push(runAiQuestionAutoTask(configs.ai));
       if (studyDue) tasks.push(runStudyInfoAutoTask(configs.studyInfo));
       if (glossaryDue) tasks.push(runGlossaryAutoTask(configs.glossary));
+      if (anonymousCleanupDue) tasks.push(runAnonymousCleanupAutoTask(configs.anonymousCleanup));
       if (shouldPollReminder) {
         tasks.push(
           ensureQuestionsSchema(env.DB).then(() => executeDailyQuizReminderPushTask(env))

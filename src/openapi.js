@@ -4,9 +4,31 @@
  * so both `/openapi.json` and `/docs` stay in sync for frontend developers.
  */
 
-export const API_VERSION = "1.63.0";
+export const API_VERSION = "1.65.0";
 
 export const API_CHANGELOG = [
+  {
+    version: "1.65.0",
+    date: "2026-12-26",
+    summary: "백엔드 점수 조작 방지 및 다시풀기(0점)·복습(1/10 점수=2점) 티어 점수 정책 적용",
+    changes: [
+      "POST /api/submit 도 POST /api/grade 와 동일하게 클라이언트의 isCorrect 값을 신뢰하지 않고 서버에서 실제 문항 정답(메모리·KV 번들 우선 조회 후 D1 부분 조회)과 대조해 채점하며, 존재하지 않는 questionId 제출 시 404 반환",
+      "user_question_point_logs 테이블을 도입해 사용자별 문항 최초 점수 적립 이력을 영구 보관(POST/DELETE /api/submissions/reset 및 DELETE /api/submissions 로 풀이 기록을 초기화해도 최초 적립 이력은 유지)",
+      "다시풀기(mode='retry' 또는 isRetry=true, 또는 normal 요청이라도 이미 푼 문항 재제출 시 백엔드 자동 판정): submissions 저장 및 UI 진행도 반영은 정상 동작하지만 티어 점수 0점(일일 목표 5문제·연속 학습 보너스에도 미반영)",
+      "복습(mode='review' 또는 isReview=true): 이전에 푼 적이 있는 문항을 서버 채점 기준 정답으로 맞혔을 때만 정상 정답(20점)의 1/10인 2점 부여(오답·미풀이 문항 복습은 0점), 문항당 KST 1일 1회·일일 최대 20문항(40점) 한도 제한, 일일 목표/연속 학습 보너스 미반영",
+      "GET /api/rank/tiers 규칙(reviewCorrectPoints: 2, reviewWrongPoints: 0, retryPoints: 0, maxDailyReviewRewardCount: 20) 및 GET /api/rank/me 오늘 요약(today.reviewCount, today.reviewPoints, today.maxDailyReviewRewardCount) 확장",
+    ],
+  },
+  {
+    version: "1.64.0",
+    date: "2026-12-26",
+    summary: "최근 이용시간 1주일 이상 경과 익명 사용자 배치 정리(Cron + 환경변수 제어 + 관리자 수동 실행 API) 추가",
+    changes: [
+      "환경변수 IS_ANONYMOUS_CLEANUP_ENABLED ('true'/'false', 기본 false)로 Cron 자동 정리 배치 활성 여부를 제어하며, D1 anonymous_cleanup_auto_config 테이블로 주기(intervalMinutes)·미이용 기준일(inactiveDays, 기본 7일)·회당 처리 한도(batchSize, 기본 20)·DB 활성(enabled) 설정을 함께 관리",
+      "Supabase Auth Admin API를 통해 엄격한 익명 계정(is_anonymous/provider=anonymous, 이메일·전화번호·외부연동 없음, 비관리자) 중 최근 이용시간(last_sign_in_at/updated_at/created_at 및 D1 활동 이력 교차 확인)이 inactiveDays 이상 지난 계정의 Supabase Auth 계정과 D1 전체 데이터를 함께 삭제하고 관련 인메모리 캐시(광고 모드, 댓글 플래그)를 동기화",
+      "관리자 API 추가: GET / PUT / PATCH / POST /api/admin/users/anonymous-cleanup-config (별칭 /api/admin/anonymous-cleanup/config), POST /api/admin/users/anonymous-cleanup/run-now (별칭 /api/admin/anonymous-cleanup/run-now, /api/admin/users/cleanup-anonymous — dryRun 사전 점검 지원, 환경변수 비활성 상태에서도 관리자 직접 호출 가능)",
+    ],
+  },
   {
     version: "1.63.0",
     date: "2026-12-26",
@@ -1836,13 +1858,13 @@ export function getOpenApiSpec(serverOrigin = "") {
         post: {
           tags: ["User"],
           operationId: "submitQuizAnswer",
-          summary: "퀴즈 답안 제출 저장",
+          summary: "퀴즈 답안 제출 저장 및 서버 채점·티어 점수 적립",
           description:
-            "사용자의 퀴즈 선택 결과 및 정답 여부를 Cloudflare D1 데이터베이스(`submissions` 테이블)에 기록합니다. camelCase와 snake_case 필드명을 모두 허용합니다. 비인증(`userKey` 기반) 요청 시 선택 필드 `nickname`을 전달하면 `user_ranks.display_name`이 비어 있을 때만 폴백 표시 이름으로 저장합니다(기존 표시명 및 등록된 `user_profiles.nickname`은 덮어쓰지 않음).",
+            "사용자의 퀴즈 선택 결과를 서버에서 실제 문항 정답과 대조해 채점한 뒤 Cloudflare D1 `submissions` 테이블에 기록합니다(클라이언트 전달 `isCorrect`는 무시). `mode`(`normal` | `retry` | `review`) 또는 `isRetry`/`isReview`를 지원하며, 이미 푼 문항을 재제출(초기화 후 재풀이 포함)하면 백엔드에서 자동으로 다시풀기(`0점`)로 판정해 점수 어뷰징을 차단합니다. 복습(`review`)은 이전 풀이 이력이 있는 문항을 맞혔을 때만 1/10 점수(`2점`, KST 문항당 1일 1회·일일 최대 20회)가 적립됩니다. 비인증(`userKey` 기반) 요청 시 선택 필드 `nickname`을 전달하면 `user_ranks.display_name`이 비어 있을 때만 폴백 표시 이름으로 저장합니다.",
           requestBody: {
             required: true,
             description:
-              "camelCase(`userKey`, `questionId`, `selectedOption`, `isCorrect`, `nickname`) 또는 snake_case(`user_key`, `question_id`, `selected_option`, `is_correct`) 중 한 가지 형식으로 전달할 수 있습니다.",
+              "camelCase(`userKey`, `questionId`, `selectedOption`, `selectedIndex`, `mode`, `isRetry`, `isReview`, `nickname`) 또는 snake_case(`user_key`, `question_id`, `selected_option`, `selected_index`, `solve_mode`, `is_retry`, `is_review`) 형식을 지원합니다.",
             content: {
               "application/json": {
                 schema: { $ref: "#/components/schemas/SubmitRequest" },
@@ -1851,19 +1873,30 @@ export function getOpenApiSpec(serverOrigin = "") {
                     summary: "웹 클라이언트 제출 예시",
                     value: {
                       userKey: "web-user-1024",
-                      questionId: "q-001",
-                      selectedOption: "2",
-                      isCorrect: true,
+                      questionId: "q_1",
+                      selectedIndex: 0,
+                      selectedOption: "선순위 임차인",
+                      mode: "normal",
+                      source: "web",
+                    },
+                  },
+                  reviewClient: {
+                    summary: "복습 제출 예시 (정답 시 2점 적립)",
+                    value: {
+                      userKey: "web-user-1024",
+                      questionId: "q_1",
+                      selectedIndex: 0,
+                      mode: "review",
                       source: "web",
                     },
                   },
                   androidSnakeCase: {
-                    summary: "안드로이드(snake_case) 제출 예시",
+                    summary: "안드로이드(snake_case) 다시풀기 예시 (0점)",
                     value: {
                       user_key: "android-device-abc",
-                      question_id: "q-005",
+                      question_id: "q_5",
                       selected_option: "1",
-                      is_correct: 0,
+                      mode: "retry",
                       source: "android",
                     },
                   },
@@ -1873,13 +1906,19 @@ export function getOpenApiSpec(serverOrigin = "") {
           },
           responses: {
             200: {
-              description: "제출 저장 성공",
+              description: "제출 저장 및 서버 채점 성공",
               content: {
                 "application/json": {
                   schema: { $ref: "#/components/schemas/SubmitSuccessResponse" },
                   example: {
                     ok: true,
                     id: 1,
+                    userKey: "web-user-1024",
+                    questionId: "q_1",
+                    selectedIndex: 0,
+                    correctIndex: 0,
+                    isCorrect: true,
+                    solveMode: "normal",
                   },
                 },
               },
@@ -1918,7 +1957,7 @@ export function getOpenApiSpec(serverOrigin = "") {
           operationId: "gradeQuizSet",
           summary: "퀴즈 세트 일괄 채점 및 답안 저장",
           description:
-            "프론트엔드에서 퀴즈 세트를 제출할 때 한 번에 호출하는 일괄 채점 API입니다. 선택 인증(`Authorization: Bearer <Supabase JWT>` — 익명 JWT 포함 — 또는 비로그인 시 `userKey`)을 지원하며, D1 `questions` 테이블의 실제 정답(`answer`)과 대조해 서버에서 채점 결과를 반환하고 `submissions` 테이블에 각 문항 기록을 한 번에 저장합니다. 비인증 폴백 상황에서는 선택 필드 `nickname`을 함께 전달할 수 있으며, `user_ranks.display_name`이 비어 있을 때만 저장합니다(기존 표시명·등록 닉네임 덮어쓰기 방지).",
+            "프론트엔드에서 퀴즈 세트를 제출할 때 한 번에 호출하는 일괄 채점 API입니다. 선택 인증(`Authorization: Bearer <Supabase JWT>` — 익명 JWT 포함 — 또는 비로그인 시 `userKey`)을 지원하며, 실제 정답(`answer`)과 대조해 서버에서 채점 결과를 반환하고 `submissions` 테이블에 각 문항 기록을 한 번에 저장합니다. `mode`(`normal` | `retry` | `review`) 또는 `isRetry`/`isReview`를 지원하며, 이미 푼 문항 재제출(초기화 후 재풀이 포함)·요청 내 중복 문항은 다시풀기(`0점`)로 처리됩니다. 복습(`review`)은 기존 풀이 문항 정답 시에만 `2점`(정상 점수의 1/10, 문항당 KST 1일 1회·일일 최대 20회)을 부여합니다.",
           requestBody: {
             required: true,
             content: {
@@ -1947,6 +1986,23 @@ export function getOpenApiSpec(serverOrigin = "") {
                       description: "카테고리 정보 (선택)",
                       example: "essential",
                     },
+                    mode: {
+                      type: "string",
+                      enum: ["normal", "retry", "review"],
+                      default: "normal",
+                      description: "풀이 모드 (normal: 일반 첫 풀이, retry: 다시풀기 0점, review: 복습 정답 시 1/10 점수=2점). 별칭: solveMode, attemptMode, isRetry, isReview",
+                      example: "normal",
+                    },
+                    isRetry: {
+                      type: "boolean",
+                      default: false,
+                      description: "다시풀기 여부 (true 시 mode='retry'와 동일하게 0점 처리)",
+                    },
+                    isReview: {
+                      type: "boolean",
+                      default: false,
+                      description: "복습 여부 (true 시 mode='review'와 동일하게 검증된 기존 풀이 문항 정답에만 2점 적립)",
+                    },
                     source: {
                       type: "string",
                       enum: ["web", "android"],
@@ -1972,6 +2028,7 @@ export function getOpenApiSpec(serverOrigin = "") {
                   userKey: "web-user-1024",
                   day: 1,
                   category: "essential",
+                  mode: "normal",
                   source: "web",
                   answers: [
                     { questionId: "q_1", selectedIndex: 0, selectedOption: "선택한 보기 텍스트" },
@@ -1988,6 +2045,7 @@ export function getOpenApiSpec(serverOrigin = "") {
                   example: {
                     ok: true,
                     userKey: "web-user-1024",
+                    solveMode: "normal",
                     total: 5,
                     answeredCount: 5,
                     correctCount: 4,
@@ -2638,6 +2696,10 @@ export function getOpenApiSpec(serverOrigin = "") {
                       dailyGoalCount: 5,
                       correctPoints: 20,
                       wrongPoints: 5,
+                      reviewCorrectPoints: 2,
+                      reviewWrongPoints: 0,
+                      retryPoints: 0,
+                      maxDailyReviewRewardCount: 20,
                       dailyGoalBonus: 30,
                       streakBonusPerDay: 10,
                       maxStreakBonus: 100,
@@ -2704,6 +2766,9 @@ export function getOpenApiSpec(serverOrigin = "") {
                         goalCompleted: true,
                         basePoints: 85,
                         bonusPoints: 70,
+                        reviewCount: 2,
+                        reviewPoints: 4,
+                        maxDailyReviewRewardCount: 20,
                       },
                     },
                   },
@@ -5525,6 +5590,91 @@ export function getOpenApiSpec(serverOrigin = "") {
           },
         },
       },
+      "/api/admin/users/anonymous-cleanup-config": {
+        get: {
+          tags: ["Admin"],
+          operationId: "adminGetAnonymousCleanupConfig",
+          summary: "[관리자] 미이용 익명 사용자 자동 정리 배치 설정 조회",
+          description:
+            "최근 이용시간 1주일(기본 7일) 이상 경과한 익명 사용자 정리 배치의 환경변수(`IS_ANONYMOUS_CLEANUP_ENABLED`), DB 스케줄 설정(`enabled`, `intervalMinutes`, `inactiveDays`, `batchSize`), 최근 실행 상태 및 삭제 건수를 조회합니다. (`GET /api/admin/anonymous-cleanup/config` 별칭 동일 지원)",
+          parameters: [
+            {
+              name: "fresh",
+              in: "query",
+              required: false,
+              schema: { type: "boolean", default: false },
+            },
+          ],
+          responses: {
+            200: { description: "조회 성공" },
+            401: { description: "관리자 인증 실패" },
+          },
+        },
+        put: {
+          tags: ["Admin"],
+          operationId: "adminUpdateAnonymousCleanupConfig",
+          summary: "[관리자] 미이용 익명 사용자 자동 정리 배치 설정 변경",
+          description:
+            "익명 사용자 정리 배치의 DB 스케줄(`enabled`, `intervalMinutes`/`intervalHours`, `inactiveDays`, `batchSize`)을 변경합니다. 실제 Cron 자동 실행은 환경변수 `IS_ANONYMOUS_CLEANUP_ENABLED='true'` 및 DB `enabled=true`가 모두 충족될 때만 수행됩니다. `runImmediately: true` 전달 시 저장 직후 1회 즉시 실행합니다. (`PATCH`, `POST` 및 `/api/admin/anonymous-cleanup/config` 별칭 동일 지원)",
+          requestBody: {
+            required: true,
+            content: {
+              "application/json": {
+                schema: {
+                  type: "object",
+                  properties: {
+                    enabled: { type: "boolean", default: true },
+                    intervalMinutes: { type: "integer", minimum: 5, maximum: 10080, default: 1440 },
+                    intervalHours: { type: "integer", minimum: 1, maximum: 168, default: 24 },
+                    inactiveDays: { type: "integer", minimum: 1, maximum: 365, default: 7 },
+                    batchSize: { type: "integer", minimum: 1, maximum: 200, default: 20 },
+                    runImmediately: { type: "boolean", default: false },
+                    dryRun: { type: "boolean", default: false },
+                  },
+                },
+              },
+            },
+          },
+          responses: {
+            200: { description: "설정 저장 성공" },
+            400: { description: "유효하지 않은 설정 값" },
+            401: { description: "관리자 인증 실패" },
+            503: { description: "SUPABASE_SERVICE_ROLE_KEY 미설정(runImmediately 시)" },
+          },
+        },
+      },
+      "/api/admin/users/anonymous-cleanup/run-now": {
+        post: {
+          tags: ["Admin"],
+          operationId: "adminRunAnonymousCleanupNow",
+          summary: "[관리자] 미이용 익명 사용자 정리 즉시 수동 실행 (dryRun 지원)",
+          description:
+            "환경변수 `IS_ANONYMOUS_CLEANUP_ENABLED`가 `false`인 상태에서도 관리자가 직접 호출해 Supabase Auth의 최근 이용시간이 `inactiveDays`(기본 7일) 이상 경과한 익명 계정을 조회(D1 최근 활동 이력도 교차 확인)한 뒤 Supabase Auth 계정과 해당 계정의 D1 데이터를 일괄 제거합니다. `dryRun: true` 전달 시 실제 삭제 없이 정리 대상만 사전 확인합니다. (`/api/admin/anonymous-cleanup/run-now`, `/api/admin/users/cleanup-anonymous` 별칭 동일 지원)",
+          requestBody: {
+            required: false,
+            content: {
+              "application/json": {
+                schema: {
+                  type: "object",
+                  properties: {
+                    inactiveDays: { type: "integer", minimum: 1, maximum: 365, default: 7 },
+                    batchSize: { type: "integer", minimum: 1, maximum: 200, default: 20 },
+                    maxPages: { type: "integer", minimum: 1, maximum: 50, default: 10 },
+                    dryRun: { type: "boolean", default: false },
+                  },
+                },
+              },
+            },
+          },
+          responses: {
+            200: { description: "정리 실행 또는 dryRun 조회 성공" },
+            400: { description: "잘못된 요청 파라미터" },
+            401: { description: "관리자 인증 실패" },
+            502: { description: "Supabase Admin API 조회 실패" },
+            503: { description: "SUPABASE_SERVICE_ROLE_KEY 미설정" },
+          },
+        },
+      },
       "/api/admin/users/{userKey}/ad-mode": {
         get: {
           tags: ["Admin"],
@@ -6401,18 +6551,18 @@ export function getOpenApiSpec(serverOrigin = "") {
         },
         SubmitRequest: {
           type: "object",
-          required: ["userKey", "questionId", "selectedOption"],
+          required: ["userKey", "questionId"],
           properties: {
             userKey: {
               type: "string",
-              description: "사용자 고유 식별 키 (별칭: user_key). 공백 제거 후 비어있으면 400 오류 반환",
+              description: "사용자 고유 식별 키 (별칭: user_key). Bearer JWT 전달 시 생략 가능",
               example: "web-user-1024",
               "x-aliases": ["user_key"],
             },
             questionId: {
               type: "string",
-              description: "퀴즈 문항 ID (별칭: question_id). 공백 제거 후 비어있으면 400 오류 반환",
-              example: "q-001",
+              description: "퀴즈 문항 ID (별칭: question_id). 공백 제거 후 비어있으면 400, 없는 문항이면 404 반환",
+              example: "q_1",
               "x-aliases": ["question_id"],
             },
             day: {
@@ -6423,19 +6573,47 @@ export function getOpenApiSpec(serverOrigin = "") {
               example: 344,
               "x-aliases": ["quizDay", "quiz_day"],
             },
+            selectedIndex: {
+              type: "integer",
+              minimum: 0,
+              description: "사용자가 선택한 보기 인덱스 (별칭: selected_index). selectedOption 또는 selectedIndex 중 하나 이상 필수",
+              example: 0,
+              "x-aliases": ["selected_index"],
+            },
             selectedOption: {
               type: "string",
-              description: "사용자가 선택한 보기 값 (별칭: selected_option). 공백 제거 후 비어있으면 400 오류 반환",
+              description: "사용자가 선택한 보기 값 (별칭: selected_option). selectedIndex 미전달 시 보기 텍스트/번호로 서버가 채점",
               example: "2",
               "x-aliases": ["selected_option"],
             },
             isCorrect: {
               type: ["boolean", "integer", "string"],
-              default: false,
+              deprecated: true,
               description:
-                "정답 여부 (별칭: is_correct). true, 1, '1', 'true' 는 1(정답), 그 외는 0(오답)으로 저장",
+                "(하위 호환용, 서버에서 무시됨) 점수 조작 방지를 위해 실제 정답 여부는 서버가 문항 정답과 대조해 계산합니다.",
               example: true,
               "x-aliases": ["is_correct"],
+            },
+            mode: {
+              type: "string",
+              enum: ["normal", "retry", "review"],
+              default: "normal",
+              description:
+                "풀이 모드 (별칭: solveMode, solve_mode, attemptMode). 이미 푼 문항은 normal로 요청해도 서버가 retry(0점)로 판정",
+              example: "normal",
+              "x-aliases": ["solveMode", "solve_mode", "attemptMode"],
+            },
+            isRetry: {
+              type: "boolean",
+              default: false,
+              description: "다시풀기 여부 (별칭: is_retry). true 시 티어 점수 0점 처리",
+              "x-aliases": ["is_retry"],
+            },
+            isReview: {
+              type: "boolean",
+              default: false,
+              description: "복습 여부 (별칭: is_review). true 시 기존 풀이 문항 정답에만 2점(1/10) 부여",
+              "x-aliases": ["is_review"],
             },
             source: {
               type: "string",
@@ -6465,6 +6643,37 @@ export function getOpenApiSpec(serverOrigin = "") {
               type: ["integer", "null"],
               description: "D1 submissions 테이블에 생성된 row ID",
               example: 1,
+            },
+            userKey: {
+              type: "string",
+              description: "사용자 키",
+              example: "web-user-1024",
+            },
+            questionId: {
+              type: "string",
+              description: "정규화된 문항 ID",
+              example: "q_1",
+            },
+            selectedIndex: {
+              type: ["integer", "null"],
+              description: "서버에서 해석한 선택 보기 인덱스",
+              example: 0,
+            },
+            correctIndex: {
+              type: "integer",
+              description: "서버 채점 기준 정답 인덱스",
+              example: 0,
+            },
+            isCorrect: {
+              type: "boolean",
+              description: "서버에서 실제 문항 정답과 대조해 계산한 정답 여부",
+              example: true,
+            },
+            solveMode: {
+              type: "string",
+              enum: ["normal", "retry", "review"],
+              description: "요청 처리 모드",
+              example: "normal",
             },
           },
         },

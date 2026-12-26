@@ -97,6 +97,7 @@ const env = {
   DB: dbMock,
   SUPABASE_URL: process.env.SUPABASE_URL || localEnv.SUPABASE_URL || "https://glbthfxfitadxwimmdat.supabase.co",
   SUPABASE_PUBLISHABLE_KEY: process.env.SUPABASE_PUBLISHABLE_KEY || localEnv.SUPABASE_PUBLISHABLE_KEY || "sb_publishable_ZCnepEI6erhNsr9_flD1HA_F1zP1ULD",
+  SUPABASE_SERVICE_ROLE_KEY: process.env.SUPABASE_SERVICE_ROLE_KEY || localEnv.SUPABASE_SERVICE_ROLE_KEY || "",
   ADMIN_USER_IDS: process.env.ADMIN_USER_IDS || localEnv.ADMIN_USER_IDS || "ee449ea3-1621-440e-b9df-05f8a213ef02",
   ADMIN_TOKEN: process.env.ADMIN_TOKEN || localEnv.ADMIN_TOKEN || "admin-dev-secret",
   GEMINI_API_KEY: process.env.GEMINI_API_KEY || localEnv.GEMINI_API_KEY || "",
@@ -108,6 +109,7 @@ const env = {
   FRONTEND_APP_URL: process.env.FRONTEND_APP_URL || localEnv.FRONTEND_APP_URL || "https://auction-quiz.unbone80.workers.dev",
   FCM_REMINDER_KST_HOUR: process.env.FCM_REMINDER_KST_HOUR || localEnv.FCM_REMINDER_KST_HOUR || "19",
   IS_START_SYNC_TO_KV: process.env.IS_START_SYNC_TO_KV || localEnv.IS_START_SYNC_TO_KV || "false",
+  IS_ANONYMOUS_CLEANUP_ENABLED: process.env.IS_ANONYMOUS_CLEANUP_ENABLED || localEnv.IS_ANONYMOUS_CLEANUP_ENABLED || "false",
 };
 
 app.use(async (req, res) => {

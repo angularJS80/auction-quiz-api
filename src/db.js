@@ -185,6 +185,24 @@ CREATE TABLE IF NOT EXISTS glossary_auto_config (
   updated_at TEXT NOT NULL DEFAULT (datetime('now'))
 )`;
 
+export const ANONYMOUS_CLEANUP_AUTO_CONFIG_TABLE_SQL = `
+CREATE TABLE IF NOT EXISTS anonymous_cleanup_auto_config (
+  id INTEGER PRIMARY KEY CHECK (id = 1),
+  enabled INTEGER NOT NULL DEFAULT 1,
+  interval_hours INTEGER NOT NULL DEFAULT 24,
+  interval_minutes INTEGER NOT NULL DEFAULT 1440,
+  inactive_days INTEGER NOT NULL DEFAULT 7,
+  batch_size INTEGER NOT NULL DEFAULT 20,
+  last_run_at TEXT,
+  next_run_at TEXT,
+  last_status TEXT NOT NULL DEFAULT 'idle',
+  last_scanned_count INTEGER NOT NULL DEFAULT 0,
+  last_deleted_count INTEGER NOT NULL DEFAULT 0,
+  last_error TEXT,
+  updated_by TEXT,
+  updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+)`;
+
 export const FAVORITES_TABLE_SQL = `
 CREATE TABLE IF NOT EXISTS favorites (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -242,9 +260,24 @@ CREATE TABLE IF NOT EXISTS user_daily_progress (
   bonus_points INTEGER NOT NULL DEFAULT 0,
   comment_count INTEGER NOT NULL DEFAULT 0,
   comment_points INTEGER NOT NULL DEFAULT 0,
+  review_answered_count INTEGER NOT NULL DEFAULT 0,
+  review_points INTEGER NOT NULL DEFAULT 0,
   daily_goal_completed INTEGER NOT NULL DEFAULT 0,
   updated_at TEXT NOT NULL DEFAULT (datetime('now')),
   PRIMARY KEY (user_key, activity_date)
+)`;
+
+export const USER_QUESTION_POINT_LOGS_TABLE_SQL = `
+CREATE TABLE IF NOT EXISTS user_question_point_logs (
+  user_key TEXT NOT NULL,
+  question_id TEXT NOT NULL,
+  initial_awarded_at TEXT NOT NULL DEFAULT (datetime('now')),
+  initial_is_correct INTEGER NOT NULL DEFAULT 0,
+  initial_points INTEGER NOT NULL DEFAULT 0,
+  last_review_reward_date TEXT,
+  review_reward_count INTEGER NOT NULL DEFAULT 0,
+  total_review_points INTEGER NOT NULL DEFAULT 0,
+  PRIMARY KEY (user_key, question_id)
 )`;
 
 export const USER_PROFILES_TABLE_SQL = `
@@ -873,8 +906,39 @@ async function migrateUserDailyProgressColumnsIfNeeded(db) {
       db.prepare("ALTER TABLE user_daily_progress ADD COLUMN comment_points INTEGER NOT NULL DEFAULT 0")
     );
   }
+  if (!existingCols.has("review_answered_count")) {
+    migrations.push(
+      db.prepare("ALTER TABLE user_daily_progress ADD COLUMN review_answered_count INTEGER NOT NULL DEFAULT 0")
+    );
+  }
+  if (!existingCols.has("review_points")) {
+    migrations.push(
+      db.prepare("ALTER TABLE user_daily_progress ADD COLUMN review_points INTEGER NOT NULL DEFAULT 0")
+    );
+  }
   if (migrations.length > 0) {
     await db.batch(migrations);
+  }
+}
+
+async function migrateUserQuestionPointLogsIfNeeded(db) {
+  const tableCheck = await db
+    .prepare(
+      "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'user_question_point_logs' LIMIT 1"
+    )
+    .first();
+  if (!tableCheck) {
+    await db.prepare(USER_QUESTION_POINT_LOGS_TABLE_SQL).run();
+    await db
+      .prepare(
+        `INSERT OR IGNORE INTO user_question_point_logs (
+           user_key, question_id, initial_awarded_at, initial_is_correct, initial_points
+         )
+         SELECT user_key, question_id, MIN(created_at), MAX(is_correct), 0
+         FROM submissions
+         GROUP BY user_key, question_id`
+      )
+      .run();
   }
 }
 
@@ -1048,6 +1112,7 @@ export async function ensureQuestionsSchema(db, options = {}) {
         db.prepare(AI_AUTO_CONFIG_TABLE_SQL),
         db.prepare(STUDY_INFO_AUTO_CONFIG_TABLE_SQL),
         db.prepare(GLOSSARY_AUTO_CONFIG_TABLE_SQL),
+        db.prepare(ANONYMOUS_CLEANUP_AUTO_CONFIG_TABLE_SQL),
         db.prepare(FAVORITES_TABLE_SQL),
         db.prepare(FAVORITES_USER_INDEX_SQL),
         db.prepare(FAVORITES_QUESTION_INDEX_SQL),
@@ -1072,6 +1137,7 @@ export async function ensureQuestionsSchema(db, options = {}) {
         db.prepare(APP_VERSIONS_CURRENT_INDEX_SQL),
         db.prepare(APP_VERSIONS_CREATED_INDEX_SQL),
       ]);
+      await migrateUserQuestionPointLogsIfNeeded(db);
       await migrateQuestionsColumnsIfNeeded(db);
       await migrateGlossaryColumnsIfNeeded(db);
       await migrateSubmissionsColumnsIfNeeded(db);
@@ -3075,6 +3141,221 @@ export async function recordGlossaryAutoRunResultInDb(db, result) {
   return getGlossaryAutoConfigFromDb(db);
 }
 
+function formatAnonymousCleanupAutoConfigRow(row) {
+  const intervalMinutes = Math.max(
+    5,
+    Number(row?.interval_minutes ?? Number(row?.interval_hours ?? 24) * 60)
+  );
+  const inactiveDays = Math.min(365, Math.max(1, Number(row?.inactive_days ?? 7)));
+  const batchSize = Math.min(200, Math.max(1, Number(row?.batch_size ?? 20)));
+  return {
+    enabled: row?.enabled === undefined ? true : Boolean(row?.enabled),
+    intervalMinutes,
+    intervalHours: Math.max(1, Math.round(intervalMinutes / 60)),
+    inactiveDays,
+    batchSize,
+    lastRunAt: row?.last_run_at || null,
+    nextRunAt: row?.next_run_at || null,
+    lastStatus: row?.last_status || "idle",
+    lastScannedCount: Number(row?.last_scanned_count ?? 0),
+    lastDeletedCount: Number(row?.last_deleted_count ?? 0),
+    lastError: row?.last_error || null,
+    updatedBy: row?.updated_by || null,
+    updatedAt: row?.updated_at || null,
+  };
+}
+
+export async function getAnonymousCleanupAutoConfigFromDb(db) {
+  await ensureQuestionsSchema(db);
+  const selectSql = `SELECT id, enabled, interval_hours, interval_minutes, inactive_days, batch_size,
+              last_run_at, next_run_at, last_status, last_scanned_count, last_deleted_count, last_error,
+              updated_by, updated_at
+       FROM anonymous_cleanup_auto_config WHERE id = 1`;
+  let row = await db.prepare(selectSql).first();
+  if (!row) {
+    await db
+      .prepare("INSERT OR IGNORE INTO anonymous_cleanup_auto_config (id) VALUES (1)")
+      .run();
+    row = await db.prepare(selectSql).first();
+  }
+  return formatAnonymousCleanupAutoConfigRow(row);
+}
+
+export async function updateAnonymousCleanupAutoConfigInDb(db, patch, updatedBy = "admin") {
+  const current = await getAnonymousCleanupAutoConfigFromDb(db);
+
+  let nextEnabled = current.enabled;
+  if (patch.enabled !== undefined) {
+    if (typeof patch.enabled === "boolean") {
+      nextEnabled = patch.enabled;
+    } else if (patch.enabled === 1 || patch.enabled === "1" || patch.enabled === "true") {
+      nextEnabled = true;
+    } else if (patch.enabled === 0 || patch.enabled === "0" || patch.enabled === "false") {
+      nextEnabled = false;
+    } else {
+      const err = new Error("enabled 값은 boolean(true 또는 false)이어야 합니다.");
+      err.status = 400;
+      throw err;
+    }
+  }
+
+  let nextIntervalMinutes = current.intervalMinutes;
+  if (patch.intervalMinutes !== undefined) {
+    const parsed = Number(patch.intervalMinutes);
+    if (!Number.isInteger(parsed) || parsed < 5 || parsed > 10080) {
+      const err = new Error("intervalMinutes는 5 이상 10080 이하의 정수(분 단위)여야 합니다.");
+      err.status = 400;
+      throw err;
+    }
+    nextIntervalMinutes = parsed;
+  } else if (patch.intervalHours !== undefined) {
+    const parsed = Number(patch.intervalHours);
+    if (!Number.isInteger(parsed) || parsed < 1 || parsed > 168) {
+      const err = new Error("intervalHours는 1 이상 168 이하의 정수여야 합니다.");
+      err.status = 400;
+      throw err;
+    }
+    nextIntervalMinutes = parsed * 60;
+  }
+  const nextIntervalHours = Math.max(1, Math.round(nextIntervalMinutes / 60));
+
+  let nextInactiveDays = current.inactiveDays;
+  if (patch.inactiveDays !== undefined || patch.inactive_days !== undefined) {
+    const parsedDays = Number(patch.inactiveDays ?? patch.inactive_days);
+    if (!Number.isInteger(parsedDays) || parsedDays < 1 || parsedDays > 365) {
+      const err = new Error("inactiveDays는 1 이상 365 이하의 정수(일 단위)여야 합니다.");
+      err.status = 400;
+      throw err;
+    }
+    nextInactiveDays = parsedDays;
+  }
+
+  let nextBatchSize = current.batchSize;
+  const rawBatch =
+    patch.batchSize !== undefined
+      ? patch.batchSize
+      : patch.batch_size !== undefined
+        ? patch.batch_size
+        : undefined;
+  if (rawBatch !== undefined) {
+    const parsedBatch = Number(rawBatch);
+    if (!Number.isInteger(parsedBatch) || parsedBatch < 1 || parsedBatch > 200) {
+      const err = new Error("batchSize는 1 이상 200 이하의 정수여야 합니다.");
+      err.status = 400;
+      throw err;
+    }
+    nextBatchSize = parsedBatch;
+  }
+
+  const nowMs = Date.now();
+  const intervalMs = nextIntervalMinutes * 60 * 1000;
+  const intervalChanged =
+    (patch.intervalMinutes !== undefined && nextIntervalMinutes !== current.intervalMinutes) ||
+    (patch.intervalHours !== undefined && nextIntervalMinutes !== current.intervalMinutes);
+  const baseMs = current.lastRunAt ? Date.parse(current.lastRunAt) : nowMs;
+  const expectedTargetMs = (Number.isFinite(baseMs) ? baseMs : nowMs) + intervalMs;
+  const currentNextMs = current.nextRunAt ? Date.parse(current.nextRunAt) : NaN;
+  const isStaleNextRun =
+    Number.isFinite(currentNextMs) && currentNextMs > expectedTargetMs + 60 * 1000;
+
+  let nextRunAt = current.nextRunAt;
+  if (!nextEnabled) {
+    nextRunAt = null;
+  } else if (!current.enabled || !current.nextRunAt) {
+    nextRunAt = new Date(nowMs + intervalMs).toISOString();
+  } else if (intervalChanged || isStaleNextRun) {
+    nextRunAt = new Date(Math.max(expectedTargetMs, nowMs)).toISOString();
+  }
+
+  await db
+    .prepare(
+      `UPDATE anonymous_cleanup_auto_config
+       SET enabled = ?1,
+           interval_hours = ?2,
+           interval_minutes = ?3,
+           inactive_days = ?4,
+           batch_size = ?5,
+           next_run_at = ?6,
+           updated_by = ?7,
+           updated_at = datetime('now')
+       WHERE id = 1`
+    )
+    .bind(
+      nextEnabled ? 1 : 0,
+      nextIntervalHours,
+      nextIntervalMinutes,
+      nextInactiveDays,
+      nextBatchSize,
+      nextRunAt,
+      String(updatedBy || "admin")
+    )
+    .run();
+
+  return getAnonymousCleanupAutoConfigFromDb(db);
+}
+
+export async function tryAcquireAnonymousCleanupAutoRunLock(db) {
+  const current = await getAnonymousCleanupAutoConfigFromDb(db);
+  if (current.lastStatus === "running" && current.updatedAt) {
+    const updatedMs = Date.parse(
+      current.updatedAt.endsWith("Z") ? current.updatedAt : `${current.updatedAt.replace(" ", "T")}Z`
+    );
+    if (Number.isFinite(updatedMs) && Date.now() - updatedMs < 10 * 60 * 1000) {
+      return { acquired: false, config: current };
+    }
+  }
+
+  await db
+    .prepare(
+      `UPDATE anonymous_cleanup_auto_config
+       SET last_status = 'running', updated_at = datetime('now')
+       WHERE id = 1`
+    )
+    .run();
+
+  return { acquired: true, config: current };
+}
+
+export async function recordAnonymousCleanupAutoRunResultInDb(db, result) {
+  await ensureQuestionsSchema(db);
+  await db
+    .prepare("INSERT OR IGNORE INTO anonymous_cleanup_auto_config (id) VALUES (1)")
+    .run();
+
+  const {
+    lastRunAt,
+    nextRunAt,
+    lastStatus,
+    lastScannedCount = 0,
+    lastDeletedCount = 0,
+    lastError = null,
+  } = result;
+
+  await db
+    .prepare(
+      `UPDATE anonymous_cleanup_auto_config
+       SET last_run_at = ?1,
+           next_run_at = ?2,
+           last_status = ?3,
+           last_scanned_count = ?4,
+           last_deleted_count = ?5,
+           last_error = ?6,
+           updated_at = datetime('now')
+       WHERE id = 1`
+    )
+    .bind(
+      lastRunAt,
+      nextRunAt,
+      lastStatus,
+      Number(lastScannedCount) || 0,
+      Number(lastDeletedCount) || 0,
+      lastError ? String(lastError) : null
+    )
+    .run();
+
+  return getAnonymousCleanupAutoConfigFromDb(db);
+}
+
 function formatFcmReminderConfigRow(row) {
   const reminderHour = Number.isFinite(Number(row?.reminder_hour))
     ? Math.min(23, Math.max(0, Number(row.reminder_hour)))
@@ -3769,6 +4050,7 @@ export async function gradeQuizSetInDb(
 
   const results = [];
   const insertStatements = [];
+  const answeredItems = [];
   let answeredCount = 0;
   let correctCount = 0;
 
@@ -3813,6 +4095,10 @@ export async function gradeQuizSetInDb(
       if (isCorrect) {
         correctCount += 1;
       }
+      answeredItems.push({
+        questionId: targetQuestion.id,
+        isCorrect,
+      });
       const optionValueForDb =
         rawSelectedOption || String(options[selectedIndex] ?? selectedIndex);
 
@@ -3858,6 +4144,166 @@ export async function gradeQuizSetInDb(
     wrongCount,
     scoreRate,
     results,
+    answeredItems,
+  };
+}
+
+export async function submitSingleQuizAnswerInDb(
+  db,
+  {
+    userKey,
+    questionId,
+    selectedOption = "",
+    selectedIndex = null,
+    source = "android",
+    quizDay = null,
+    preloadedQuestions = null,
+  }
+) {
+  await ensureQuestionsSchema(db);
+
+  const trimmedUser = String(userKey ?? "").trim();
+  const rawQuestionId = String(questionId ?? "").trim();
+  const rawSelectedOption = String(selectedOption ?? "").trim();
+  const hasSelectedIndex =
+    selectedIndex !== undefined && selectedIndex !== null && String(selectedIndex).trim() !== "";
+  if (!trimmedUser || !rawQuestionId || (!rawSelectedOption && !hasSelectedIndex)) {
+    const err = new Error("userKey(또는 로그인 토큰), questionId, selectedOption 값이 필요합니다.");
+    err.status = 400;
+    throw err;
+  }
+
+  const parsedQuizDay = Number(quizDay);
+  const normalizedQuizDay =
+    quizDay !== null &&
+    quizDay !== undefined &&
+    String(quizDay).trim() !== "" &&
+    Number.isInteger(parsedQuizDay) &&
+    parsedQuizDay >= 1 &&
+    parsedQuizDay <= 365
+      ? parsedQuizDay
+      : null;
+
+  const byId = new Map();
+  const byNo = new Map();
+  if (Array.isArray(preloadedQuestions)) {
+    for (const row of preloadedQuestions) {
+      const qObj = mapQuestionRowForGrading(row);
+      if (!qObj) continue;
+      byId.set(qObj.id, qObj);
+      if (Number.isInteger(qObj.no)) {
+        byNo.set(qObj.no, qObj);
+      }
+    }
+  }
+
+  let targetQuestion = resolveQuestionForSubmission(rawQuestionId, byId, byNo);
+  if (!targetQuestion) {
+    const candidateIds = new Set([rawQuestionId]);
+    let candidateNo = null;
+    const qMatch = rawQuestionId.match(/^q[-_]?0*(\d+)$/i);
+    if (qMatch) {
+      const num = Number(qMatch[1]);
+      candidateIds.add(`q_${num}`);
+      if (Number.isInteger(num)) candidateNo = num;
+    } else {
+      const numMatch = rawQuestionId.match(/^0*(\d+)$/);
+      if (numMatch) {
+        const num = Number(numMatch[1]);
+        if (Number.isInteger(num)) candidateNo = num;
+      }
+    }
+
+    const idList = Array.from(candidateIds);
+    const placeholders = idList.map((_, idx) => `?${idx + 1}`).join(", ");
+    const byIdRes = await db
+      .prepare(
+        `SELECT id, no, category, options, answer
+         FROM questions
+         WHERE id IN (${placeholders})
+         LIMIT 5`
+      )
+      .bind(...idList)
+      .all();
+    for (const row of byIdRes?.results || []) {
+      const qObj = mapQuestionRowForGrading(row);
+      if (!qObj) continue;
+      byId.set(qObj.id, qObj);
+      if (Number.isInteger(qObj.no)) byNo.set(qObj.no, qObj);
+    }
+
+    targetQuestion = resolveQuestionForSubmission(rawQuestionId, byId, byNo);
+    if (!targetQuestion && candidateNo !== null) {
+      const byNoRow = await db
+        .prepare(
+          `SELECT id, no, category, options, answer
+           FROM questions
+           WHERE no = ?1
+           LIMIT 1`
+        )
+        .bind(candidateNo)
+        .first();
+      const qObj = mapQuestionRowForGrading(byNoRow);
+      if (qObj) {
+        byId.set(qObj.id, qObj);
+        if (Number.isInteger(qObj.no)) byNo.set(qObj.no, qObj);
+        targetQuestion = resolveQuestionForSubmission(rawQuestionId, byId, byNo);
+      }
+    }
+  }
+
+  if (!targetQuestion) {
+    const err = new Error(`존재하지 않는 문항입니다: ${rawQuestionId}`);
+    err.status = 404;
+    throw err;
+  }
+
+  const options = targetQuestion.options;
+  const correctIndex = targetQuestion.answer;
+  let resolvedSelectedIndex = null;
+  if (hasSelectedIndex) {
+    const parsedIdx = Number(selectedIndex);
+    if (!Number.isInteger(parsedIdx) || parsedIdx < 0 || parsedIdx >= options.length) {
+      const err = new Error(`유효하지 않은 selectedIndex입니다 (${targetQuestion.id}).`);
+      err.status = 400;
+      throw err;
+    }
+    resolvedSelectedIndex = parsedIdx;
+  } else if (rawSelectedOption) {
+    const resolvedIdx = resolveOptionIndex(options, rawSelectedOption);
+    if (resolvedIdx !== -1) {
+      resolvedSelectedIndex = resolvedIdx;
+    }
+  }
+
+  const isCorrect = resolvedSelectedIndex !== null && resolvedSelectedIndex === correctIndex;
+  const optionValueForDb =
+    rawSelectedOption || String(options[resolvedSelectedIndex] ?? resolvedSelectedIndex);
+  const category = targetQuestion.category === "anyone" ? "anyone" : "essential";
+
+  const insertRes = await db
+    .prepare(
+      `INSERT INTO submissions (user_key, question_id, category, selected_option, is_correct, source, quiz_day)
+       VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)`
+    )
+    .bind(
+      trimmedUser,
+      targetQuestion.id,
+      category,
+      optionValueForDb,
+      isCorrect ? 1 : 0,
+      source === "web" ? "web" : "android",
+      normalizedQuizDay
+    )
+    .run();
+
+  return {
+    submissionId: insertRes.meta?.last_row_id ?? null,
+    questionId: targetQuestion.id,
+    category,
+    selectedIndex: resolvedSelectedIndex,
+    correctIndex,
+    isCorrect,
   };
 }
 
@@ -4487,6 +4933,7 @@ export async function resetUserActivityInDb(db, userKey) {
 
   const results = await db.batch([
     db.prepare("DELETE FROM submissions WHERE user_key = ?1").bind(trimmedUser),
+    db.prepare("DELETE FROM user_question_point_logs WHERE user_key = ?1").bind(trimmedUser),
     db.prepare("DELETE FROM user_ranks WHERE user_key = ?1").bind(trimmedUser),
     db.prepare("DELETE FROM user_daily_progress WHERE user_key = ?1").bind(trimmedUser),
     db.prepare("DELETE FROM favorites WHERE user_key = ?1").bind(trimmedUser),
@@ -4531,6 +4978,7 @@ export async function deleteUserInDb(db, userKey) {
 
   const tables = [
     ["submissions", "DELETE FROM submissions WHERE user_key = ?1"],
+    ["user_question_point_logs", "DELETE FROM user_question_point_logs WHERE user_key = ?1"],
     ["user_ranks", "DELETE FROM user_ranks WHERE user_key = ?1"],
     ["user_daily_progress", "DELETE FROM user_daily_progress WHERE user_key = ?1"],
     ["favorites", "DELETE FROM favorites WHERE user_key = ?1"],
@@ -4564,6 +5012,60 @@ export async function deleteUserInDb(db, userKey) {
     deletedByTable,
     affectedCommentQuestionIds,
   };
+}
+
+function parseSqliteOrIsoTimestampMs(raw) {
+  const str = String(raw ?? "").trim();
+  if (!str) return null;
+  const normalized =
+    /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}/.test(str) && !str.includes("T")
+      ? `${str.replace(" ", "T")}Z`
+      : str;
+  const ms = Date.parse(normalized);
+  return Number.isFinite(ms) ? ms : null;
+}
+
+export async function filterUserKeysWithRecentD1Activity(db, userKeys, cutoffMs) {
+  await ensureQuestionsSchema(db);
+  const uniqueKeys = Array.from(
+    new Set(
+      (Array.isArray(userKeys) ? userKeys : [])
+        .map((k) => String(k ?? "").trim())
+        .filter(Boolean)
+    )
+  );
+  const recentSet = new Set();
+  if (uniqueKeys.length === 0 || !Number.isFinite(cutoffMs)) {
+    return recentSet;
+  }
+
+  const chunkSize = 80;
+  for (let i = 0; i < uniqueKeys.length; i += chunkSize) {
+    const chunk = uniqueKeys.slice(i, i + chunkSize);
+    const placeholders = chunk.map((_, idx) => `?${idx + 1}`).join(", ");
+    const queries = [
+      `SELECT user_key, MAX(created_at) AS last_at FROM submissions WHERE user_key IN (${placeholders}) GROUP BY user_key`,
+      `SELECT user_key, updated_at AS last_at FROM user_ranks WHERE user_key IN (${placeholders})`,
+      `SELECT user_key, updated_at AS last_at FROM user_profiles WHERE user_key IN (${placeholders})`,
+      `SELECT user_key, MAX(created_at) AS last_at FROM favorites WHERE user_key IN (${placeholders}) GROUP BY user_key`,
+    ];
+
+    const batchRes = await db.batch(
+      queries.map((sql) => db.prepare(sql).bind(...chunk))
+    );
+    for (const res of batchRes) {
+      for (const row of res?.results || []) {
+        const uk = String(row?.user_key ?? "").trim();
+        if (!uk || recentSet.has(uk)) continue;
+        const ts = parseSqliteOrIsoTimestampMs(row?.last_at);
+        if (ts !== null && ts > cutoffMs) {
+          recentSet.add(uk);
+        }
+      }
+    }
+  }
+
+  return recentSet;
 }
 
 export function selectQuestionsForRankTier(
@@ -4756,6 +5258,10 @@ export const RANK_RULES = {
   dailyGoalCount: 5,
   correctPoints: 20,
   wrongPoints: 5,
+  reviewCorrectPoints: 2,
+  reviewWrongPoints: 0,
+  retryPoints: 0,
+  maxDailyReviewRewardCount: 20,
   dailyGoalBonus: 30,
   streakBonusPerDay: 10,
   maxStreakBonus: 100,
@@ -5421,6 +5927,8 @@ export async function recordRankActivityInDb(
     userKey,
     answeredCount = 0,
     correctCount = 0,
+    items = null,
+    solveMode = "normal",
     displayName = null,
     fallbackDisplayNameOnlyIfEmpty = false,
     nowMs = Date.now(),
@@ -5428,9 +5936,22 @@ export async function recordRankActivityInDb(
 ) {
   await ensureQuestionsSchema(db);
   const trimmedUser = String(userKey ?? "").trim();
-  const safeAnswered = Math.max(0, Math.trunc(Number(answeredCount) || 0));
-  const safeCorrect = Math.min(safeAnswered, Math.max(0, Math.trunc(Number(correctCount) || 0)));
-  if (!trimmedUser || safeAnswered === 0) {
+  const requestedMode =
+    solveMode === "retry" || solveMode === "review" ? solveMode : "normal";
+  const hasItemList = Array.isArray(items);
+  const safeAnsweredFallback = Math.max(0, Math.trunc(Number(answeredCount) || 0));
+  const safeCorrectFallback = Math.min(
+    safeAnsweredFallback,
+    Math.max(0, Math.trunc(Number(correctCount) || 0))
+  );
+
+  if (!trimmedUser) {
+    return null;
+  }
+  if (hasItemList && items.length === 0) {
+    return null;
+  }
+  if (!hasItemList && safeAnsweredFallback === 0) {
     return null;
   }
 
@@ -5438,7 +5959,60 @@ export async function recordRankActivityInDb(
   const yesterdayStr = getPreviousDateString(todayStr);
   const cleanDisplayName = displayName ? String(displayName).trim().slice(0, 80) : null;
 
-  const [existingRank, existingDaily, existingProfile] = await Promise.all([
+  const uniqueItems = [];
+  const duplicateRequestIds = [];
+  if (hasItemList) {
+    const seenIds = new Set();
+    for (const rawItem of items) {
+      const qId = String(rawItem?.questionId ?? rawItem?.question_id ?? "").trim();
+      if (!qId) continue;
+      if (seenIds.has(qId)) {
+        duplicateRequestIds.push(qId);
+        continue;
+      }
+      seenIds.add(qId);
+      uniqueItems.push({
+        questionId: qId,
+        isCorrect: Boolean(rawItem?.isCorrect),
+      });
+    }
+    if (uniqueItems.length === 0 && duplicateRequestIds.length === 0) {
+      return null;
+    }
+  }
+
+  const fetchPointLogsMap = async () => {
+    const map = new Map();
+    if (!hasItemList || uniqueItems.length === 0) {
+      return map;
+    }
+    const chunkSize = 80;
+    const ids = uniqueItems.map((it) => it.questionId);
+    for (let i = 0; i < ids.length; i += chunkSize) {
+      const chunk = ids.slice(i, i + chunkSize);
+      const placeholders = chunk.map((_, idx) => `?${idx + 2}`).join(", ");
+      const res = await db
+        .prepare(
+          `SELECT question_id, last_review_reward_date
+           FROM user_question_point_logs
+           WHERE user_key = ?1 AND question_id IN (${placeholders})`
+        )
+        .bind(trimmedUser, ...chunk)
+        .all();
+      for (const row of res?.results || []) {
+        const qId = String(row?.question_id ?? "").trim();
+        if (qId) {
+          map.set(qId, {
+            questionId: qId,
+            lastReviewRewardDate: row.last_review_reward_date || null,
+          });
+        }
+      }
+    }
+    return map;
+  };
+
+  const [existingRank, existingDaily, existingProfile, pointLogsMap] = await Promise.all([
     db
       .prepare(
         `SELECT user_key, display_name, total_points, current_streak, longest_streak,
@@ -5449,7 +6023,8 @@ export async function recordRankActivityInDb(
       .first(),
     db
       .prepare(
-        `SELECT answered_count, correct_count, base_points, bonus_points, daily_goal_completed
+        `SELECT answered_count, correct_count, base_points, bonus_points,
+                review_answered_count, review_points, daily_goal_completed
          FROM user_daily_progress WHERE user_key = ?1 AND activity_date = ?2`
       )
       .bind(trimmedUser, todayStr)
@@ -5458,6 +6033,7 @@ export async function recordRankActivityInDb(
       .prepare("SELECT nickname FROM user_profiles WHERE user_key = ?1 LIMIT 1")
       .bind(trimmedUser)
       .first(),
+    fetchPointLogsMap(),
   ]);
   const profileNickname = existingProfile?.nickname ? String(existingProfile.nickname).trim() : null;
 
@@ -5473,15 +6049,148 @@ export async function recordRankActivityInDb(
   const prevDailyCorrect = Number(existingDaily?.correct_count ?? 0);
   const prevDailyBase = Number(existingDaily?.base_points ?? 0);
   const prevDailyBonus = Number(existingDaily?.bonus_points ?? 0);
+  const prevDailyReviewCount = Number(existingDaily?.review_answered_count ?? 0);
+  const prevDailyReviewPoints = Number(existingDaily?.review_points ?? 0);
   const wasGoalCompleted = Boolean(existingDaily?.daily_goal_completed);
 
-  const wrongCount = safeAnswered - safeCorrect;
-  const basePoints =
-    safeCorrect * RANK_RULES.correctPoints + wrongCount * RANK_RULES.wrongPoints;
+  let newSolvedCount = 0;
+  let newCorrectCount = 0;
+  let normalBasePoints = 0;
+  let reviewBasePoints = 0;
+  let retryCount = 0;
+  let reviewRewardedCount = 0;
+  let reviewSkippedCount = 0;
+  let nextDailyReviewCount = prevDailyReviewCount;
+  let nextDailyReviewPoints = prevDailyReviewPoints;
+  const itemResults = [];
+  const logStatements = [];
 
-  const nextDailyAnswered = prevDailyAnswered + safeAnswered;
-  const nextDailyCorrect = prevDailyCorrect + safeCorrect;
-  const nextDailyBase = prevDailyBase + basePoints;
+  if (hasItemList) {
+    for (const item of uniqueItems) {
+      const existingLog = pointLogsMap.get(item.questionId) || null;
+      if (requestedMode === "retry") {
+        retryCount += 1;
+        itemResults.push({
+          questionId: item.questionId,
+          classification: "retry",
+          pointsAwarded: 0,
+          reason: "RETRY_NO_POINTS",
+        });
+      } else if (requestedMode === "review") {
+        if (!existingLog) {
+          reviewSkippedCount += 1;
+          itemResults.push({
+            questionId: item.questionId,
+            classification: "review_ineligible",
+            pointsAwarded: 0,
+            reason: "NOT_PREVIOUSLY_SOLVED",
+          });
+        } else if (!item.isCorrect) {
+          reviewSkippedCount += 1;
+          itemResults.push({
+            questionId: item.questionId,
+            classification: "review",
+            pointsAwarded: 0,
+            reason: "REVIEW_WRONG_ANSWER",
+          });
+        } else if (existingLog.lastReviewRewardDate === todayStr) {
+          reviewSkippedCount += 1;
+          itemResults.push({
+            questionId: item.questionId,
+            classification: "review_capped",
+            pointsAwarded: 0,
+            reason: "REVIEW_DAILY_QUESTION_LIMIT",
+          });
+        } else if (nextDailyReviewCount >= RANK_RULES.maxDailyReviewRewardCount) {
+          reviewSkippedCount += 1;
+          itemResults.push({
+            questionId: item.questionId,
+            classification: "review_capped",
+            pointsAwarded: 0,
+            reason: "REVIEW_DAILY_CAP_REACHED",
+          });
+        } else {
+          const pts = RANK_RULES.reviewCorrectPoints;
+          reviewBasePoints += pts;
+          reviewRewardedCount += 1;
+          nextDailyReviewCount += 1;
+          nextDailyReviewPoints += pts;
+          existingLog.lastReviewRewardDate = todayStr;
+          logStatements.push(
+            db
+              .prepare(
+                `UPDATE user_question_point_logs
+                 SET last_review_reward_date = ?1,
+                     review_reward_count = review_reward_count + 1,
+                     total_review_points = total_review_points + ?2
+                 WHERE user_key = ?3 AND question_id = ?4`
+              )
+              .bind(todayStr, pts, trimmedUser, item.questionId)
+          );
+          itemResults.push({
+            questionId: item.questionId,
+            classification: "review",
+            pointsAwarded: pts,
+            reason: null,
+          });
+        }
+      } else if (existingLog) {
+        retryCount += 1;
+        itemResults.push({
+          questionId: item.questionId,
+          classification: "retry",
+          pointsAwarded: 0,
+          reason: "ALREADY_SOLVED_RETRY",
+        });
+      } else {
+        const pts = item.isCorrect ? RANK_RULES.correctPoints : RANK_RULES.wrongPoints;
+        normalBasePoints += pts;
+        newSolvedCount += 1;
+        if (item.isCorrect) {
+          newCorrectCount += 1;
+        }
+        pointLogsMap.set(item.questionId, {
+          questionId: item.questionId,
+          lastReviewRewardDate: null,
+        });
+        logStatements.push(
+          db
+            .prepare(
+              `INSERT OR IGNORE INTO user_question_point_logs (
+                 user_key, question_id, initial_awarded_at, initial_is_correct, initial_points
+               ) VALUES (?1, ?2, datetime('now'), ?3, ?4)`
+            )
+            .bind(trimmedUser, item.questionId, item.isCorrect ? 1 : 0, pts)
+        );
+        itemResults.push({
+          questionId: item.questionId,
+          classification: "first",
+          pointsAwarded: pts,
+          reason: null,
+        });
+      }
+    }
+
+    for (const dupId of duplicateRequestIds) {
+      retryCount += 1;
+      itemResults.push({
+        questionId: dupId,
+        classification: "retry",
+        pointsAwarded: 0,
+        reason: "DUPLICATE_IN_REQUEST",
+      });
+    }
+  } else if (requestedMode === "normal") {
+    newSolvedCount = safeAnsweredFallback;
+    newCorrectCount = safeCorrectFallback;
+    const wrongCount = newSolvedCount - newCorrectCount;
+    normalBasePoints =
+      newCorrectCount * RANK_RULES.correctPoints + wrongCount * RANK_RULES.wrongPoints;
+  }
+
+  const nextDailyAnswered = prevDailyAnswered + newSolvedCount;
+  const nextDailyCorrect = prevDailyCorrect + newCorrectCount;
+  const nextDailyBase = prevDailyBase + normalBasePoints;
 
   let dailyGoalBonus = 0;
   let streakBonus = 0;
@@ -5490,7 +6199,7 @@ export async function recordRankActivityInDb(
   let nextCurrentStreak = computeEffectiveStreak(prevStoredStreak, prevLastGoalDate, todayStr);
   let nextLastGoalDate = prevLastGoalDate;
 
-  if (!wasGoalCompleted && nextDailyAnswered >= RANK_RULES.dailyGoalCount) {
+  if (newSolvedCount > 0 && !wasGoalCompleted && nextDailyAnswered >= RANK_RULES.dailyGoalCount) {
     dailyGoalJustCompleted = true;
     nextGoalCompleted = true;
     if (prevLastGoalDate === yesterdayStr) {
@@ -5509,12 +6218,12 @@ export async function recordRankActivityInDb(
   }
 
   const bonusPoints = dailyGoalBonus + streakBonus;
-  const totalAwarded = basePoints + bonusPoints;
+  const totalAwarded = normalBasePoints + reviewBasePoints + bonusPoints;
   const nextTotalPoints = prevPoints + totalAwarded;
   const nextLongestStreak = Math.max(prevLongestStreak, nextCurrentStreak);
   const nextDailyBonus = prevDailyBonus + bonusPoints;
-  const nextTotalAnswered = prevTotalAnswered + safeAnswered;
-  const nextTotalCorrect = prevTotalCorrect + safeCorrect;
+  const nextTotalAnswered = prevTotalAnswered + newSolvedCount;
+  const nextTotalCorrect = prevTotalCorrect + newCorrectCount;
   const existingDisplayName = existingRank?.display_name ? String(existingRank.display_name).trim() : null;
   const nextDisplayName =
     profileNickname ||
@@ -5524,67 +6233,91 @@ export async function recordRankActivityInDb(
   const currentTier = resolveRankTier(nextTotalPoints);
   const promoted = currentTier.minPoints > previousTier.minPoints;
 
-  await db.batch([
-    db
-      .prepare(
-        `INSERT INTO user_ranks (
-           user_key, display_name, total_points, current_streak, longest_streak,
-           total_answered, total_correct, last_goal_date, last_active_date, start_day, updated_at
-         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, datetime('now'))
-         ON CONFLICT(user_key) DO UPDATE SET
-           display_name = COALESCE(excluded.display_name, user_ranks.display_name),
-           total_points = excluded.total_points,
-           current_streak = excluded.current_streak,
-           longest_streak = excluded.longest_streak,
-           total_answered = excluded.total_answered,
-           total_correct = excluded.total_correct,
-           last_goal_date = excluded.last_goal_date,
-           last_active_date = excluded.last_active_date,
-           start_day = COALESCE(user_ranks.start_day, excluded.start_day),
-           updated_at = datetime('now')`
-      )
-      .bind(
-        trimmedUser,
-        nextDisplayName,
-        nextTotalPoints,
-        nextCurrentStreak,
-        nextLongestStreak,
-        nextTotalAnswered,
-        nextTotalCorrect,
-        nextLastGoalDate,
-        todayStr,
-        getKstDayOfYear(nowMs)
-      ),
-    db
-      .prepare(
-        `INSERT INTO user_daily_progress (
-           user_key, activity_date, answered_count, correct_count,
-           base_points, bonus_points, daily_goal_completed, updated_at
-         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, datetime('now'))
-         ON CONFLICT(user_key, activity_date) DO UPDATE SET
-           answered_count = excluded.answered_count,
-           correct_count = excluded.correct_count,
-           base_points = excluded.base_points,
-           bonus_points = excluded.bonus_points,
-           daily_goal_completed = excluded.daily_goal_completed,
-           updated_at = datetime('now')`
-      )
-      .bind(
-        trimmedUser,
-        todayStr,
-        nextDailyAnswered,
-        nextDailyCorrect,
-        nextDailyBase,
-        nextDailyBonus,
-        nextGoalCompleted ? 1 : 0
-      ),
-  ]);
+  const hasScoreOrProgressChange =
+    totalAwarded > 0 || newSolvedCount > 0 || reviewRewardedCount > 0 || logStatements.length > 0;
 
-  const savedRow = await db
-    .prepare("SELECT updated_at FROM user_ranks WHERE user_key = ?1")
-    .bind(trimmedUser)
-    .first();
-  const pos = await computeRankPosition(db, nextTotalPoints, savedRow?.updated_at);
+  let pos;
+  if (hasScoreOrProgressChange) {
+    await db.batch([
+      db
+        .prepare(
+          `INSERT INTO user_ranks (
+             user_key, display_name, total_points, current_streak, longest_streak,
+             total_answered, total_correct, last_goal_date, last_active_date, start_day, updated_at
+           ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, datetime('now'))
+           ON CONFLICT(user_key) DO UPDATE SET
+             display_name = COALESCE(excluded.display_name, user_ranks.display_name),
+             total_points = excluded.total_points,
+             current_streak = excluded.current_streak,
+             longest_streak = excluded.longest_streak,
+             total_answered = excluded.total_answered,
+             total_correct = excluded.total_correct,
+             last_goal_date = excluded.last_goal_date,
+             last_active_date = excluded.last_active_date,
+             start_day = COALESCE(user_ranks.start_day, excluded.start_day),
+             updated_at = datetime('now')`
+        )
+        .bind(
+          trimmedUser,
+          nextDisplayName,
+          nextTotalPoints,
+          nextCurrentStreak,
+          nextLongestStreak,
+          nextTotalAnswered,
+          nextTotalCorrect,
+          nextLastGoalDate,
+          todayStr,
+          getKstDayOfYear(nowMs)
+        ),
+      db
+        .prepare(
+          `INSERT INTO user_daily_progress (
+             user_key, activity_date, answered_count, correct_count,
+             base_points, bonus_points, review_answered_count, review_points,
+             daily_goal_completed, updated_at
+           ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, datetime('now'))
+           ON CONFLICT(user_key, activity_date) DO UPDATE SET
+             answered_count = excluded.answered_count,
+             correct_count = excluded.correct_count,
+             base_points = excluded.base_points,
+             bonus_points = excluded.bonus_points,
+             review_answered_count = excluded.review_answered_count,
+             review_points = excluded.review_points,
+             daily_goal_completed = excluded.daily_goal_completed,
+             updated_at = datetime('now')`
+        )
+        .bind(
+          trimmedUser,
+          todayStr,
+          nextDailyAnswered,
+          nextDailyCorrect,
+          nextDailyBase,
+          nextDailyBonus,
+          nextDailyReviewCount,
+          nextDailyReviewPoints,
+          nextGoalCompleted ? 1 : 0
+        ),
+      ...logStatements,
+    ]);
+
+    const savedRow = await db
+      .prepare("SELECT updated_at FROM user_ranks WHERE user_key = ?1")
+      .bind(trimmedUser)
+      .first();
+    pos = await computeRankPosition(db, nextTotalPoints, savedRow?.updated_at);
+  } else if (existingRank) {
+    pos = await computeRankPosition(db, prevPoints, existingRank.updated_at);
+  } else {
+    const totalRow = await db
+      .prepare(
+        `SELECT COUNT(*) AS cnt
+         FROM user_ranks ur
+         LEFT JOIN user_profiles up ON up.user_key = ur.user_key
+         WHERE ${ACTIVE_RANK_ROW_SQL}`
+      )
+      .first();
+    pos = { position: null, totalUsers: Number(totalRow?.cnt ?? 0) };
+  }
 
   return {
     position: pos.position,
@@ -5601,9 +6334,14 @@ export async function recordRankActivityInDb(
       goalCompleted: nextGoalCompleted,
       basePoints: nextDailyBase,
       bonusPoints: nextDailyBonus,
+      reviewCount: nextDailyReviewCount,
+      reviewPoints: nextDailyReviewPoints,
+      maxDailyReviewRewardCount: RANK_RULES.maxDailyReviewRewardCount,
     },
     awarded: {
-      basePoints,
+      requestedMode,
+      basePoints: normalBasePoints,
+      reviewPoints: reviewBasePoints,
       dailyGoalBonus,
       streakBonus,
       totalAwarded,
@@ -5611,6 +6349,11 @@ export async function recordRankActivityInDb(
       promoted,
       previousTier: { key: previousTier.key, label: previousTier.label },
       currentTier: { key: currentTier.key, label: currentTier.label },
+      firstSolvedCount: newSolvedCount,
+      retryCount,
+      reviewRewardedCount,
+      reviewSkippedCount,
+      ...(itemResults.length > 0 ? { items: itemResults } : {}),
     },
   };
 }
@@ -5636,7 +6379,8 @@ export async function getUserRankFromDb(
       .first(),
     db
       .prepare(
-        `SELECT answered_count, correct_count, base_points, bonus_points, comment_count, comment_points, daily_goal_completed
+        `SELECT answered_count, correct_count, base_points, bonus_points,
+                comment_count, comment_points, review_answered_count, review_points, daily_goal_completed
          FROM user_daily_progress WHERE user_key = ?1 AND activity_date = ?2`
       )
       .bind(trimmedUser, todayStr)
@@ -5713,6 +6457,9 @@ export async function getUserRankFromDb(
       bonusPoints: Number(dailyRow?.bonus_points ?? 0),
       commentCount: Number(dailyRow?.comment_count ?? 0),
       commentPoints: Number(dailyRow?.comment_points ?? 0),
+      reviewCount: Number(dailyRow?.review_answered_count ?? 0),
+      reviewPoints: Number(dailyRow?.review_points ?? 0),
+      maxDailyReviewRewardCount: RANK_RULES.maxDailyReviewRewardCount,
     },
     lastGoalDate: row?.last_goal_date || null,
     lastActiveDate: row?.last_active_date || null,
@@ -5981,7 +6728,7 @@ export async function mergeGuestUserDataInDb(
     db
       .prepare(
         `SELECT activity_date, answered_count, correct_count, base_points, bonus_points,
-                comment_count, comment_points, daily_goal_completed
+                comment_count, comment_points, review_answered_count, review_points, daily_goal_completed
          FROM user_daily_progress WHERE user_key = ?1`
       )
       .bind(srcKey)
@@ -5989,7 +6736,7 @@ export async function mergeGuestUserDataInDb(
     db
       .prepare(
         `SELECT activity_date, answered_count, correct_count, base_points, bonus_points,
-                comment_count, comment_points, daily_goal_completed
+                comment_count, comment_points, review_answered_count, review_points, daily_goal_completed
          FROM user_daily_progress WHERE user_key = ?1`
       )
       .bind(dstKey)
@@ -6012,6 +6759,31 @@ export async function mergeGuestUserDataInDb(
 
   const statements = [
     db.prepare("UPDATE submissions SET user_key = ?1 WHERE user_key = ?2").bind(dstKey, srcKey),
+    db
+      .prepare(
+        `INSERT INTO user_question_point_logs (
+           user_key, question_id, initial_awarded_at, initial_is_correct, initial_points,
+           last_review_reward_date, review_reward_count, total_review_points
+         )
+         SELECT ?1, question_id, initial_awarded_at, initial_is_correct, initial_points,
+                last_review_reward_date, review_reward_count, total_review_points
+         FROM user_question_point_logs
+         WHERE user_key = ?2
+         ON CONFLICT(user_key, question_id) DO UPDATE SET
+           initial_is_correct = MAX(user_question_point_logs.initial_is_correct, excluded.initial_is_correct),
+           initial_points = MAX(user_question_point_logs.initial_points, excluded.initial_points),
+           last_review_reward_date = CASE
+             WHEN excluded.last_review_reward_date IS NOT NULL
+              AND (user_question_point_logs.last_review_reward_date IS NULL
+                   OR excluded.last_review_reward_date > user_question_point_logs.last_review_reward_date)
+             THEN excluded.last_review_reward_date
+             ELSE user_question_point_logs.last_review_reward_date
+           END,
+           review_reward_count = user_question_point_logs.review_reward_count + excluded.review_reward_count,
+           total_review_points = user_question_point_logs.total_review_points + excluded.total_review_points`
+      )
+      .bind(dstKey, srcKey),
+    db.prepare("DELETE FROM user_question_point_logs WHERE user_key = ?1").bind(srcKey),
     db
       .prepare(
         `INSERT OR IGNORE INTO favorites (user_key, question_id, created_at)
@@ -6111,6 +6883,9 @@ export async function mergeGuestUserDataInDb(
     const bonusPoints = Number(existing?.bonus_points ?? 0) + Number(row.bonus_points ?? 0);
     const commentCount = Number(existing?.comment_count ?? 0) + Number(row.comment_count ?? 0);
     const commentPoints = Number(existing?.comment_points ?? 0) + Number(row.comment_points ?? 0);
+    const reviewAnsweredCount =
+      Number(existing?.review_answered_count ?? 0) + Number(row.review_answered_count ?? 0);
+    const reviewPoints = Number(existing?.review_points ?? 0) + Number(row.review_points ?? 0);
     const goalCompleted =
       Number(existing?.daily_goal_completed ?? 0) || Number(row.daily_goal_completed ?? 0) ? 1 : 0;
 
@@ -6119,8 +6894,9 @@ export async function mergeGuestUserDataInDb(
         .prepare(
           `INSERT INTO user_daily_progress (
              user_key, activity_date, answered_count, correct_count,
-             base_points, bonus_points, comment_count, comment_points, daily_goal_completed, updated_at
-           ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, datetime('now'))
+             base_points, bonus_points, comment_count, comment_points,
+             review_answered_count, review_points, daily_goal_completed, updated_at
+           ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, datetime('now'))
            ON CONFLICT(user_key, activity_date) DO UPDATE SET
              answered_count = excluded.answered_count,
              correct_count = excluded.correct_count,
@@ -6128,6 +6904,8 @@ export async function mergeGuestUserDataInDb(
              bonus_points = excluded.bonus_points,
              comment_count = excluded.comment_count,
              comment_points = excluded.comment_points,
+             review_answered_count = excluded.review_answered_count,
+             review_points = excluded.review_points,
              daily_goal_completed = excluded.daily_goal_completed,
              updated_at = datetime('now')`
         )
@@ -6140,6 +6918,8 @@ export async function mergeGuestUserDataInDb(
           bonusPoints,
           commentCount,
           commentPoints,
+          reviewAnsweredCount,
+          reviewPoints,
           goalCompleted
         )
     );

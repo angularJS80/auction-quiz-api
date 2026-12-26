@@ -385,10 +385,134 @@ export async function resolveRequestAuth(request, env) {
 
 const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
+export function isStrictSupabaseAnonymousUser(user, env = null) {
+  if (!user || typeof user !== "object") return false;
+  const userId = String(user.id ?? "").trim();
+  if (!UUID_REGEX.test(userId)) return false;
+  if (env && isAdminSub(userId, env)) return false;
+
+  const appMeta =
+    user.app_metadata && typeof user.app_metadata === "object"
+      ? user.app_metadata
+      : {};
+  const isAnon = user.is_anonymous === true || appMeta.provider === "anonymous";
+  if (!isAnon) return false;
+
+  if (String(user.email ?? "").trim()) return false;
+  if (String(user.phone ?? "").trim()) return false;
+
+  if (Array.isArray(user.identities)) {
+    const hasLinkedIdentity = user.identities.some((ident) => {
+      const provider = String(ident?.provider ?? "").trim().toLowerCase();
+      return provider && provider !== "anonymous";
+    });
+    if (hasLinkedIdentity) return false;
+  }
+
+  return true;
+}
+
+export function getSupabaseUserLastActiveMs(user) {
+  if (!user || typeof user !== "object") return null;
+  const candidates = [user.last_sign_in_at, user.updated_at, user.created_at];
+  let maxMs = null;
+  for (const raw of candidates) {
+    if (!raw) continue;
+    const ms = Date.parse(String(raw));
+    if (Number.isFinite(ms) && (maxMs === null || ms > maxMs)) {
+      maxMs = ms;
+    }
+  }
+  return maxMs;
+}
+
+export async function listSupabaseAuthUsersPage(
+  env,
+  { page = 1, perPage = 100 } = {}
+) {
+  const supabaseUrl = String(env?.SUPABASE_URL ?? "").trim().replace(/\/+$/, "");
+  const serviceRoleKey = String(env?.SUPABASE_SERVICE_ROLE_KEY ?? "").trim();
+  if (!supabaseUrl || !serviceRoleKey) {
+    return {
+      ok: false,
+      reason: "SERVICE_ROLE_KEY_NOT_CONFIGURED",
+      users: [],
+      nextPage: null,
+      lastPage: null,
+      total: null,
+    };
+  }
+
+  const safePage = Math.max(1, Math.trunc(Number(page) || 1));
+  const safePerPage = Math.min(1000, Math.max(1, Math.trunc(Number(perPage) || 100)));
+
+  const adminHeaders = {
+    apikey: serviceRoleKey,
+    Authorization: `Bearer ${serviceRoleKey}`,
+  };
+  const listUrl = `${supabaseUrl}/auth/v1/admin/users?page=${safePage}&per_page=${safePerPage}`;
+
+  try {
+    const res = await fetch(listUrl, {
+      method: "GET",
+      headers: adminHeaders,
+    });
+    if (!res.ok) {
+      return {
+        ok: false,
+        reason: "LIST_FAILED",
+        status: res.status,
+        users: [],
+        nextPage: null,
+        lastPage: null,
+        total: null,
+      };
+    }
+
+    const data = await res.json().catch(() => null);
+    const users = Array.isArray(data)
+      ? data
+      : Array.isArray(data?.users)
+        ? data.users
+        : [];
+    const rawNextPage = data?.nextPage ?? data?.next_page;
+    const rawLastPage = data?.lastPage ?? data?.last_page;
+    const rawTotal = data?.total;
+
+    return {
+      ok: true,
+      reason: null,
+      status: res.status,
+      users,
+      nextPage:
+        rawNextPage !== null && rawNextPage !== undefined && Number.isInteger(Number(rawNextPage))
+          ? Number(rawNextPage)
+          : null,
+      lastPage:
+        rawLastPage !== null && rawLastPage !== undefined && Number.isInteger(Number(rawLastPage))
+          ? Number(rawLastPage)
+          : null,
+      total:
+        rawTotal !== null && rawTotal !== undefined && Number.isFinite(Number(rawTotal))
+          ? Number(rawTotal)
+          : null,
+    };
+  } catch {
+    return {
+      ok: false,
+      reason: "NETWORK_ERROR",
+      users: [],
+      nextPage: null,
+      lastPage: null,
+      total: null,
+    };
+  }
+}
+
 /**
  * Deletes a Supabase Auth user via Admin API (`SUPABASE_SERVICE_ROLE_KEY`).
- * When `onlyAnonymous` is true (used by merge-guest), verifies via GET first
- * that the target user is genuinely anonymous and has no email attached.
+ * When `onlyAnonymous` is true, verifies via GET first that the target user
+ * is genuinely anonymous and has no linked email/phone/provider attached.
  */
 export async function deleteSupabaseAuthUser(
   userId,
@@ -429,13 +553,7 @@ export async function deleteSupabaseAuthUser(
       }
       const data = await lookupRes.json().catch(() => null);
       const targetUser = data?.user && typeof data.user === "object" ? data.user : data;
-      const appMeta =
-        targetUser?.app_metadata && typeof targetUser.app_metadata === "object"
-          ? targetUser.app_metadata
-          : {};
-      const isAnon = targetUser?.is_anonymous === true || appMeta.provider === "anonymous";
-      const hasEmail = Boolean(targetUser?.email && String(targetUser.email).trim());
-      if (!isAnon || hasEmail) {
+      if (!isStrictSupabaseAnonymousUser(targetUser, env)) {
         return { deleted: false, reason: "NOT_ANONYMOUS_ACCOUNT" };
       }
     }
