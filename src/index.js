@@ -228,7 +228,17 @@ let cachedUserAdModeMap = new Map();
 let cachedUserAdModeDb = null;
 let cachedQuestionCommentFlagMap = new Map();
 let cachedQuestionCommentFlagDb = null;
+let invalidatedCommentQuestionIds = new Set();
+let invalidatedAllCommentFlags = false;
 let commentCacheEpoch = 0;
+let startupKvSyncHandled = false;
+let startupKvSyncPromise = null;
+let startupKvSyncDb = null;
+
+export function isStartSyncToKvEnabled(env) {
+  const raw = String(env?.IS_START_SYNC_TO_KV ?? "").trim().toLowerCase();
+  return raw === "true" || raw === "1" || raw === "yes" || raw === "on";
+}
 
 function formatUtcSqliteDateTime(ms = Date.now()) {
   const safeMs = Number.isFinite(ms) ? ms : Date.now();
@@ -238,6 +248,8 @@ function formatUtcSqliteDateTime(ms = Date.now()) {
 function resetQuestionCommentFlagCacheIfDbChanged(db) {
   if (db && cachedQuestionCommentFlagDb !== db) {
     cachedQuestionCommentFlagMap.clear();
+    invalidatedCommentQuestionIds.clear();
+    invalidatedAllCommentFlags = false;
     cachedQuestionCommentFlagDb = db;
   }
 }
@@ -260,13 +272,23 @@ function setQuestionCommentFlagCacheEntry(db, questionId, isComment, nowMs = Dat
   });
 }
 
-function primeQuestionCommentFlagsCache(db, questions, nowMs = Date.now()) {
+function primeQuestionCommentFlagsCache(
+  db,
+  questions,
+  nowMs = Date.now(),
+  { clearInvalidated = true } = {}
+) {
   if (!db || !Array.isArray(questions) || questions.length === 0) return;
   resetQuestionCommentFlagCacheIfDbChanged(db);
   for (const q of questions) {
     if (!q || typeof q !== "object") continue;
     const qId = String(q.id ?? "").trim();
     if (!qId || typeof q.isComment !== "boolean") continue;
+    if (clearInvalidated) {
+      invalidatedCommentQuestionIds.delete(qId);
+    } else if (invalidatedAllCommentFlags || invalidatedCommentQuestionIds.has(qId)) {
+      continue;
+    }
     setQuestionCommentFlagCacheEntry(db, qId, q.isComment, nowMs);
   }
 }
@@ -275,6 +297,8 @@ export function invalidateQuestionCommentCache(questionIdOrIds = null) {
   commentCacheEpoch += 1;
   if (questionIdOrIds === null || questionIdOrIds === undefined) {
     cachedQuestionCommentFlagMap.clear();
+    invalidatedCommentQuestionIds.clear();
+    invalidatedAllCommentFlags = true;
     if (Array.isArray(cachedQuestionsBundleSnapshot?.questions)) {
       for (const q of cachedQuestionsBundleSnapshot.questions) {
         if (q && typeof q === "object" && "isComment" in q) {
@@ -291,6 +315,7 @@ export function invalidateQuestionCommentCache(questionIdOrIds = null) {
 
   for (const qId of targetSet) {
     cachedQuestionCommentFlagMap.delete(qId);
+    invalidatedCommentQuestionIds.add(qId);
   }
 
   if (Array.isArray(cachedQuestionsBundleSnapshot?.questions)) {
@@ -320,10 +345,22 @@ export async function attachQuestionCommentFlags(env, questions, { forceFresh = 
     const qId = String(q?.id ?? "").trim();
     if (!qId) continue;
 
-    if (!forceFresh && db) {
-      const cached = cachedQuestionCommentFlagMap.get(qId);
-      if (cached && nowMs - cached.cachedAtMs < QUESTION_COMMENT_FLAG_TTL_MS) {
-        resolvedFlags.set(qId, cached.isComment);
+    const isInvalidated =
+      forceFresh || invalidatedAllCommentFlags || invalidatedCommentQuestionIds.has(qId);
+
+    if (!isInvalidated) {
+      if (db) {
+        const cached = cachedQuestionCommentFlagMap.get(qId);
+        if (cached && nowMs - cached.cachedAtMs < QUESTION_COMMENT_FLAG_TTL_MS) {
+          resolvedFlags.set(qId, cached.isComment);
+          continue;
+        }
+      }
+      if (typeof q.isComment === "boolean") {
+        resolvedFlags.set(qId, q.isComment);
+        if (db) {
+          setQuestionCommentFlagCacheEntry(db, qId, q.isComment, nowMs);
+        }
         continue;
       }
     }
@@ -341,6 +378,7 @@ export async function attachQuestionCommentFlags(env, questions, { forceFresh = 
       const flag = Boolean(dbFlagMap.get(qId));
       resolvedFlags.set(qId, flag);
       setQuestionCommentFlagCacheEntry(db, qId, flag, fetchedAtMs);
+      invalidatedCommentQuestionIds.delete(qId);
     }
     if (Array.isArray(cachedQuestionsBundleSnapshot?.questions)) {
       for (const cachedQ of cachedQuestionsBundleSnapshot.questions) {
@@ -1428,6 +1466,12 @@ async function syncAllBundlesToKv(env, { syncedBy = "system", trigger = "manual"
   }
 
   invalidateCacheMetaMemory();
+  invalidatedCommentQuestionIds.clear();
+  invalidatedAllCommentFlags = false;
+  if (env?.DB) {
+    startupKvSyncDb = env.DB;
+    startupKvSyncHandled = true;
+  }
   const nowMs = Date.now();
   const nowIso = new Date(nowMs).toISOString();
   const syncedAtSqlite = formatUtcSqliteDateTime(nowMs - 2000);
@@ -1569,6 +1613,47 @@ async function syncAllBundlesToKv(env, { syncedBy = "system", trigger = "manual"
     syncedBy,
     trigger,
   };
+}
+
+async function maybeRunStartupKvSync(env) {
+  if (!env?.DB) return { skipped: true, reason: "no_db" };
+  if (startupKvSyncDb !== env.DB) {
+    startupKvSyncHandled = false;
+    startupKvSyncPromise = null;
+    startupKvSyncDb = env.DB;
+  }
+  if (!isStartSyncToKvEnabled(env)) {
+    startupKvSyncHandled = true;
+    return { skipped: true, reason: "disabled" };
+  }
+  if (startupKvSyncHandled) {
+    return { skipped: true, reason: "already_handled" };
+  }
+  if (!startupKvSyncPromise) {
+    startupKvSyncPromise = (async () => {
+      try {
+        const { kv } = resolveKvBinding(env);
+        if (!kv || typeof kv.put !== "function") {
+          return { ok: false, skipped: true, reason: "no_kv" };
+        }
+        await ensureQuestionsSchema(env.DB);
+        return await syncAllBundlesToKv(env, {
+          syncedBy: "system",
+          trigger: "startup",
+        });
+      } catch (err) {
+        console.error("[KV_CACHE] startup sync failed:", err);
+        return {
+          ok: false,
+          error: err instanceof Error ? err.message : String(err),
+        };
+      } finally {
+        startupKvSyncHandled = true;
+        startupKvSyncPromise = null;
+      }
+    })();
+  }
+  return await startupKvSyncPromise;
 }
 
 function htmlResponse(html, status = 200) {
@@ -3272,6 +3357,16 @@ export default {
       } catch (err) {
         console.warn("D1 schema auto-init warning:", err);
       }
+    }
+
+    if (
+      env.DB &&
+      url.pathname.startsWith("/api/") &&
+      url.pathname !== "/api/openapi.json" &&
+      !(url.pathname === "/api/admin/cache/sync-kv" && request.method === "POST") &&
+      isStartSyncToKvEnabled(env)
+    ) {
+      await maybeRunStartupKvSync(env);
     }
 
     if ((url.pathname === "/" || url.pathname === "/docs") && request.method === "GET") {
@@ -7231,6 +7326,7 @@ export default {
 
     if (url.pathname === "/api/admin/cache/status" && request.method === "GET") {
       try {
+        const startSyncToKvEnabled = isStartSyncToKvEnabled(env);
         const { kv: availableKv, bindingName, meta } = await getCacheMetaFast(env, { forceFresh: true });
         if (!availableKv) {
           return jsonResponse({
@@ -7238,6 +7334,7 @@ export default {
             kvBound: false,
             bindingName: null,
             synced: false,
+            startSyncToKvEnabled,
             meta: null,
             keys: [
               "questions_bundle",
@@ -7253,6 +7350,7 @@ export default {
           kvBound: true,
           bindingName,
           synced: Boolean(meta),
+          startSyncToKvEnabled,
           meta,
           keys: [
             "questions_bundle",
@@ -8959,6 +9057,9 @@ export default {
 
     const runTask = async () => {
       if (!env.DB) return;
+      if (isStartSyncToKvEnabled(env)) {
+        await maybeRunStartupKvSync(env);
+      }
       const nowMs = Date.now();
       const cfgRes = await getAutoConfigsBundleCached(env, ctx);
       const configs = cfgRes?.configs || {};

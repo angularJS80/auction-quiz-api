@@ -4,9 +4,21 @@
  * so both `/openapi.json` and `/docs` stay in sync for frontend developers.
  */
 
-export const API_VERSION = "1.58.0";
+export const API_VERSION = "1.59.0";
 
 export const API_CHANGELOG = [
+  {
+    version: "1.59.0",
+    date: "2026-12-25",
+    summary: "questions.is_comment 컬럼 저장으로 question_comments DISTINCT 조회 제거 및 기동 시 KV 동기화 환경변수(IS_START_SYNC_TO_KV) 제어 추가",
+    changes: [
+      "questions 테이블에 is_comment(INTEGER NOT NULL DEFAULT 0) 컬럼과 idx_questions_is_comment 인덱스를 추가하고, 최초 마이그레이션 시 기존 댓글 보유 문항을 1회 백필하도록 개선",
+      "문제 조회 및 댓글 플래그 보강(getQuestionsFromDb, getQuestionByIdFromDb, getQuestionCommentFlagsFromDb) 시 question_comments SELECT DISTINCT 조회를 완전히 제거하고 questions.is_comment(및 KV 번들의 isComment)만 사용하도록 전환",
+      "댓글 생성·삭제(마지막 댓글·대댓글 삭제 포함)·사용자 초기화/삭제 시 questions.is_comment와 인메모리 캐시를 즉시 동기화",
+      "시스템 재시작(콜드 스타트) 시 D1을 읽어 KV 번들을 동기화하는 작업은 환경변수 IS_START_SYNC_TO_KV가 'true'일 때만 수행하도록 제어(기본값 false, false일 때는 POST /api/admin/cache/sync-kv 수동 실행 사용)",
+      "GET /api/admin/cache/status 응답에 startSyncToKvEnabled 필드 추가",
+    ],
+  },
   {
     version: "1.58.0",
     date: "2026-12-25",
@@ -3458,7 +3470,7 @@ export function getOpenApiSpec(serverOrigin = "") {
           operationId: "adminGetKvCacheStatus",
           summary: "[관리자] Cloudflare KV 캐시 바인딩 및 마지막 적재 상태 조회",
           description:
-            "프론트엔드 관리자 화면에서 KV 바인딩 연결 여부(`kvBound`, `bindingName`)와 마지막 적재 정보(`cache_meta`: `version`, `etag`, `serverUpdatedAt`, `questionsServerUpdatedAt`, `glossaryServerUpdatedAt`, `lastDeletedAt`, 문제/용어 건수, 실행자)를 D1 읽기 없이 확인합니다. (`Authorization: Bearer <Supabase JWT>` 관리자 토큰 필수). 일반 사용자 공개 메타 조회는 `GET /api/cache/meta`를 사용하세요.",
+            "프론트엔드 관리자 화면에서 KV 바인딩 연결 여부(`kvBound`, `bindingName`), 기동 시 자동 KV 동기화 환경변수 설정(`startSyncToKvEnabled`: `IS_START_SYNC_TO_KV === \"true\"`), 마지막 적재 정보(`cache_meta`: `version`, `etag`, `serverUpdatedAt`, `questionsServerUpdatedAt`, `glossaryServerUpdatedAt`, `lastDeletedAt`, 문제/용어 건수, 실행자)를 D1 읽기 없이 확인합니다. (`Authorization: Bearer <Supabase JWT>` 관리자 토큰 필수). 일반 사용자 공개 메타 조회는 `GET /api/cache/meta`를 사용하세요.",
           responses: {
             200: {
               description: "KV 캐시 상태 조회 성공",
@@ -3469,6 +3481,7 @@ export function getOpenApiSpec(serverOrigin = "") {
                     kvBound: true,
                     bindingName: "CACHE_KV",
                     synced: true,
+                    startSyncToKvEnabled: false,
                     keys: ["questions_bundle", "glossary_bundle", "cache_meta", "questions_deleted_log"],
                     meta: {
                       version: "v_1766576400000",

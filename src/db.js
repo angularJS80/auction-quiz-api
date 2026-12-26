@@ -42,6 +42,7 @@ CREATE TABLE IF NOT EXISTS questions (
   explain TEXT NOT NULL,
   study_info TEXT NOT NULL DEFAULT '',
   has_study_info INTEGER NOT NULL DEFAULT 0,
+  is_comment INTEGER NOT NULL DEFAULT 0,
   created_at TEXT NOT NULL DEFAULT (datetime('now')),
   updated_at TEXT NOT NULL DEFAULT (datetime('now'))
 )`;
@@ -57,6 +58,9 @@ CREATE INDEX IF NOT EXISTS idx_questions_updated_at ON questions (updated_at)`;
 
 export const QUESTIONS_HAS_STUDY_INFO_INDEX_SQL = `
 CREATE INDEX IF NOT EXISTS idx_questions_has_study_info ON questions (has_study_info, no, id)`;
+
+export const QUESTIONS_IS_COMMENT_INDEX_SQL = `
+CREATE INDEX IF NOT EXISTS idx_questions_is_comment ON questions (is_comment)`;
 
 export const SUBMISSIONS_TABLE_SQL = `
 CREATE TABLE IF NOT EXISTS submissions (
@@ -914,6 +918,12 @@ async function migrateQuestionsColumnsIfNeeded(db) {
       db.prepare("ALTER TABLE questions ADD COLUMN has_study_info INTEGER NOT NULL DEFAULT 0")
     );
   }
+  const addedIsComment = !existingCols.has("is_comment");
+  if (addedIsComment) {
+    migrations.push(
+      db.prepare("ALTER TABLE questions ADD COLUMN is_comment INTEGER NOT NULL DEFAULT 0")
+    );
+  }
 
   if (migrations.length > 0) {
     await db.batch(migrations);
@@ -925,8 +935,20 @@ async function migrateQuestionsColumnsIfNeeded(db) {
       )
       .run();
   }
+  if (addedIsComment) {
+    await db
+      .prepare(
+        `UPDATE questions
+         SET is_comment = CASE
+           WHEN EXISTS (SELECT 1 FROM question_comments qc WHERE qc.question_id = questions.id) THEN 1
+           ELSE 0
+         END`
+      )
+      .run();
+  }
   await db.prepare(QUESTIONS_CATEGORY_INDEX_SQL).run();
   await db.prepare(QUESTIONS_HAS_STUDY_INFO_INDEX_SQL).run();
+  await db.prepare(QUESTIONS_IS_COMMENT_INDEX_SQL).run();
 }
 
 async function migrateGlossaryColumnsIfNeeded(db) {
@@ -1211,22 +1233,53 @@ export async function getQuestionCommentFlagsFromDb(db, questionIds = []) {
     const placeholders = chunk.map((_, idx) => `?${idx + 1}`).join(", ");
     const res = await db
       .prepare(
-        `SELECT DISTINCT question_id
-         FROM question_comments
-         WHERE question_id IN (${placeholders})`
+        `SELECT id, is_comment
+         FROM questions
+         WHERE id IN (${placeholders})`
       )
       .bind(...chunk)
       .all();
 
     for (const row of res?.results || []) {
-      const qId = String(row.question_id ?? "").trim();
+      const qId = String(row.id ?? "").trim();
       if (qId) {
-        flagMap.set(qId, true);
+        flagMap.set(qId, Boolean(row.is_comment));
       }
     }
   }
 
   return flagMap;
+}
+
+async function syncQuestionsIsCommentInDb(db, questionIds = []) {
+  const uniqueIds = [];
+  const seen = new Set();
+  for (const rawId of Array.isArray(questionIds) ? questionIds : []) {
+    const qId = String(rawId ?? "").trim();
+    if (!qId || seen.has(qId)) continue;
+    seen.add(qId);
+    uniqueIds.push(qId);
+  }
+  if (!db || uniqueIds.length === 0) return;
+
+  for (let i = 0; i < uniqueIds.length; i += COMMENT_FLAG_IN_BATCH) {
+    const chunk = uniqueIds.slice(i, i + COMMENT_FLAG_IN_BATCH);
+    const placeholders = chunk.map((_, idx) => `?${idx + 1}`).join(", ");
+    await db
+      .prepare(
+        `UPDATE questions
+         SET is_comment = CASE
+               WHEN EXISTS (
+                 SELECT 1 FROM question_comments qc WHERE qc.question_id = questions.id
+               ) THEN 1
+               ELSE 0
+             END,
+             updated_at = datetime('now')
+         WHERE id IN (${placeholders})`
+      )
+      .bind(...chunk)
+      .run();
+  }
 }
 
 export async function getQuestionsFromDb(db, options = {}) {
@@ -1241,7 +1294,7 @@ export async function getQuestionsFromDb(db, options = {}) {
   await ensureQuestionsSchema(db);
 
   let sql =
-    "SELECT id, no, category, author_key, level, topic, q, options, answer, explain, study_info, updated_at FROM questions";
+    "SELECT id, no, category, author_key, level, topic, q, options, answer, explain, study_info, is_comment, updated_at FROM questions";
   const conditions = [];
   const bindings = [];
 
@@ -1339,13 +1392,6 @@ export async function getQuestionsFromDb(db, options = {}) {
   }
 
   const questionRows = qRes?.results || [];
-  const commentFlagMap =
-    questionRows.length > 0
-      ? await getQuestionCommentFlagsFromDb(
-          db,
-          questionRows.map((row) => row.id)
-        )
-      : new Map();
 
   return questionRows.map((row) => {
     let parsedOptions = [];
@@ -1374,7 +1420,7 @@ export async function getQuestionsFromDb(db, options = {}) {
       updatedAt: row.updated_at || null,
       feedback,
       favoriteCount,
-      isComment: Boolean(commentFlagMap.get(String(row.id))),
+      isComment: Boolean(row.is_comment),
     };
   });
 }
@@ -1386,14 +1432,12 @@ export async function getQuestionByIdFromDb(db, id) {
 
   const row = await db
     .prepare(
-      "SELECT id, no, category, author_key, level, topic, q, options, answer, explain, study_info, updated_at FROM questions WHERE id = ?1 LIMIT 1"
+      "SELECT id, no, category, author_key, level, topic, q, options, answer, explain, study_info, is_comment, updated_at FROM questions WHERE id = ?1 LIMIT 1"
     )
     .bind(trimmedId)
     .first();
 
   if (!row) return null;
-
-  const commentFlagMap = await getQuestionCommentFlagsFromDb(db, [row.id]);
 
   let parsedOptions = [];
   try {
@@ -1418,7 +1462,7 @@ export async function getQuestionByIdFromDb(db, id) {
     explain: row.explain,
     studyInfo: String(row.study_info ?? ""),
     updatedAt: row.updated_at || null,
-    isComment: Boolean(commentFlagMap.get(String(row.id))),
+    isComment: Boolean(row.is_comment),
   };
 }
 
@@ -1427,7 +1471,7 @@ export async function getQuestionsMissingStudyInfoFromDb(db, limit = 10) {
   const safeLimit = Math.min(Math.max(Number(limit) || 10, 1), 20);
   const res = await db
     .prepare(
-      `SELECT id, no, category, author_key, level, topic, q, options, answer, explain, study_info
+      `SELECT id, no, category, author_key, level, topic, q, options, answer, explain, study_info, is_comment
        FROM questions
        WHERE has_study_info = 0
        ORDER BY no ASC, id ASC
@@ -1437,13 +1481,6 @@ export async function getQuestionsMissingStudyInfoFromDb(db, limit = 10) {
     .all();
 
   const rows = res?.results || [];
-  const commentFlagMap =
-    rows.length > 0
-      ? await getQuestionCommentFlagsFromDb(
-          db,
-          rows.map((row) => row.id)
-        )
-      : new Map();
 
   return rows.map((row) => {
     let parsedOptions = [];
@@ -1467,7 +1504,7 @@ export async function getQuestionsMissingStudyInfoFromDb(db, limit = 10) {
       answer: Number(row.answer),
       explain: row.explain,
       studyInfo: String(row.study_info ?? ""),
-      isComment: Boolean(commentFlagMap.get(String(row.id))),
+      isComment: Boolean(row.is_comment),
     };
   });
 }
@@ -1479,7 +1516,7 @@ export async function getQuestionsUpdatedSinceFromDb(db, sinceUpdatedAt) {
 
   const res = await db
     .prepare(
-      `SELECT id, no, category, author_key, level, topic, q, options, answer, explain, study_info, updated_at
+      `SELECT id, no, category, author_key, level, topic, q, options, answer, explain, study_info, is_comment, updated_at
        FROM questions
        WHERE updated_at >= ?1
        ORDER BY no ASC, id ASC`
@@ -1488,13 +1525,6 @@ export async function getQuestionsUpdatedSinceFromDb(db, sinceUpdatedAt) {
     .all();
 
   const rows = res?.results || [];
-  const commentFlagMap =
-    rows.length > 0
-      ? await getQuestionCommentFlagsFromDb(
-          db,
-          rows.map((row) => row.id)
-        )
-      : new Map();
 
   return rows.map((row) => {
     let parsedOptions = [];
@@ -1519,7 +1549,7 @@ export async function getQuestionsUpdatedSinceFromDb(db, sinceUpdatedAt) {
       explain: row.explain,
       studyInfo: String(row.study_info ?? ""),
       updatedAt: row.updated_at || null,
-      isComment: Boolean(commentFlagMap.get(String(row.id))),
+      isComment: Boolean(row.is_comment),
     };
   });
 }
@@ -1698,7 +1728,7 @@ export async function updateQuestionInDb(db, id, patch, options = {}) {
 
   const existing = await db
     .prepare(
-      "SELECT id, no, category, author_key, level, topic, q, options, answer, explain, study_info FROM questions WHERE id = ?1"
+      "SELECT id, no, category, author_key, level, topic, q, options, answer, explain, study_info, is_comment FROM questions WHERE id = ?1"
     )
     .bind(id)
     .first();
@@ -1799,8 +1829,6 @@ export async function updateQuestionInDb(db, id, patch, options = {}) {
     console.warn("updateQuestion glossary term extraction warning:", err);
   }
 
-  const commentFlagMap = await getQuestionCommentFlagsFromDb(db, [id]);
-
   return {
     id,
     no: nextNo,
@@ -1814,7 +1842,7 @@ export async function updateQuestionInDb(db, id, patch, options = {}) {
     answer: nextAnswer,
     explain: nextExplain,
     studyInfo: nextStudyInfo,
-    isComment: Boolean(commentFlagMap.get(String(id))),
+    isComment: Boolean(existing.is_comment),
   };
 }
 
@@ -3399,7 +3427,7 @@ export async function addCommentToDb(db, questionId, userKey, content, options =
   }
 
   const qRow = await db
-    .prepare("SELECT id, no, category FROM questions WHERE id = ?1")
+    .prepare("SELECT id, no, category, is_comment FROM questions WHERE id = ?1")
     .bind(trimmedQId)
     .first();
   if (!qRow) {
@@ -3435,6 +3463,15 @@ export async function addCommentToDb(db, questionId, userKey, content, options =
     )
     .bind(trimmedQId, trimmedUser, authorName, text, parentId)
     .run();
+
+  if (!Number(qRow.is_comment)) {
+    await db
+      .prepare(
+        "UPDATE questions SET is_comment = 1, updated_at = datetime('now') WHERE id = ?1 AND is_comment != 1"
+      )
+      .bind(trimmedQId)
+      .run();
+  }
 
   const newId = res.meta?.last_row_id;
   const created = await db
@@ -3502,8 +3539,19 @@ export async function deleteCommentFromDb(db, commentId, userKey, isAdmin = fals
   if (questionId) {
     batchStatements.push(
       db
-        .prepare("SELECT 1 AS has_comment FROM question_comments WHERE question_id = ?1 LIMIT 1")
-        .bind(questionId)
+        .prepare(
+          `UPDATE questions
+           SET is_comment = CASE
+                 WHEN EXISTS (
+                   SELECT 1 FROM question_comments qc WHERE qc.question_id = ?1
+                 ) THEN 1
+                 ELSE 0
+               END,
+               updated_at = datetime('now')
+           WHERE id = ?1`
+        )
+        .bind(questionId),
+      db.prepare("SELECT is_comment FROM questions WHERE id = ?1 LIMIT 1").bind(questionId)
     );
   }
 
@@ -3511,14 +3559,14 @@ export async function deleteCommentFromDb(db, commentId, userKey, isAdmin = fals
 
   let isComment = false;
   if (questionId) {
-    if (Array.isArray(batchResults?.[2]?.results)) {
-      isComment = batchResults[2].results.length > 0;
+    if (Array.isArray(batchResults?.[3]?.results) && batchResults[3].results.length > 0) {
+      isComment = Boolean(batchResults[3].results[0]?.is_comment);
     } else {
-      const remainingRow = await db
-        .prepare("SELECT 1 AS has_comment FROM question_comments WHERE question_id = ?1 LIMIT 1")
+      const qFlagRow = await db
+        .prepare("SELECT is_comment FROM questions WHERE id = ?1 LIMIT 1")
         .bind(questionId)
         .first();
-      isComment = Boolean(remainingRow);
+      isComment = Boolean(qFlagRow?.is_comment);
     }
   }
 
@@ -4149,12 +4197,16 @@ export async function resetUserActivityInDb(db, userKey) {
   }
 
   const affectedCommentRes = await db
-    .prepare("SELECT DISTINCT question_id FROM question_comments WHERE user_key = ?1")
+    .prepare("SELECT question_id FROM question_comments WHERE user_key = ?1")
     .bind(trimmedUser)
     .all();
-  const affectedCommentQuestionIds = (affectedCommentRes?.results || [])
-    .map((r) => String(r.question_id ?? "").trim())
-    .filter(Boolean);
+  const affectedCommentQuestionIds = Array.from(
+    new Set(
+      (affectedCommentRes?.results || [])
+        .map((r) => String(r.question_id ?? "").trim())
+        .filter(Boolean)
+    )
+  );
 
   const results = await db.batch([
     db.prepare("DELETE FROM submissions WHERE user_key = ?1").bind(trimmedUser),
@@ -4164,6 +4216,10 @@ export async function resetUserActivityInDb(db, userKey) {
     db.prepare("DELETE FROM question_reactions WHERE user_key = ?1").bind(trimmedUser),
     db.prepare("DELETE FROM question_comments WHERE user_key = ?1").bind(trimmedUser),
   ]);
+
+  if (affectedCommentQuestionIds.length > 0) {
+    await syncQuestionsIsCommentInDb(db, affectedCommentQuestionIds);
+  }
 
   return {
     userKey: trimmedUser,
@@ -4185,12 +4241,16 @@ export async function deleteUserInDb(db, userKey) {
   }
 
   const affectedCommentRes = await db
-    .prepare("SELECT DISTINCT question_id FROM question_comments WHERE user_key = ?1")
+    .prepare("SELECT question_id FROM question_comments WHERE user_key = ?1")
     .bind(trimmedUser)
     .all();
-  const affectedCommentQuestionIds = (affectedCommentRes?.results || [])
-    .map((r) => String(r.question_id ?? "").trim())
-    .filter(Boolean);
+  const affectedCommentQuestionIds = Array.from(
+    new Set(
+      (affectedCommentRes?.results || [])
+        .map((r) => String(r.question_id ?? "").trim())
+        .filter(Boolean)
+    )
+  );
 
   const tables = [
     ["submissions", "DELETE FROM submissions WHERE user_key = ?1"],
@@ -4208,6 +4268,10 @@ export async function deleteUserInDb(db, userKey) {
   const results = await db.batch(
     tables.map(([, sql]) => db.prepare(sql).bind(trimmedUser))
   );
+
+  if (affectedCommentQuestionIds.length > 0) {
+    await syncQuestionsIsCommentInDb(db, affectedCommentQuestionIds);
+  }
 
   const deletedByTable = {};
   let deletedCount = 0;

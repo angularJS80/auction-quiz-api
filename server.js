@@ -107,6 +107,7 @@ const env = {
   FIREBASE_PRIVATE_KEY: process.env.FIREBASE_PRIVATE_KEY || localEnv.FIREBASE_PRIVATE_KEY || "",
   FRONTEND_APP_URL: process.env.FRONTEND_APP_URL || localEnv.FRONTEND_APP_URL || "https://auction-quiz.unbone80.workers.dev",
   FCM_REMINDER_KST_HOUR: process.env.FCM_REMINDER_KST_HOUR || localEnv.FCM_REMINDER_KST_HOUR || "19",
+  IS_START_SYNC_TO_KV: process.env.IS_START_SYNC_TO_KV || localEnv.IS_START_SYNC_TO_KV || "false",
 };
 
 app.use(async (req, res) => {
