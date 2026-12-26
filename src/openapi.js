@@ -4,9 +4,19 @@
  * so both `/openapi.json` and `/docs` stay in sync for frontend developers.
  */
 
-export const API_VERSION = "1.61.0";
+export const API_VERSION = "1.62.0";
 
 export const API_CHANGELOG = [
+  {
+    version: "1.62.0",
+    date: "2026-12-26",
+    summary: "내 제출 이력 조회 API(GET /api/submissions) 추가",
+    changes: [
+      "GET /api/submissions (Authorization: Bearer <Supabase JWT> 필수): 본인 제출 이력을 submissions 단일 테이블 인덱스 조회로 반환 (questions 조인 없음)",
+      "선택 쿼리 파라미터 day(1~365), category(essential/anyone/all), onlyWrong(true/false) 필터 지원 및 (day, questionId) 기준 최신 제출 1건씩 반환",
+      "각 항목에 questionId, day, category, selectedOptionIndex(KV/메모리 번들 우선 매핑), isCorrect, submittedAt 반환",
+    ],
+  },
   {
     version: "1.61.0",
     date: "2026-12-26",
@@ -1493,6 +1503,62 @@ export function getOpenApiSpec(serverOrigin = "") {
         },
       },
       "/api/submissions": {
+        get: {
+          tags: ["User"],
+          operationId: "getUserSubmissions",
+          summary: "내 제출 이력 조회 (일차·카테고리·오답 필터)",
+          description:
+            "로그인된 사용자 본인(`Authorization: Bearer <Supabase JWT>`)의 제출 이력을 `submissions` 테이블의 복합 인덱스로 단일 조회해 반환합니다. (`questions` 조인 없음, `(day, questionId)` 기준 최신 제출 1건씩 반환)\n\n`selectedOptionIndex`는 메모리/KV `questions_bundle`에서 우선 매핑하며, 누락된 문항이 있을 때만 D1 `questions`에서 해당 ID만 조회합니다.",
+          security: [{ BearerAuth: [] }],
+          parameters: [
+            {
+              name: "day",
+              in: "query",
+              required: false,
+              schema: { type: "integer", minimum: 1, maximum: 365 },
+              description: "특정 일차(1~365)만 필터링",
+            },
+            {
+              name: "category",
+              in: "query",
+              required: false,
+              schema: { type: "string", enum: ["essential", "anyone", "all"] },
+              description: "카테고리 필터 (essential, anyone, all)",
+            },
+            {
+              name: "onlyWrong",
+              in: "query",
+              required: false,
+              schema: { type: "boolean", default: false },
+              description: "true일 경우 오답(isCorrect: false)인 최신 제출만 반환",
+            },
+          ],
+          responses: {
+            200: {
+              description: "제출 이력 조회 성공",
+              content: {
+                "application/json": {
+                  example: {
+                    ok: true,
+                    submissions: [
+                      {
+                        questionId: "q_1",
+                        day: 1,
+                        category: "essential",
+                        selectedOptionIndex: 0,
+                        isCorrect: true,
+                        submittedAt: "2026-12-20 12:30:00",
+                      },
+                    ],
+                  },
+                },
+              },
+            },
+            400: { description: "잘못된 쿼리 파라미터 (day 범위 또는 category 값 오류)" },
+            401: { description: "인증 토큰 누락, 만료 또는 유효하지 않음" },
+            500: { description: "서버 오류" },
+          },
+        },
         delete: {
           tags: ["User"],
           operationId: "clearWrongSubmissionQuestions",

@@ -1954,7 +1954,7 @@ function resolveQuestionForSubmission(rawQuestionId, byId, byNo) {
   return null;
 }
 
-function resolveOptionIndex(options, rawSelectedOption) {
+export function resolveOptionIndex(options, rawSelectedOption) {
   const trimmed = String(rawSelectedOption ?? "").trim();
   if (!trimmed || !Array.isArray(options) || options.length === 0) {
     return -1;
@@ -3935,6 +3935,148 @@ export async function getUserSelectionsForDayFromDb(db, userKey, quizDay) {
     }
   }
   return map;
+}
+
+export async function getUserSubmissionsFromDb(
+  db,
+  userKey,
+  { day = null, category = null, onlyWrong = false, questionsOptionsMap = null } = {}
+) {
+  await ensureQuestionsSchema(db);
+  const trimmedUser = String(userKey ?? "").trim();
+  if (!trimmedUser) {
+    const err = new Error("Authorization: Bearer <Supabase JWT> 헤더가 필요합니다.");
+    err.status = 401;
+    throw err;
+  }
+
+  let parsedDay = null;
+  if (day !== null && day !== undefined && String(day).trim() !== "") {
+    const num = Number(day);
+    if (!Number.isInteger(num) || num < 1 || num > 365) {
+      const err = new Error("day는 1 이상 365 이하의 정수여야 합니다.");
+      err.status = 400;
+      throw err;
+    }
+    parsedDay = num;
+  }
+
+  let categoryFilter = null;
+  if (category !== null && category !== undefined && String(category).trim() !== "") {
+    const normalizedCat = normalizeCategoryValue(category);
+    if (normalizedCat === undefined) {
+      const err = new Error("category 파라미터는 essential(필수 문제), anyone(누구나 문제) 또는 all 이어야 합니다.");
+      err.status = 400;
+      throw err;
+    }
+    if (normalizedCat === "essential" || normalizedCat === "anyone") {
+      categoryFilter = normalizedCat;
+    }
+  }
+
+  const clauses = ["user_key = ?1"];
+  const bindings = [trimmedUser];
+  let paramIdx = 2;
+
+  if (categoryFilter) {
+    clauses.push(`category = ?${paramIdx}`);
+    bindings.push(categoryFilter);
+    paramIdx += 1;
+  }
+  if (parsedDay !== null) {
+    clauses.push(`quiz_day = ?${paramIdx}`);
+    bindings.push(parsedDay);
+    paramIdx += 1;
+  }
+
+  const orderBy = parsedDay !== null ? "ORDER BY id DESC" : "ORDER BY quiz_day ASC, id DESC";
+  const sql = `SELECT question_id, quiz_day, category, selected_option, is_correct, created_at
+    FROM submissions
+    WHERE ${clauses.join(" AND ")}
+    ${orderBy}`;
+
+  const res = await db.prepare(sql).bind(...bindings).all();
+
+  const seenKeys = new Set();
+  const latestRows = [];
+  for (const row of res?.results || []) {
+    const questionId = String(row.question_id ?? "").trim();
+    if (!questionId) continue;
+
+    const rawDay = row.quiz_day;
+    const rowDay =
+      rawDay === null || rawDay === undefined || rawDay === "" ? null : Number(rawDay);
+    const dedupeKey = `${rowDay ?? "none"}:${questionId}`;
+    if (seenKeys.has(dedupeKey)) {
+      continue;
+    }
+    seenKeys.add(dedupeKey);
+
+    const isCorrect = Number(row.is_correct ?? 0) === 1;
+    if (onlyWrong && isCorrect) {
+      continue;
+    }
+
+    latestRows.push({
+      questionId,
+      day: Number.isInteger(rowDay) ? rowDay : null,
+      category: row.category === "anyone" ? "anyone" : "essential",
+      selectedOption: String(row.selected_option ?? ""),
+      isCorrect,
+      submittedAt: String(row.created_at ?? ""),
+    });
+  }
+
+  const optionsMap =
+    questionsOptionsMap instanceof Map ? new Map(questionsOptionsMap) : new Map();
+
+  const missingIds = [];
+  const missingSeen = new Set();
+  for (const item of latestRows) {
+    if (!optionsMap.has(item.questionId) && !missingSeen.has(item.questionId)) {
+      missingSeen.add(item.questionId);
+      missingIds.push(item.questionId);
+    }
+  }
+
+  if (missingIds.length > 0) {
+    const CHUNK = 80;
+    for (let i = 0; i < missingIds.length; i += CHUNK) {
+      const chunk = missingIds.slice(i, i + CHUNK);
+      const placeholders = chunk.map((_, idx) => `?${idx + 1}`).join(", ");
+      const qRes = await db
+        .prepare(`SELECT id, options FROM questions WHERE id IN (${placeholders})`)
+        .bind(...chunk)
+        .all();
+      for (const qRow of qRes?.results || []) {
+        let parsedOptions = [];
+        try {
+          const val = JSON.parse(qRow.options);
+          parsedOptions = Array.isArray(val) ? val : [];
+        } catch {
+          parsedOptions = [];
+        }
+        optionsMap.set(String(qRow.id), parsedOptions);
+      }
+    }
+  }
+
+  return latestRows.map((item) => {
+    const options = optionsMap.get(item.questionId);
+    const resolvedIdx = options ? resolveOptionIndex(options, item.selectedOption) : -1;
+    const fallbackIdx =
+      resolvedIdx === -1 && /^\d+$/.test(item.selectedOption.trim())
+        ? Number(item.selectedOption.trim())
+        : null;
+    return {
+      questionId: item.questionId,
+      day: item.day,
+      category: item.category,
+      selectedOptionIndex: resolvedIdx >= 0 ? resolvedIdx : fallbackIdx,
+      isCorrect: item.isCorrect,
+      submittedAt: item.submittedAt,
+    };
+  });
 }
 
 export async function deleteWrongSubmissionsForQuestionsFromDb(db, userKey, questionIds) {

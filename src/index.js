@@ -79,6 +79,7 @@ import {
   getUserSolvedMapFromDb,
   getUserLatestSelectionsFromDb,
   getUserSelectionsForDayFromDb,
+  getUserSubmissionsFromDb,
   incrementGlossaryLookupCountInDb,
   listGlossaryTermsFromDb,
   mergeGuestUserDataInDb,
@@ -8827,6 +8828,80 @@ export default {
             detail: err instanceof Error ? err.message : String(err),
           },
           500
+        );
+      }
+    }
+
+    if (url.pathname === "/api/submissions" && request.method === "GET") {
+      if (!env.DB) {
+        return jsonResponse({ ok: false, error: "D1 바인딩(DB)이 연결되어 있지 않습니다." }, 500);
+      }
+      try {
+        const auth = await resolveRequestAuth(request, env);
+        if (auth.error) {
+          return jsonResponse({ ok: false, error: auth.error }, 401);
+        }
+        if (!auth.authenticated || !auth.sub) {
+          return jsonResponse(
+            {
+              ok: false,
+              error: "Authorization: Bearer <Supabase JWT> 헤더가 필요합니다.",
+            },
+            401
+          );
+        }
+
+        const rawDay =
+          url.searchParams.get("day") ??
+          url.searchParams.get("quizDay") ??
+          url.searchParams.get("quiz_day");
+        const rawCategory = url.searchParams.get("category");
+        const rawOnlyWrong =
+          url.searchParams.get("onlyWrong") ?? url.searchParams.get("only_wrong");
+        const onlyWrongNormalized = String(rawOnlyWrong ?? "").trim().toLowerCase();
+        const onlyWrong =
+          onlyWrongNormalized === "true" ||
+          onlyWrongNormalized === "1" ||
+          onlyWrongNormalized === "yes";
+
+        let questionsOptionsMap = null;
+        const bundleRes = await getKvQuestionsBundleCached(env, ctx).catch(() => null);
+        if (Array.isArray(bundleRes?.questions) && bundleRes.questions.length > 0) {
+          questionsOptionsMap = new Map();
+          for (const q of bundleRes.questions) {
+            const qId = String(q?.id ?? "").trim();
+            if (qId && Array.isArray(q.options)) {
+              questionsOptionsMap.set(qId, q.options);
+            }
+          }
+        }
+
+        const submissions = await getUserSubmissionsFromDb(env.DB, auth.sub, {
+          day: rawDay,
+          category: rawCategory,
+          onlyWrong,
+          questionsOptionsMap,
+        });
+
+        return jsonResponse({
+          ok: true,
+          submissions,
+        });
+      } catch (err) {
+        const status =
+          err && typeof err === "object" && typeof err.status === "number" ? err.status : 500;
+        return jsonResponse(
+          {
+            ok: false,
+            error:
+              status !== 500
+                ? err.message
+                : "제출 이력을 조회하는 중 오류가 발생했습니다.",
+            ...(status === 500
+              ? { detail: err instanceof Error ? err.message : String(err) }
+              : {}),
+          },
+          status
         );
       }
     }
