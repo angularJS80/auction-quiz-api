@@ -8441,12 +8441,63 @@ export default {
           );
         }
 
-        const result = await env.DB.prepare(
-          `INSERT INTO submissions (user_key, question_id, selected_option, is_correct, source, quiz_day)
-           VALUES (?1, ?2, ?3, ?4, ?5, ?6)`
-        )
-          .bind(userKey, questionId, selectedOption, isCorrect, source, parsedQuizDay)
-          .run();
+        let resolvedSubmissionCategory = null;
+        if (Array.isArray(cachedQuestionsBundleSnapshot?.questions)) {
+          const matchedInMemory = cachedQuestionsBundleSnapshot.questions.find(
+            (q) => String(q?.id ?? "").trim() === questionId
+          );
+          if (matchedInMemory) {
+            resolvedSubmissionCategory =
+              matchedInMemory.category === "anyone" ? "anyone" : "essential";
+          }
+        }
+        if (!resolvedSubmissionCategory) {
+          const { kv: availableKv } = resolveKvBinding(env);
+          if (availableKv && typeof availableKv.get === "function") {
+            const bundleRes = await getKvQuestionsBundleCached(env, ctx).catch(() => null);
+            const matchedInKv = Array.isArray(bundleRes?.questions)
+              ? bundleRes.questions.find((q) => String(q?.id ?? "").trim() === questionId)
+              : null;
+            if (matchedInKv) {
+              resolvedSubmissionCategory =
+                matchedInKv.category === "anyone" ? "anyone" : "essential";
+            }
+          }
+        }
+
+        const normalizedBodyCategory = normalizeCategoryValue(body.category);
+        const fallbackCategory =
+          normalizedBodyCategory === "anyone" ? "anyone" : "essential";
+
+        const result = resolvedSubmissionCategory
+          ? await env.DB.prepare(
+              `INSERT INTO submissions (user_key, question_id, category, selected_option, is_correct, source, quiz_day)
+               VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)`
+            )
+              .bind(
+                userKey,
+                questionId,
+                resolvedSubmissionCategory,
+                selectedOption,
+                isCorrect,
+                source,
+                parsedQuizDay
+              )
+              .run()
+          : await env.DB.prepare(
+              `INSERT INTO submissions (user_key, question_id, category, selected_option, is_correct, source, quiz_day)
+               VALUES (?1, ?2, COALESCE((SELECT category FROM questions WHERE id = ?2 LIMIT 1), ?7), ?3, ?4, ?5, ?6)`
+            )
+              .bind(
+                userKey,
+                questionId,
+                selectedOption,
+                isCorrect,
+                source,
+                parsedQuizDay,
+                fallbackCategory
+              )
+              .run();
 
         const rawFallbackNickname = String(body.nickname ?? body.nickName ?? "")
           .trim()

@@ -4,9 +4,19 @@
  * so both `/openapi.json` and `/docs` stay in sync for frontend developers.
  */
 
-export const API_VERSION = "1.59.0";
+export const API_VERSION = "1.60.0";
 
 export const API_CHANGELOG = [
+  {
+    version: "1.60.0",
+    date: "2026-12-25",
+    summary: "submissions.category 컬럼 및 복합 인덱스 추가를 통한 일차별 진행도·초기화 쿼리의 questions 조인 제거",
+    changes: [
+      "submissions 테이블에 category(TEXT NOT NULL DEFAULT 'essential') 컬럼 및 idx_submissions_user_category_day(user_key, category, quiz_day, id DESC) 복합 인덱스를 추가하고, 최초 마이그레이션 시 기존 submissions 행의 category를 questions 기준으로 1회 백필",
+      "POST /api/submit, POST /api/grade 및 문항 카테고리 변경(updateQuestionInDb) 시 submissions.category를 함께 저장·동기화",
+      "GET /api/quiz/days/progress(/api/submissions/days) 및 POST/DELETE /api/submissions/reset 실행 시 questions INNER JOIN·서브쿼리를 제거하고 submissions 단일 테이블 인덱스 조회/삭제만 수행하도록 최적화",
+    ],
+  },
   {
     version: "1.59.0",
     date: "2026-12-25",
@@ -1462,7 +1472,7 @@ export function getOpenApiSpec(serverOrigin = "") {
           operationId: "getQuizDaysProgress",
           summary: "일차별 퀴즈 풀이 진행도 조회 (푼 날 / 완료 / 정답률)",
           description:
-            "사용자의 일차(1~365)별 퀴즈 풀이 진행도를 한 번의 요청으로 조회합니다. `Authorization: Bearer <Supabase JWT>` 또는 `?userKey=...` 선택 인증을 지원하며, `submissions.quiz_day`와 `questions.category`를 인덱스 기반으로 집계해 `solvedDays` 배열과 일차별 상세 통계(`answeredCount`, `correctCount`, `totalCount`, `completed`, `scoreRate`)를 반환합니다. (`/api/submissions/days` 별칭 동일 지원)",
+            "사용자의 일차(1~365)별 퀴즈 풀이 진행도를 한 번의 요청으로 조회합니다. `Authorization: Bearer <Supabase JWT>` 또는 `?userKey=...` 선택 인증을 지원하며, `submissions` 테이블의 `(user_key, category, quiz_day)` 복합 인덱스를 단일 조회로 집계해 `solvedDays` 배열과 일차별 상세 통계(`answeredCount`, `correctCount`, `totalCount`, `completed`, `scoreRate`)를 반환합니다. (`/api/submissions/days` 별칭 동일 지원)",
           parameters: [
             {
               name: "userKey",

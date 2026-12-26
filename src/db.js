@@ -67,6 +67,7 @@ CREATE TABLE IF NOT EXISTS submissions (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   user_key TEXT NOT NULL,
   question_id TEXT NOT NULL,
+  category TEXT NOT NULL DEFAULT 'essential',
   selected_option TEXT NOT NULL,
   is_correct INTEGER NOT NULL DEFAULT 0,
   source TEXT NOT NULL DEFAULT 'android',
@@ -82,6 +83,9 @@ CREATE INDEX IF NOT EXISTS idx_submissions_user_key ON submissions (user_key, qu
 
 export const SUBMISSIONS_USER_DAY_INDEX_SQL = `
 CREATE INDEX IF NOT EXISTS idx_submissions_user_day ON submissions (user_key, quiz_day, id DESC)`;
+
+export const SUBMISSIONS_USER_CATEGORY_DAY_INDEX_SQL = `
+CREATE INDEX IF NOT EXISTS idx_submissions_user_category_day ON submissions (user_key, category, quiz_day, id DESC)`;
 
 export const SUBMISSIONS_USER_CREATED_INDEX_SQL = `
 CREATE INDEX IF NOT EXISTS idx_submissions_user_created ON submissions (user_key, created_at)`;
@@ -983,6 +987,26 @@ async function migrateSubmissionsColumnsIfNeeded(db) {
   if (!existingCols.has("quiz_day")) {
     await db.prepare("ALTER TABLE submissions ADD COLUMN quiz_day INTEGER").run();
   }
+  if (!existingCols.has("category")) {
+    await db
+      .prepare("ALTER TABLE submissions ADD COLUMN category TEXT NOT NULL DEFAULT 'essential'")
+      .run();
+    await db
+      .prepare(
+        `UPDATE submissions
+         SET category = COALESCE(
+           (SELECT q.category FROM questions q WHERE q.id = submissions.question_id LIMIT 1),
+           'essential'
+         )
+         WHERE EXISTS (
+           SELECT 1 FROM questions q
+           WHERE q.id = submissions.question_id
+             AND q.category <> 'essential'
+         )`
+      )
+      .run();
+  }
+  await db.prepare(SUBMISSIONS_USER_CATEGORY_DAY_INDEX_SQL).run();
 }
 
 async function migrateAiAutoConfigColumnsIfNeeded(db) {
@@ -1806,6 +1830,15 @@ export async function updateQuestionInDb(db, id, patch, options = {}) {
       id
     )
     .run();
+
+  if (nextCategory !== existingCategory) {
+    await db
+      .prepare(
+        "UPDATE submissions SET category = ?1 WHERE question_id = ?2 AND category <> ?1"
+      )
+      .bind(nextCategory, id)
+      .run();
+  }
 
   try {
     const extracted = extractGlossaryTermsFromQuestion({
@@ -3596,7 +3629,7 @@ export async function gradeQuizSetInDb(db, { userKey, answers, source = "android
       : null;
 
   const qRes = await db
-    .prepare("SELECT id, no, options, answer FROM questions")
+    .prepare("SELECT id, no, category, options, answer FROM questions")
     .all();
 
   const byId = new Map();
@@ -3612,6 +3645,7 @@ export async function gradeQuizSetInDb(db, { userKey, answers, source = "android
     const qObj = {
       id: row.id,
       no: Number(row.no),
+      category: row.category === "anyone" ? "anyone" : "essential",
       options: parsedOptions,
       answer: Number(row.answer),
     };
@@ -3681,12 +3715,13 @@ export async function gradeQuizSetInDb(db, { userKey, answers, source = "android
       insertStatements.push(
         db
           .prepare(
-            `INSERT INTO submissions (user_key, question_id, selected_option, is_correct, source, quiz_day)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)`
+            `INSERT INTO submissions (user_key, question_id, category, selected_option, is_correct, source, quiz_day)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)`
           )
           .bind(
             trimmedUser,
             targetQuestion.id,
+            targetQuestion.category === "anyone" ? "anyone" : "essential",
             optionValueForDb,
             isCorrect ? 1 : 0,
             source,
@@ -3969,11 +4004,10 @@ export async function getQuizDaysProgressFromDb(
         .prepare(
           `SELECT s.quiz_day, s.question_id, s.is_correct
            FROM submissions s
-           INNER JOIN questions q ON q.id = s.question_id
            WHERE s.user_key = ?1
+             AND s.category = ?2
              AND s.quiz_day IS NOT NULL
              AND s.quiz_day BETWEEN 1 AND 365
-             AND q.category = ?2
            ORDER BY s.quiz_day ASC, s.id DESC`
         )
         .bind(trimmedUser, categoryFilter)
@@ -4120,12 +4154,11 @@ export async function resetUserSubmissionsInDb(
     if (categoryFilter) {
       const rowsRes = await db
         .prepare(
-          `SELECT DISTINCT s.question_id
-           FROM submissions s
-           INNER JOIN questions q ON q.id = s.question_id
-           WHERE s.user_key = ?1 AND s.quiz_day = ?2 AND q.category = ?3`
+          `SELECT DISTINCT question_id
+           FROM submissions
+           WHERE user_key = ?1 AND category = ?2 AND quiz_day = ?3`
         )
-        .bind(trimmedUser, parsedDay, categoryFilter)
+        .bind(trimmedUser, categoryFilter, parsedDay)
         .all();
       resetQuestionIds = (rowsRes?.results || [])
         .map((r) => String(r.question_id ?? "").trim())
@@ -4134,11 +4167,9 @@ export async function resetUserSubmissionsInDb(
       const delRes = await db
         .prepare(
           `DELETE FROM submissions
-           WHERE user_key = ?1
-             AND quiz_day = ?2
-             AND question_id IN (SELECT id FROM questions WHERE category = ?3)`
+           WHERE user_key = ?1 AND category = ?2 AND quiz_day = ?3`
         )
-        .bind(trimmedUser, parsedDay, categoryFilter)
+        .bind(trimmedUser, categoryFilter, parsedDay)
         .run();
       deletedCount = Number(delRes?.meta?.changes ?? 0);
     } else {
