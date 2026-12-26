@@ -4,9 +4,18 @@
  * so both `/openapi.json` and `/docs` stay in sync for frontend developers.
  */
 
-export const API_VERSION = "1.62.0";
+export const API_VERSION = "1.63.0";
 
 export const API_CHANGELOG = [
+  {
+    version: "1.63.0",
+    date: "2026-12-26",
+    summary: "일괄 채점 API(POST /api/grade) 메모리·KV 번들 우선 조회 및 누락 ID만 D1 부분 조회로 전환",
+    changes: [
+      "POST /api/grade (gradeQuizSetInDb)에서 매 호출마다 D1 questions 테이블 전체를 읽던 풀스캔 쿼리(SELECT id, no, category, options, answer FROM questions)를 제거",
+      "워커 인메모리 및 KV questions_bundle을 우선 조회하여 채점(정상 적중 시 D1 questions 읽기 0건)하고, 번들에 없는 신규 문항이 포함된 경우에만 해당 questionId/no만 WHERE id IN (...) / WHERE no IN (...)으로 부분 조회",
+    ],
+  },
   {
     version: "1.62.0",
     date: "2026-12-26",

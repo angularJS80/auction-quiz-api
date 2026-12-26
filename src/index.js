@@ -8989,11 +8989,25 @@ export default {
           return jsonResponse({ ok: false, error: "day는 1 이상 365 이하의 정수여야 합니다." }, 400);
         }
 
+        let preloadedQuestions = null;
+        if (Array.isArray(cachedQuestionsBundleSnapshot?.questions)) {
+          preloadedQuestions = cachedQuestionsBundleSnapshot.questions;
+        } else {
+          const { kv: availableKv } = resolveKvBinding(env);
+          if (availableKv && typeof availableKv.get === "function") {
+            const bundleRes = await getKvQuestionsBundleCached(env, ctx).catch(() => null);
+            if (Array.isArray(bundleRes?.questions)) {
+              preloadedQuestions = bundleRes.questions;
+            }
+          }
+        }
+
         const gradeResult = await gradeQuizSetInDb(env.DB, {
           userKey,
           answers: body.answers,
           source,
           quizDay: parsedQuizDay,
+          preloadedQuestions,
         });
 
         const rawFallbackNickname = String(body.nickname ?? body.nickName ?? "")

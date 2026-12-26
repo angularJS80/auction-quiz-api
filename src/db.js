@@ -3606,7 +3606,38 @@ export async function deleteCommentFromDb(db, commentId, userKey, isAdmin = fals
   return { deleted: true, id: cId, questionId, isComment };
 }
 
-export async function gradeQuizSetInDb(db, { userKey, answers, source = "android", quizDay = null }) {
+function mapQuestionRowForGrading(row) {
+  if (!row || typeof row !== "object") return null;
+  const id = String(row.id ?? "").trim();
+  const no = Number(row.no);
+  const answer = Number(row.answer);
+  let parsedOptions = [];
+  if (Array.isArray(row.options)) {
+    parsedOptions = row.options;
+  } else if (typeof row.options === "string") {
+    try {
+      const val = JSON.parse(row.options);
+      parsedOptions = Array.isArray(val) ? val : [];
+    } catch {
+      parsedOptions = [];
+    }
+  }
+  if (!id || !Number.isInteger(answer) || parsedOptions.length === 0) {
+    return null;
+  }
+  return {
+    id,
+    no,
+    category: row.category === "anyone" ? "anyone" : "essential",
+    options: parsedOptions,
+    answer,
+  };
+}
+
+export async function gradeQuizSetInDb(
+  db,
+  { userKey, answers, source = "android", quizDay = null, preloadedQuestions = null }
+) {
   await ensureQuestionsSchema(db);
 
   const trimmedUser = String(userKey ?? "").trim();
@@ -3628,29 +3659,112 @@ export async function gradeQuizSetInDb(db, { userKey, answers, source = "android
       ? parsedQuizDay
       : null;
 
-  const qRes = await db
-    .prepare("SELECT id, no, category, options, answer FROM questions")
-    .all();
-
   const byId = new Map();
   const byNo = new Map();
-  for (const row of qRes?.results || []) {
-    let parsedOptions = [];
-    try {
-      const val = JSON.parse(row.options);
-      parsedOptions = Array.isArray(val) ? val : [];
-    } catch {
-      parsedOptions = [];
+  if (Array.isArray(preloadedQuestions)) {
+    for (const row of preloadedQuestions) {
+      const qObj = mapQuestionRowForGrading(row);
+      if (!qObj) continue;
+      byId.set(qObj.id, qObj);
+      if (Number.isInteger(qObj.no)) {
+        byNo.set(qObj.no, qObj);
+      }
     }
-    const qObj = {
-      id: row.id,
-      no: Number(row.no),
-      category: row.category === "anyone" ? "anyone" : "essential",
-      options: parsedOptions,
-      answer: Number(row.answer),
-    };
-    byId.set(qObj.id, qObj);
-    byNo.set(qObj.no, qObj);
+  }
+
+  const validatedRawIds = [];
+  for (const item of answers) {
+    if (!item || typeof item !== "object" || Array.isArray(item)) {
+      const err = new Error("answers 배열의 각 항목은 객체여야 합니다.");
+      err.status = 400;
+      throw err;
+    }
+    const rawQuestionId = String(item.questionId ?? item.question_id ?? "").trim();
+    if (!rawQuestionId) {
+      const err = new Error("answers 항목에 questionId 값이 필요합니다.");
+      err.status = 400;
+      throw err;
+    }
+    validatedRawIds.push(rawQuestionId);
+  }
+
+  const missingIdSet = new Set();
+  const missingNoSet = new Set();
+  for (const rawId of validatedRawIds) {
+    if (resolveQuestionForSubmission(rawId, byId, byNo)) continue;
+    missingIdSet.add(rawId);
+    const qMatch = rawId.match(/^q[-_]?0*(\d+)$/i);
+    if (qMatch) {
+      const num = Number(qMatch[1]);
+      missingIdSet.add(`q_${num}`);
+      if (Number.isInteger(num)) missingNoSet.add(num);
+    } else {
+      const numMatch = rawId.match(/^0*(\d+)$/);
+      if (numMatch) {
+        const num = Number(numMatch[1]);
+        if (Number.isInteger(num)) missingNoSet.add(num);
+      }
+    }
+  }
+
+  const CHUNK_SIZE = 80;
+  if (missingIdSet.size > 0) {
+    const missingIds = Array.from(missingIdSet);
+    for (let i = 0; i < missingIds.length; i += CHUNK_SIZE) {
+      const chunk = missingIds.slice(i, i + CHUNK_SIZE);
+      const placeholders = chunk.map((_, idx) => `?${idx + 1}`).join(", ");
+      const qRes = await db
+        .prepare(
+          `SELECT id, no, category, options, answer
+           FROM questions
+           WHERE id IN (${placeholders})`
+        )
+        .bind(...chunk)
+        .all();
+      for (const row of qRes?.results || []) {
+        const qObj = mapQuestionRowForGrading(row);
+        if (!qObj) continue;
+        byId.set(qObj.id, qObj);
+        if (Number.isInteger(qObj.no)) {
+          byNo.set(qObj.no, qObj);
+        }
+      }
+    }
+  }
+
+  const stillMissingNos = new Set();
+  for (const rawId of validatedRawIds) {
+    if (resolveQuestionForSubmission(rawId, byId, byNo)) continue;
+    const qMatch = rawId.match(/^q[-_]?0*(\d+)$/i);
+    const numMatch = qMatch || rawId.match(/^0*(\d+)$/);
+    if (numMatch) {
+      const num = Number(numMatch[1]);
+      if (Number.isInteger(num)) stillMissingNos.add(num);
+    }
+  }
+
+  if (stillMissingNos.size > 0) {
+    const missingNos = Array.from(stillMissingNos);
+    for (let i = 0; i < missingNos.length; i += CHUNK_SIZE) {
+      const chunk = missingNos.slice(i, i + CHUNK_SIZE);
+      const placeholders = chunk.map((_, idx) => `?${idx + 1}`).join(", ");
+      const qRes = await db
+        .prepare(
+          `SELECT id, no, category, options, answer
+           FROM questions
+           WHERE no IN (${placeholders})`
+        )
+        .bind(...chunk)
+        .all();
+      for (const row of qRes?.results || []) {
+        const qObj = mapQuestionRowForGrading(row);
+        if (!qObj) continue;
+        byId.set(qObj.id, qObj);
+        if (Number.isInteger(qObj.no)) {
+          byNo.set(qObj.no, qObj);
+        }
+      }
+    }
   }
 
   const results = [];
@@ -3658,19 +3772,9 @@ export async function gradeQuizSetInDb(db, { userKey, answers, source = "android
   let answeredCount = 0;
   let correctCount = 0;
 
-  for (const item of answers) {
-    if (!item || typeof item !== "object" || Array.isArray(item)) {
-      const err = new Error("answers 배열의 각 항목은 객체여야 합니다.");
-      err.status = 400;
-      throw err;
-    }
-
-    const rawQuestionId = String(item.questionId ?? item.question_id ?? "").trim();
-    if (!rawQuestionId) {
-      const err = new Error("answers 항목에 questionId 값이 필요합니다.");
-      err.status = 400;
-      throw err;
-    }
+  for (let i = 0; i < answers.length; i += 1) {
+    const item = answers[i];
+    const rawQuestionId = validatedRawIds[i];
 
     const targetQuestion = resolveQuestionForSubmission(rawQuestionId, byId, byNo);
     if (!targetQuestion) {
