@@ -4506,14 +4506,27 @@ function getRequestTierDifficultyProfile(index) {
   return { easy: 0, medium: 0, hard: 5, recommendedLevels: ["상"], primaryOrder: ["hard", "medium", "easy"], description: "최고 난이도의 실전 권리분석 문제로 출제됩니다." };
 }
 
-export const RANK_TIERS = REQUEST_TIER_DEFINITIONS.map(([label, group], index) => ({
-  key: `lv${index + 1}`,
-  label: `Lv${index + 1} ${label}`,
-  group,
-  minPoints: index * 1000,
-  maxPoints: index < REQUEST_TIER_DEFINITIONS.length - 1 ? (index + 1) * 1000 - 1 : null,
-  difficultyProfile: getRequestTierDifficultyProfile(index),
-}));
+export const RANK_TIER_BASE_SPAN = 100;
+export const RANK_TIER_GROWTH_FACTOR = 1.3;
+
+export const RANK_TIERS = (() => {
+  let minPoints = 0;
+  return REQUEST_TIER_DEFINITIONS.map(([label, group], index) => {
+    const span = Math.round(RANK_TIER_BASE_SPAN * Math.pow(RANK_TIER_GROWTH_FACTOR, index));
+    const currentMin = minPoints;
+    const isLast = index >= REQUEST_TIER_DEFINITIONS.length - 1;
+    const maxPoints = isLast ? null : currentMin + span - 1;
+    minPoints += span;
+    return {
+      key: `lv${index + 1}`,
+      label: `Lv${index + 1} ${label}`,
+      group,
+      minPoints: currentMin,
+      maxPoints,
+      difficultyProfile: getRequestTierDifficultyProfile(index),
+    };
+  });
+})();
 
 export function normalizeDifficultyLevel(rawLevel) {
   const norm = String(rawLevel ?? "").trim().toLowerCase();
