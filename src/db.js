@@ -43,6 +43,7 @@ CREATE TABLE IF NOT EXISTS questions (
   study_info TEXT NOT NULL DEFAULT '',
   has_study_info INTEGER NOT NULL DEFAULT 0,
   is_comment INTEGER NOT NULL DEFAULT 0,
+  version_no INTEGER NOT NULL DEFAULT 1,
   created_at TEXT NOT NULL DEFAULT (datetime('now')),
   updated_at TEXT NOT NULL DEFAULT (datetime('now'))
 )`;
@@ -61,6 +62,9 @@ CREATE INDEX IF NOT EXISTS idx_questions_has_study_info ON questions (has_study_
 
 export const QUESTIONS_IS_COMMENT_INDEX_SQL = `
 CREATE INDEX IF NOT EXISTS idx_questions_is_comment ON questions (is_comment)`;
+
+export const QUESTIONS_VERSION_NO_INDEX_SQL = `
+CREATE INDEX IF NOT EXISTS idx_questions_version_no ON questions (version_no, no, id)`;
 
 export const SUBMISSIONS_TABLE_SQL = `
 CREATE TABLE IF NOT EXISTS submissions (
@@ -385,6 +389,7 @@ CREATE TABLE IF NOT EXISTS glossary_terms (
   model TEXT,
   lookup_count INTEGER NOT NULL DEFAULT 0,
   has_glossary_desc INTEGER NOT NULL DEFAULT 0,
+  version_no INTEGER NOT NULL DEFAULT 1,
   created_at TEXT NOT NULL DEFAULT (datetime('now')),
   updated_at TEXT NOT NULL DEFAULT (datetime('now'))
 )`;
@@ -400,6 +405,10 @@ ON glossary_terms (updated_at)`;
 export const GLOSSARY_TERMS_HAS_DESC_INDEX_SQL = `
 CREATE INDEX IF NOT EXISTS idx_glossary_terms_has_desc
 ON glossary_terms (has_glossary_desc, lookup_count DESC, id ASC)`;
+
+export const GLOSSARY_TERMS_VERSION_NO_INDEX_SQL = `
+CREATE INDEX IF NOT EXISTS idx_glossary_terms_version_no
+ON glossary_terms (version_no, id)`;
 
 export const APP_VERSIONS_TABLE_SQL = `
 CREATE TABLE IF NOT EXISTS app_versions (
@@ -856,16 +865,17 @@ export async function registerGlossaryTermNamesInDb(
   }
 
   await ensureQuestionsSchema(db);
+  const baseVersionNo = (await getMaxTableVersionNo(db, "glossary_terms")) + 1;
 
   const insertSql = `
     INSERT OR IGNORE INTO glossary_terms (
       term, term_normalized, category, summary, meaning, easy_explanation,
-      auction_point, example, related_terms, source, model, lookup_count, has_glossary_desc, created_at, updated_at
-    ) VALUES (?1, ?2, ?3, '', '', '', '', '', '[]', ?4, NULL, 0, 0, datetime('now'), datetime('now'))
+      auction_point, example, related_terms, source, model, lookup_count, has_glossary_desc, version_no, created_at, updated_at
+    ) VALUES (?1, ?2, ?3, '', '', '', '', '', '[]', ?4, NULL, 0, 0, ?5, datetime('now'), datetime('now'))
   `;
 
-  const statements = newEntries.map((entry) =>
-    db.prepare(insertSql).bind(entry.term, entry.normalized, entry.category, source)
+  const statements = newEntries.map((entry, idx) =>
+    db.prepare(insertSql).bind(entry.term, entry.normalized, entry.category, source, baseVersionNo + idx)
   );
 
   let insertedCount = 0;
@@ -992,6 +1002,11 @@ async function migrateQuestionsColumnsIfNeeded(db) {
       db.prepare("ALTER TABLE questions ADD COLUMN is_comment INTEGER NOT NULL DEFAULT 0")
     );
   }
+  if (!existingCols.has("version_no")) {
+    migrations.push(
+      db.prepare("ALTER TABLE questions ADD COLUMN version_no INTEGER NOT NULL DEFAULT 1")
+    );
+  }
 
   if (migrations.length > 0) {
     await db.batch(migrations);
@@ -1017,6 +1032,7 @@ async function migrateQuestionsColumnsIfNeeded(db) {
   await db.prepare(QUESTIONS_CATEGORY_INDEX_SQL).run();
   await db.prepare(QUESTIONS_HAS_STUDY_INFO_INDEX_SQL).run();
   await db.prepare(QUESTIONS_IS_COMMENT_INDEX_SQL).run();
+  await db.prepare(QUESTIONS_VERSION_NO_INDEX_SQL).run();
 }
 
 async function migrateGlossaryColumnsIfNeeded(db) {
@@ -1028,6 +1044,11 @@ async function migrateGlossaryColumnsIfNeeded(db) {
   if (addedHasGlossaryDesc) {
     migrations.push(
       db.prepare("ALTER TABLE glossary_terms ADD COLUMN has_glossary_desc INTEGER NOT NULL DEFAULT 0")
+    );
+  }
+  if (!existingCols.has("version_no")) {
+    migrations.push(
+      db.prepare("ALTER TABLE glossary_terms ADD COLUMN version_no INTEGER NOT NULL DEFAULT 1")
     );
   }
 
@@ -1043,6 +1064,16 @@ async function migrateGlossaryColumnsIfNeeded(db) {
   }
   await db.prepare(GLOSSARY_TERMS_INDEX_SQL).run();
   await db.prepare(GLOSSARY_TERMS_HAS_DESC_INDEX_SQL).run();
+  await db.prepare(GLOSSARY_TERMS_VERSION_NO_INDEX_SQL).run();
+}
+
+async function getMaxTableVersionNo(db, tableName) {
+  const safeTable = tableName === "glossary_terms" ? "glossary_terms" : "questions";
+  const row = await db
+    .prepare(`SELECT COALESCE(MAX(version_no), 0) AS max_ver FROM ${safeTable}`)
+    .first();
+  const val = Number(row?.max_ver ?? 0);
+  return Number.isFinite(val) && val >= 0 ? Math.trunc(val) : 0;
 }
 
 async function migrateSubmissionsColumnsIfNeeded(db) {
@@ -1102,6 +1133,7 @@ export async function ensureQuestionsSchema(db, options = {}) {
         db.prepare(QUESTIONS_INDEX_SQL),
         db.prepare(QUESTIONS_CATEGORY_INDEX_SQL),
         db.prepare(QUESTIONS_UPDATED_AT_INDEX_SQL),
+        db.prepare(QUESTIONS_VERSION_NO_INDEX_SQL),
         db.prepare(SUBMISSIONS_TABLE_SQL),
         db.prepare(SUBMISSIONS_INDEX_SQL),
         db.prepare(SUBMISSIONS_USER_INDEX_SQL),
@@ -1133,6 +1165,7 @@ export async function ensureQuestionsSchema(db, options = {}) {
         db.prepare(GLOSSARY_TERMS_TABLE_SQL),
         db.prepare(GLOSSARY_TERMS_INDEX_SQL),
         db.prepare(GLOSSARY_TERMS_UPDATED_AT_INDEX_SQL),
+        db.prepare(GLOSSARY_TERMS_VERSION_NO_INDEX_SQL),
         db.prepare(APP_VERSIONS_TABLE_SQL),
         db.prepare(APP_VERSIONS_CURRENT_INDEX_SQL),
         db.prepare(APP_VERSIONS_CREATED_INDEX_SQL),
@@ -1179,10 +1212,11 @@ async function migrateAutoConfigModelsIfNeeded(db) {
 
 export async function seedQuestionsToDb(db, questions, options = {}) {
   await ensureQuestionsSchema(db, { force: true });
+  const baseVersionNo = (await getMaxTableVersionNo(db, "questions")) + 1;
 
   const upsertSql = `
-    INSERT INTO questions (id, no, category, author_key, level, topic, q, options, answer, explain, study_info, has_study_info, updated_at)
-    VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, datetime('now'))
+    INSERT INTO questions (id, no, category, author_key, level, topic, q, options, answer, explain, study_info, has_study_info, version_no, updated_at)
+    VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, datetime('now'))
     ON CONFLICT(id) DO UPDATE SET
       no = excluded.no,
       category = excluded.category,
@@ -1201,10 +1235,11 @@ export async function seedQuestionsToDb(db, questions, options = {}) {
         WHEN excluded.study_info != '' THEN 1
         ELSE questions.has_study_info
       END,
+      version_no = excluded.version_no,
       updated_at = datetime('now')
   `;
 
-  const statements = questions.map((item) => {
+  const statements = questions.map((item, idx) => {
     const studyInfo = String(item.studyInfo ?? item.study_info ?? "").trim();
     const hasStudyInfo = studyInfo !== "" ? 1 : 0;
     return db
@@ -1221,7 +1256,8 @@ export async function seedQuestionsToDb(db, questions, options = {}) {
         Number(item.answer ?? 0),
         String(item.explain ?? ""),
         studyInfo,
-        hasStudyInfo
+        hasStudyInfo,
+        baseVersionNo + idx
       );
   });
 
@@ -1364,6 +1400,7 @@ async function syncQuestionsIsCommentInDb(db, questionIds = []) {
                ) THEN 1
                ELSE 0
              END,
+             version_no = COALESCE((SELECT MAX(version_no) FROM questions), 0) + 1,
              updated_at = datetime('now')
          WHERE id IN (${placeholders})`
       )
@@ -1384,13 +1421,22 @@ export async function getQuestionsFromDb(db, options = {}) {
   await ensureQuestionsSchema(db);
 
   let sql =
-    "SELECT id, no, category, author_key, level, topic, q, options, answer, explain, study_info, is_comment, updated_at FROM questions";
+    "SELECT id, no, category, author_key, level, topic, q, options, answer, explain, study_info, is_comment, version_no, updated_at FROM questions";
   const conditions = [];
   const bindings = [];
 
   if (category === "essential" || category === "anyone") {
     bindings.push(category);
     conditions.push(`category = ?${bindings.length}`);
+  }
+
+  const rawSinceVersion = options.sinceVersion ?? options.since_version ?? options.sinceVersionNo;
+  if (rawSinceVersion !== undefined && rawSinceVersion !== null && String(rawSinceVersion).trim() !== "") {
+    const parsedVersion = Number(rawSinceVersion);
+    if (Number.isInteger(parsedVersion) && parsedVersion >= 0) {
+      bindings.push(parsedVersion);
+      conditions.push(`version_no > ?${bindings.length}`);
+    }
   }
 
   const sinceParam = options.since || options.modifiedAfter || options.sinceUpdatedAt;
@@ -1507,6 +1553,7 @@ export async function getQuestionsFromDb(db, options = {}) {
       answer: Number(row.answer),
       explain: row.explain,
       studyInfo: String(row.study_info ?? ""),
+      versionNo: Number(row.version_no ?? 1),
       updatedAt: row.updated_at || null,
       feedback,
       favoriteCount,
@@ -1522,7 +1569,7 @@ export async function getQuestionByIdFromDb(db, id) {
 
   const row = await db
     .prepare(
-      "SELECT id, no, category, author_key, level, topic, q, options, answer, explain, study_info, is_comment, updated_at FROM questions WHERE id = ?1 LIMIT 1"
+      "SELECT id, no, category, author_key, level, topic, q, options, answer, explain, study_info, is_comment, version_no, updated_at FROM questions WHERE id = ?1 LIMIT 1"
     )
     .bind(trimmedId)
     .first();
@@ -1551,6 +1598,7 @@ export async function getQuestionByIdFromDb(db, id) {
     answer: Number(row.answer),
     explain: row.explain,
     studyInfo: String(row.study_info ?? ""),
+    versionNo: Number(row.version_no ?? 1),
     updatedAt: row.updated_at || null,
     isComment: Boolean(row.is_comment),
   };
@@ -1561,7 +1609,7 @@ export async function getQuestionsMissingStudyInfoFromDb(db, limit = 10) {
   const safeLimit = Math.min(Math.max(Number(limit) || 10, 1), 20);
   const res = await db
     .prepare(
-      `SELECT id, no, category, author_key, level, topic, q, options, answer, explain, study_info, is_comment
+      `SELECT id, no, category, author_key, level, topic, q, options, answer, explain, study_info, is_comment, version_no
        FROM questions
        WHERE has_study_info = 0
        ORDER BY no ASC, id ASC
@@ -1594,9 +1642,56 @@ export async function getQuestionsMissingStudyInfoFromDb(db, limit = 10) {
       answer: Number(row.answer),
       explain: row.explain,
       studyInfo: String(row.study_info ?? ""),
+      versionNo: Number(row.version_no ?? 1),
       isComment: Boolean(row.is_comment),
     };
   });
+}
+
+function mapQuestionDeltaRow(row) {
+  let parsedOptions = [];
+  try {
+    const val = JSON.parse(row.options);
+    parsedOptions = Array.isArray(val) ? val : [];
+  } catch {
+    parsedOptions = [];
+  }
+  const normalizedCategory = row.category === "anyone" ? "anyone" : "essential";
+  return {
+    id: row.id,
+    no: Number(row.no),
+    category: normalizedCategory,
+    categoryLabel: getCategoryLabel(normalizedCategory),
+    authorKey: row.author_key || "admin",
+    level: row.level,
+    topic: row.topic,
+    q: row.q,
+    options: parsedOptions,
+    answer: Number(row.answer),
+    explain: row.explain,
+    studyInfo: String(row.study_info ?? ""),
+    versionNo: Number(row.version_no ?? 1),
+    updatedAt: row.updated_at || null,
+    isComment: Boolean(row.is_comment),
+  };
+}
+
+export async function getQuestionsSinceVersionFromDb(db, sinceVersionNo) {
+  await ensureQuestionsSchema(db);
+  const parsed = Number(sinceVersionNo);
+  if (!Number.isInteger(parsed) || parsed < 0) return [];
+
+  const res = await db
+    .prepare(
+      `SELECT id, no, category, author_key, level, topic, q, options, answer, explain, study_info, is_comment, version_no, updated_at
+       FROM questions
+       WHERE version_no > ?1
+       ORDER BY version_no ASC, no ASC, id ASC`
+    )
+    .bind(parsed)
+    .all();
+
+  return (res?.results || []).map(mapQuestionDeltaRow);
 }
 
 export async function getQuestionsUpdatedSinceFromDb(db, sinceUpdatedAt) {
@@ -1606,7 +1701,7 @@ export async function getQuestionsUpdatedSinceFromDb(db, sinceUpdatedAt) {
 
   const res = await db
     .prepare(
-      `SELECT id, no, category, author_key, level, topic, q, options, answer, explain, study_info, is_comment, updated_at
+      `SELECT id, no, category, author_key, level, topic, q, options, answer, explain, study_info, is_comment, version_no, updated_at
        FROM questions
        WHERE updated_at >= ?1
        ORDER BY no ASC, id ASC`
@@ -1614,34 +1709,7 @@ export async function getQuestionsUpdatedSinceFromDb(db, sinceUpdatedAt) {
     .bind(normalizedSince)
     .all();
 
-  const rows = res?.results || [];
-
-  return rows.map((row) => {
-    let parsedOptions = [];
-    try {
-      const val = JSON.parse(row.options);
-      parsedOptions = Array.isArray(val) ? val : [];
-    } catch {
-      parsedOptions = [];
-    }
-    const normalizedCategory = row.category === "anyone" ? "anyone" : "essential";
-    return {
-      id: row.id,
-      no: Number(row.no),
-      category: normalizedCategory,
-      categoryLabel: getCategoryLabel(normalizedCategory),
-      authorKey: row.author_key || "admin",
-      level: row.level,
-      topic: row.topic,
-      q: row.q,
-      options: parsedOptions,
-      answer: Number(row.answer),
-      explain: row.explain,
-      studyInfo: String(row.study_info ?? ""),
-      updatedAt: row.updated_at || null,
-      isComment: Boolean(row.is_comment),
-    };
-  });
+  return (res?.results || []).map(mapQuestionDeltaRow);
 }
 
 export async function getExistingQuestionIdsSubsetFromDb(db, ids = []) {
@@ -1668,11 +1736,14 @@ export async function updateQuestionStudyInfoBatchInDb(db, entries, options = {}
 
   if (validEntries.length === 0) return 0;
 
-  const statements = validEntries.map((entry) => {
+  const baseVersionNo = (await getMaxTableVersionNo(db, "questions")) + 1;
+  const statements = validEntries.map((entry, idx) => {
     const hasStudyInfo = entry.studyInfo !== "" ? 1 : 0;
     return db
-      .prepare("UPDATE questions SET study_info = ?1, has_study_info = ?2, updated_at = datetime('now') WHERE id = ?3")
-      .bind(entry.studyInfo, hasStudyInfo, entry.id);
+      .prepare(
+        "UPDATE questions SET study_info = ?1, has_study_info = ?2, version_no = ?3, updated_at = datetime('now') WHERE id = ?4"
+      )
+      .bind(entry.studyInfo, hasStudyInfo, baseVersionNo + idx, entry.id);
   });
 
   const BATCH_SIZE = 50;
@@ -1744,11 +1815,12 @@ export async function insertQuestionToDb(db, input, options = {}) {
   const authorKey = String(input.authorKey ?? (category === "anyone" ? "anonymous" : "admin")).trim() || "admin";
   const studyInfo = String(input.studyInfo ?? input.study_info ?? "").trim();
   const hasStudyInfo = studyInfo !== "" ? 1 : 0;
+  const nextVersionNo = (await getMaxTableVersionNo(db, "questions")) + 1;
 
   await db
     .prepare(
-      `INSERT INTO questions (id, no, category, author_key, level, topic, q, options, answer, explain, study_info, has_study_info, created_at, updated_at)
-       VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, datetime('now'), datetime('now'))`
+      `INSERT INTO questions (id, no, category, author_key, level, topic, q, options, answer, explain, study_info, has_study_info, version_no, created_at, updated_at)
+       VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, datetime('now'), datetime('now'))`
     )
     .bind(
       nextId,
@@ -1762,7 +1834,8 @@ export async function insertQuestionToDb(db, input, options = {}) {
       input.answer,
       input.explain,
       studyInfo,
-      hasStudyInfo
+      hasStudyInfo,
+      nextVersionNo
     )
     .run();
 
@@ -1808,6 +1881,7 @@ export async function insertQuestionToDb(db, input, options = {}) {
       answer: input.answer,
       explain: input.explain,
       studyInfo,
+      versionNo: nextVersionNo,
       isComment: false,
     },
   };
@@ -1875,11 +1949,13 @@ export async function updateQuestionInDb(db, id, patch, options = {}) {
     }
   }
 
+  const nextVersionNo = (await getMaxTableVersionNo(db, "questions")) + 1;
+
   await db
     .prepare(
       `UPDATE questions
-       SET no = ?1, category = ?2, author_key = ?3, level = ?4, topic = ?5, q = ?6, options = ?7, answer = ?8, explain = ?9, study_info = ?10, has_study_info = ?11, updated_at = datetime('now')
-       WHERE id = ?12`
+       SET no = ?1, category = ?2, author_key = ?3, level = ?4, topic = ?5, q = ?6, options = ?7, answer = ?8, explain = ?9, study_info = ?10, has_study_info = ?11, version_no = ?12, updated_at = datetime('now')
+       WHERE id = ?13`
     )
     .bind(
       nextNo,
@@ -1893,6 +1969,7 @@ export async function updateQuestionInDb(db, id, patch, options = {}) {
       nextExplain,
       nextStudyInfo,
       nextStudyInfo !== "" ? 1 : 0,
+      nextVersionNo,
       id
     )
     .run();
@@ -1941,6 +2018,7 @@ export async function updateQuestionInDb(db, id, patch, options = {}) {
     answer: nextAnswer,
     explain: nextExplain,
     studyInfo: nextStudyInfo,
+    versionNo: nextVersionNo,
     isComment: Boolean(existing.is_comment),
   };
 }
@@ -1949,17 +2027,21 @@ export async function resetQuestionsInDb(db, defaultQuestions, options = {}) {
   const { reseed = true } = options;
   await ensureQuestionsSchema(db, { force: true });
 
-  const beforeRow = await db.prepare("SELECT COUNT(*) AS count FROM questions").first();
+  const [beforeRow, prevMaxVersion] = await Promise.all([
+    db.prepare("SELECT COUNT(*) AS count FROM questions").first(),
+    getMaxTableVersionNo(db, "questions"),
+  ]);
   const deletedCount = Number(beforeRow?.count ?? 0);
+  const baseVersionNo = prevMaxVersion + 1;
 
   const statements = [db.prepare("DELETE FROM questions")];
 
   if (reseed && Array.isArray(defaultQuestions) && defaultQuestions.length > 0) {
     const insertSql = `
-      INSERT INTO questions (id, no, category, author_key, level, topic, q, options, answer, explain, study_info, has_study_info, created_at, updated_at)
-      VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, datetime('now'), datetime('now'))
+      INSERT INTO questions (id, no, category, author_key, level, topic, q, options, answer, explain, study_info, has_study_info, version_no, created_at, updated_at)
+      VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, datetime('now'), datetime('now'))
     `;
-    for (const item of defaultQuestions) {
+    defaultQuestions.forEach((item, idx) => {
       const studyInfo = String(item.studyInfo ?? item.study_info ?? "").trim();
       const hasStudyInfo = studyInfo !== "" ? 1 : 0;
       statements.push(
@@ -1977,10 +2059,11 @@ export async function resetQuestionsInDb(db, defaultQuestions, options = {}) {
             Number(item.answer ?? 0),
             String(item.explain ?? ""),
             studyInfo,
-            hasStudyInfo
+            hasStudyInfo,
+            baseVersionNo + idx
           )
       );
-    }
+    });
   }
 
   await db.batch(statements);
@@ -2275,7 +2358,7 @@ export async function saveQuestionFeedbackToDb(db, questionId, userKey, rawReact
   if (currentCategory === "anyone" && likes >= 100) {
     await db
       .prepare(
-        "UPDATE questions SET category = 'essential', updated_at = datetime('now') WHERE id = ?1 AND category = 'anyone'"
+        "UPDATE questions SET category = 'essential', version_no = COALESCE((SELECT MAX(version_no) FROM questions), 0) + 1, updated_at = datetime('now') WHERE id = ?1 AND category = 'anyone'"
       )
       .bind(trimmedQId)
       .run();
@@ -2394,6 +2477,8 @@ export async function shuffleQuestionsAnswersInDb(db, config = {}) {
   shuffleArrayInPlace(slotPool);
 
   const updateStatements = [];
+  const baseVersionNo = targets.length > 0 ? (await getMaxTableVersionNo(db, "questions")) + 1 : 0;
+
   for (let i = 0; i < targets.length; i++) {
     const { row, opts, ans } = targets[i];
     const correctText = opts[ans];
@@ -2420,10 +2505,10 @@ export async function shuffleQuestionsAnswersInDb(db, config = {}) {
       db
         .prepare(
           `UPDATE questions
-           SET options = ?1, answer = ?2, explain = ?3, updated_at = datetime('now')
-           WHERE id = ?4`
+           SET options = ?1, answer = ?2, explain = ?3, version_no = ?4, updated_at = datetime('now')
+           WHERE id = ?5`
         )
-        .bind(JSON.stringify(newOptions), newAnswer, nextExplain, row.id)
+        .bind(JSON.stringify(newOptions), newAnswer, nextExplain, baseVersionNo + i, row.id)
     );
   }
 
@@ -3555,13 +3640,30 @@ export async function getGlossaryTermsMissingDescriptionFromDb(db, limit = 5) {
   const res = await db
     .prepare(
       `SELECT id, term, term_normalized, category, summary, meaning, easy_explanation,
-              auction_point, example, related_terms, source, model, lookup_count, has_glossary_desc, created_at, updated_at
+              auction_point, example, related_terms, source, model, lookup_count, has_glossary_desc, version_no, created_at, updated_at
        FROM glossary_terms
        WHERE has_glossary_desc = 0
        ORDER BY lookup_count DESC, id ASC
        LIMIT ?1`
     )
     .bind(safeLimit)
+    .all();
+  return (res?.results || []).map(formatGlossaryRow);
+}
+
+export async function getGlossaryTermsSinceVersionFromDb(db, sinceVersionNo) {
+  await ensureQuestionsSchema(db);
+  const parsed = Number(sinceVersionNo);
+  if (!Number.isInteger(parsed) || parsed < 0) return [];
+  const res = await db
+    .prepare(
+      `SELECT id, term, term_normalized, category, summary, meaning, easy_explanation,
+              auction_point, example, related_terms, source, model, lookup_count, has_glossary_desc, version_no, created_at, updated_at
+       FROM glossary_terms
+       WHERE version_no > ?1
+       ORDER BY version_no ASC, id ASC`
+    )
+    .bind(parsed)
     .all();
   return (res?.results || []).map(formatGlossaryRow);
 }
@@ -3573,7 +3675,7 @@ export async function getGlossaryTermsUpdatedSinceFromDb(db, sinceUpdatedAt) {
   const res = await db
     .prepare(
       `SELECT id, term, term_normalized, category, summary, meaning, easy_explanation,
-              auction_point, example, related_terms, source, model, lookup_count, has_glossary_desc, created_at, updated_at
+              auction_point, example, related_terms, source, model, lookup_count, has_glossary_desc, version_no, created_at, updated_at
        FROM glossary_terms
        WHERE updated_at >= ?1
        ORDER BY id ASC`
@@ -3781,7 +3883,7 @@ export async function addCommentToDb(db, questionId, userKey, content, options =
   if (!Number(qRow.is_comment)) {
     await db
       .prepare(
-        "UPDATE questions SET is_comment = 1, updated_at = datetime('now') WHERE id = ?1 AND is_comment != 1"
+        "UPDATE questions SET is_comment = 1, version_no = COALESCE((SELECT MAX(version_no) FROM questions), 0) + 1, updated_at = datetime('now') WHERE id = ?1 AND is_comment != 1"
       )
       .bind(trimmedQId)
       .run();
@@ -3861,6 +3963,7 @@ export async function deleteCommentFromDb(db, commentId, userKey, isAdmin = fals
                  ) THEN 1
                  ELSE 0
                END,
+               version_no = COALESCE((SELECT MAX(version_no) FROM questions), 0) + 1,
                updated_at = datetime('now')
            WHERE id = ?1`
         )
@@ -7878,6 +7981,7 @@ function formatGlossaryRow(row) {
     source: String(row.source || "seed"),
     model: row.model ? String(row.model) : null,
     lookupCount: Number(row.lookup_count ?? 0),
+    versionNo: Number(row.version_no ?? 1),
     createdAt: row.created_at || null,
     updatedAt: row.updated_at || null,
   };
@@ -7892,11 +7996,11 @@ export async function seedGlossaryTermsIfEmpty(db) {
   const sql = `
     INSERT OR IGNORE INTO glossary_terms (
       term, term_normalized, category, summary, meaning, easy_explanation,
-      auction_point, example, related_terms, source, model, lookup_count, has_glossary_desc
-    ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 'seed', NULL, 0, ?10)
+      auction_point, example, related_terms, source, model, lookup_count, has_glossary_desc, version_no
+    ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 'seed', NULL, 0, ?10, ?11)
   `;
 
-  const statements = SEED_GLOSSARY_TERMS.map((item) => {
+  const statements = SEED_GLOSSARY_TERMS.map((item, idx) => {
     const normalized = normalizeGlossaryTermKey(item.term);
     const hasGlossaryDesc =
       String(item.summary ?? "").trim() !== "" && String(item.meaning ?? "").trim() !== "" ? 1 : 0;
@@ -7912,7 +8016,8 @@ export async function seedGlossaryTermsIfEmpty(db) {
         item.auctionPoint || "",
         item.example || "",
         JSON.stringify(Array.isArray(item.relatedTerms) ? item.relatedTerms : []),
-        hasGlossaryDesc
+        hasGlossaryDesc,
+        idx + 1
       );
   });
 
@@ -7942,7 +8047,7 @@ export async function getGlossaryTermFromDb(db, rawTerm, { incrementLookup = fal
   const row = await db
     .prepare(
       `SELECT id, term, term_normalized, category, summary, meaning, easy_explanation,
-              auction_point, example, related_terms, source, model, lookup_count, has_glossary_desc, created_at, updated_at
+              auction_point, example, related_terms, source, model, lookup_count, has_glossary_desc, version_no, created_at, updated_at
        FROM glossary_terms
        WHERE term_normalized = ?1
        LIMIT 1`
@@ -7975,6 +8080,7 @@ export async function listGlossaryTermsFromDb(
     since = null,
     modifiedAfter = null,
     sinceUpdatedAt = null,
+    sinceVersion = null,
     includeStats = true,
     includeTotal = true,
   } = {}
@@ -7986,6 +8092,14 @@ export async function listGlossaryTermsFromDb(
 
   const conditions = [];
   const bindings = [];
+
+  if (sinceVersion !== undefined && sinceVersion !== null && String(sinceVersion).trim() !== "") {
+    const parsedVersion = Number(sinceVersion);
+    if (Number.isInteger(parsedVersion) && parsedVersion >= 0) {
+      bindings.push(parsedVersion);
+      conditions.push(`version_no > ?${bindings.length}`);
+    }
+  }
 
   const sinceParam = since || modifiedAfter || sinceUpdatedAt;
   const normalizedSince = normalizeSqliteUtcDateTime(sinceParam);
@@ -8065,7 +8179,7 @@ export async function listGlossaryTermsFromDb(
     db
       .prepare(
         `SELECT id, term, term_normalized, category, summary, meaning, easy_explanation,
-                auction_point, example, related_terms, source, model, lookup_count, has_glossary_desc, created_at, updated_at
+                auction_point, example, related_terms, source, model, lookup_count, has_glossary_desc, version_no, created_at, updated_at
          FROM glossary_terms
          ${whereClause}
          ORDER BY lookup_count DESC, (1 - has_glossary_desc) ASC, id ASC
@@ -8129,24 +8243,27 @@ export async function upsertGlossaryTermToDb(db, data) {
     if (existing) {
       return existing;
     }
+    const nextVersionNo = (await getMaxTableVersionNo(db, "glossary_terms")) + 1;
     await db
       .prepare(
         `INSERT OR IGNORE INTO glossary_terms (
            term, term_normalized, category, summary, meaning, easy_explanation,
-           auction_point, example, related_terms, source, model, lookup_count, has_glossary_desc, created_at, updated_at
-         ) VALUES (?1, ?2, ?3, '', '', '', '', '', '[]', ?4, NULL, 0, 0, datetime('now'), datetime('now'))`
+           auction_point, example, related_terms, source, model, lookup_count, has_glossary_desc, version_no, created_at, updated_at
+         ) VALUES (?1, ?2, ?3, '', '', '', '', '', '[]', ?4, NULL, 0, 0, ?5, datetime('now'), datetime('now'))`
       )
-      .bind(term, normalized, category, source)
+      .bind(term, normalized, category, source, nextVersionNo)
       .run();
     return getGlossaryTermFromDb(db, term, { incrementLookup: false });
   }
+
+  const nextVersionNo = (await getMaxTableVersionNo(db, "glossary_terms")) + 1;
 
   await db
     .prepare(
       `INSERT INTO glossary_terms (
          term, term_normalized, category, summary, meaning, easy_explanation,
-         auction_point, example, related_terms, source, model, lookup_count, has_glossary_desc, created_at, updated_at
-       ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, datetime('now'), datetime('now'))
+         auction_point, example, related_terms, source, model, lookup_count, has_glossary_desc, version_no, created_at, updated_at
+       ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?15, datetime('now'), datetime('now'))
        ON CONFLICT(term_normalized) DO UPDATE SET
          term = excluded.term,
          category = excluded.category,
@@ -8163,6 +8280,7 @@ export async function upsertGlossaryTermToDb(db, data) {
            ELSE glossary_terms.lookup_count
          END,
          has_glossary_desc = excluded.has_glossary_desc,
+         version_no = excluded.version_no,
          updated_at = datetime('now')`
     )
     .bind(
@@ -8179,7 +8297,8 @@ export async function upsertGlossaryTermToDb(db, data) {
       model,
       incrementLookup ? 1 : 0,
       hasGlossaryDesc,
-      incrementLookup ? 1 : 0
+      incrementLookup ? 1 : 0,
+      nextVersionNo
     )
     .run();
 

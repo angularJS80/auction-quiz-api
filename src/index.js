@@ -22,6 +22,7 @@ import {
   getCommentsForQuestionFromDb,
   getExistingGlossaryIdsSubsetFromDb,
   getExistingQuestionIdsSubsetFromDb,
+  getGlossaryTermsSinceVersionFromDb,
   getGlossaryTermsUpdatedSinceFromDb,
   getKstDayOfYear,
   getQuestionByIdFromDb,
@@ -29,6 +30,7 @@ import {
   getQuestionsFromDb,
   getQuestionsMissingStudyInfoFromDb,
   getQuestionsSchemaStatus,
+  getQuestionsSinceVersionFromDb,
   getQuestionsUpdatedSinceFromDb,
   getQuestionsWithStatsFromDb,
   getSubmissionAggregatesFromDb,
@@ -266,6 +268,26 @@ export function isAnonymousCleanupBatchEnabled(env) {
 function formatUtcSqliteDateTime(ms = Date.now()) {
   const safeMs = Number.isFinite(ms) ? ms : Date.now();
   return new Date(safeMs).toISOString().slice(0, 19).replace("T", " ");
+}
+
+function getMaxItemVersionNo(items) {
+  if (!Array.isArray(items) || items.length === 0) return 0;
+  let maxVer = 0;
+  for (const item of items) {
+    const v = Number(item?.versionNo ?? item?.version_no ?? 0);
+    if (Number.isInteger(v) && v > maxVer) {
+      maxVer = v;
+    }
+  }
+  return maxVer;
+}
+
+function parseSyncedVersionNo(rawVal) {
+  if (rawVal === undefined || rawVal === null || String(rawVal).trim() === "") {
+    return null;
+  }
+  const n = Number(rawVal);
+  return Number.isInteger(n) && n >= 0 ? n : null;
 }
 
 function resetQuestionCommentFlagCacheIfDbChanged(db) {
@@ -674,6 +696,7 @@ async function getKvQuestionsBundleCached(env, ctx = null) {
       questions: cachedQuestionsBundleSnapshot.questions,
       serverUpdatedAt: cachedQuestionsBundleSnapshot.serverUpdatedAt,
       syncedAtSqlite: cachedQuestionsBundleSnapshot.syncedAtSqlite || null,
+      syncedVersionNo: cachedQuestionsBundleSnapshot.syncedVersionNo ?? null,
       version: cachedQuestionsBundleSnapshot.version,
       source: "kv_memory",
     };
@@ -682,6 +705,7 @@ async function getKvQuestionsBundleCached(env, ctx = null) {
   let questions = null;
   let serverUpdatedAt = null;
   let syncedAtSqlite = null;
+  let syncedVersionNo = null;
   let version = null;
   let source = "kv";
 
@@ -693,6 +717,7 @@ async function getKvQuestionsBundleCached(env, ctx = null) {
         questions = parsed.questions.map((q) => stripUserSubmissionFields(q));
         serverUpdatedAt = parsed.serverUpdatedAt || parsed.updatedAt || null;
         syncedAtSqlite = parsed.syncedAtSqlite || null;
+        syncedVersionNo = parseSyncedVersionNo(parsed.syncedVersionNo);
         version = parsed.version || null;
         source = "kv";
       }
@@ -709,6 +734,7 @@ async function getKvQuestionsBundleCached(env, ctx = null) {
       source = "db";
       serverUpdatedAt = getLatestUpdatedAtIso(questions, null);
       syncedAtSqlite = formatUtcSqliteDateTime(nowMs - 2000);
+      syncedVersionNo = getMaxItemVersionNo(questions);
       version = `db_${nowMs}`;
     } catch (dbErr) {
       console.error("[KV_CACHE] D1 fallback read failed:", dbErr);
@@ -721,6 +747,7 @@ async function getKvQuestionsBundleCached(env, ctx = null) {
       questions,
       serverUpdatedAt: serverUpdatedAt || null,
       syncedAtSqlite: syncedAtSqlite || null,
+      syncedVersionNo,
       version,
       fetchedAtMs: nowMs,
     };
@@ -732,6 +759,7 @@ async function getKvQuestionsBundleCached(env, ctx = null) {
     questions,
     serverUpdatedAt: serverUpdatedAt || null,
     syncedAtSqlite: syncedAtSqlite || null,
+    syncedVersionNo,
     version,
     source: Array.isArray(questions) ? source : "db",
   };
@@ -885,6 +913,7 @@ async function getKvGlossaryBundleCached(env, ctx = null) {
       items: cachedGlossaryBundleSnapshot.items,
       serverUpdatedAt: cachedGlossaryBundleSnapshot.serverUpdatedAt,
       syncedAtSqlite: cachedGlossaryBundleSnapshot.syncedAtSqlite || null,
+      syncedVersionNo: cachedGlossaryBundleSnapshot.syncedVersionNo ?? null,
       version: cachedGlossaryBundleSnapshot.version,
       source: "kv_memory",
     };
@@ -893,6 +922,7 @@ async function getKvGlossaryBundleCached(env, ctx = null) {
   let items = null;
   let serverUpdatedAt = null;
   let syncedAtSqlite = null;
+  let syncedVersionNo = null;
   let version = null;
   let source = "kv";
 
@@ -904,6 +934,7 @@ async function getKvGlossaryBundleCached(env, ctx = null) {
         items = parsed.items;
         serverUpdatedAt = parsed.serverUpdatedAt || parsed.updatedAt || null;
         syncedAtSqlite = parsed.syncedAtSqlite || null;
+        syncedVersionNo = parseSyncedVersionNo(parsed.syncedVersionNo);
         version = parsed.version || null;
         source = "kv";
       }
@@ -918,6 +949,7 @@ async function getKvGlossaryBundleCached(env, ctx = null) {
       source = "db";
       serverUpdatedAt = getLatestUpdatedAtIso(items, new Date(nowMs).toISOString());
       syncedAtSqlite = formatUtcSqliteDateTime(nowMs - 2000);
+      syncedVersionNo = getMaxItemVersionNo(items);
       version = `db_${nowMs}`;
     } catch (dbErr) {
       console.error("[KV_CACHE] glossary D1 fallback read failed:", dbErr);
@@ -930,6 +962,7 @@ async function getKvGlossaryBundleCached(env, ctx = null) {
       items,
       serverUpdatedAt: serverUpdatedAt || null,
       syncedAtSqlite: syncedAtSqlite || null,
+      syncedVersionNo,
       version,
       fetchedAtMs: nowMs,
     };
@@ -941,6 +974,7 @@ async function getKvGlossaryBundleCached(env, ctx = null) {
     items,
     serverUpdatedAt: serverUpdatedAt || null,
     syncedAtSqlite: syncedAtSqlite || null,
+    syncedVersionNo,
     version,
     source: Array.isArray(items) ? source : "db",
   };
@@ -986,17 +1020,22 @@ async function getQuestionsKvWithUnsyncedDelta(env, ctx = null, { fresh = false 
     };
   }
 
-  const sinceSqlite = resolveDeltaSinceSqlite(bundleRes.syncedAtSqlite, bundleRes.serverUpdatedAt);
-  if (!sinceSqlite) {
-    const rawQuestions = await getQuestionsFromDb(env.DB, {});
-    return {
-      questions: rawQuestions.map((q) => stripUserSubmissionFields(q)),
-      source: "db",
-      deltaCount: 0,
-    };
+  let deltaRows;
+  if (bundleRes.syncedVersionNo !== null && bundleRes.syncedVersionNo !== undefined) {
+    deltaRows = await getQuestionsSinceVersionFromDb(env.DB, bundleRes.syncedVersionNo);
+  } else {
+    const sinceSqlite = resolveDeltaSinceSqlite(bundleRes.syncedAtSqlite, bundleRes.serverUpdatedAt);
+    if (!sinceSqlite) {
+      const rawQuestions = await getQuestionsFromDb(env.DB, {});
+      return {
+        questions: rawQuestions.map((q) => stripUserSubmissionFields(q)),
+        source: "db",
+        deltaCount: 0,
+      };
+    }
+    deltaRows = await getQuestionsUpdatedSinceFromDb(env.DB, sinceSqlite);
   }
 
-  const deltaRows = await getQuestionsUpdatedSinceFromDb(env.DB, sinceSqlite);
   if (deltaRows.length === 0) {
     return {
       questions: bundleRes.questions,
@@ -1049,13 +1088,18 @@ async function getGlossaryKvWithUnsyncedDelta(env, ctx = null, { fresh = false }
     };
   }
 
-  const sinceSqlite = resolveDeltaSinceSqlite(bundleRes.syncedAtSqlite, bundleRes.serverUpdatedAt);
-  if (!sinceSqlite) {
-    const items = await fetchAllGlossaryTermsForBundle(env.DB);
-    return { items, source: "db", deltaCount: 0 };
+  let deltaRows;
+  if (bundleRes.syncedVersionNo !== null && bundleRes.syncedVersionNo !== undefined) {
+    deltaRows = await getGlossaryTermsSinceVersionFromDb(env.DB, bundleRes.syncedVersionNo);
+  } else {
+    const sinceSqlite = resolveDeltaSinceSqlite(bundleRes.syncedAtSqlite, bundleRes.serverUpdatedAt);
+    if (!sinceSqlite) {
+      const items = await fetchAllGlossaryTermsForBundle(env.DB);
+      return { items, source: "db", deltaCount: 0 };
+    }
+    deltaRows = await getGlossaryTermsUpdatedSinceFromDb(env.DB, sinceSqlite);
   }
 
-  const deltaRows = await getGlossaryTermsUpdatedSinceFromDb(env.DB, sinceSqlite);
   if (deltaRows.length === 0) {
     return {
       items: bundleRes.items,
@@ -1557,11 +1601,15 @@ async function syncAllBundlesToKv(env, { syncedBy = "system", trigger = "manual"
   const questionsServerUpdatedAt =
     parseIsoOrSqliteMs(latestQ) >= nowMs ? latestQ : nowIso;
   const glossaryServerUpdatedAt = getLatestUpdatedAtIso(glossaryItems, nowIso);
+  const syncedQuestionsVersionNo = getMaxItemVersionNo(questions);
+  const syncedGlossaryVersionNo = getMaxItemVersionNo(glossaryItems);
 
   const meta = {
     version,
     updatedAt: nowIso,
     syncedAtSqlite,
+    syncedQuestionsVersionNo,
+    syncedGlossaryVersionNo,
     serverUpdatedAt: questionsServerUpdatedAt,
     questionsServerUpdatedAt,
     glossaryServerUpdatedAt,
@@ -1582,6 +1630,7 @@ async function syncAllBundlesToKv(env, { syncedBy = "system", trigger = "manual"
         etag: meta.etag,
         updatedAt: nowIso,
         syncedAtSqlite,
+        syncedVersionNo: syncedQuestionsVersionNo,
         serverUpdatedAt: questionsServerUpdatedAt,
         count: questions.length,
         questions,
@@ -1593,6 +1642,7 @@ async function syncAllBundlesToKv(env, { syncedBy = "system", trigger = "manual"
         version,
         updatedAt: nowIso,
         syncedAtSqlite,
+        syncedVersionNo: syncedGlossaryVersionNo,
         serverUpdatedAt: glossaryServerUpdatedAt,
         count: glossaryItems.length,
         items: glossaryItems,
@@ -1607,6 +1657,7 @@ async function syncAllBundlesToKv(env, { syncedBy = "system", trigger = "manual"
     questions,
     serverUpdatedAt: questionsServerUpdatedAt,
     syncedAtSqlite,
+    syncedVersionNo: syncedQuestionsVersionNo,
     version,
     fetchedAtMs: Date.now(),
   };
@@ -1616,6 +1667,7 @@ async function syncAllBundlesToKv(env, { syncedBy = "system", trigger = "manual"
     items: glossaryItems,
     serverUpdatedAt: glossaryServerUpdatedAt,
     syncedAtSqlite,
+    syncedVersionNo: syncedGlossaryVersionNo,
     version,
     fetchedAtMs: Date.now(),
   };
@@ -1640,6 +1692,8 @@ async function syncAllBundlesToKv(env, { syncedBy = "system", trigger = "manual"
     etag: meta.etag,
     syncedAt: nowIso,
     syncedAtSqlite,
+    syncedQuestionsVersionNo,
+    syncedGlossaryVersionNo,
     serverUpdatedAt: questionsServerUpdatedAt,
     questionsServerUpdatedAt,
     glossaryServerUpdatedAt,

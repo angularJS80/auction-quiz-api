@@ -4,9 +4,19 @@
  * so both `/openapi.json` and `/docs` stay in sync for frontend developers.
  */
 
-export const API_VERSION = "1.65.0";
+export const API_VERSION = "1.66.0";
 
 export const API_CHANGELOG = [
+  {
+    version: "1.66.0",
+    date: "2026-12-26",
+    summary: "questions·glossary_terms 테이블 version_no 컬럼·복합 인덱스 도입 및 KV 증분 동기화 조건 전환",
+    changes: [
+      "questions(idx_questions_version_no ON (version_no, no, id)) 및 glossary_terms(idx_glossary_terms_version_no ON (version_no, id)) 테이블에 단조 증가 정수 버전 컬럼 version_no와 복합 인덱스를 추가하고, 모든 생성·수정·시드·리셋·보기섞기·댓글플래그 갱신 경로에서 version_no를 자동 갱신(단순 용어 조회 lookup_count 증가는 제외)",
+      "POST /api/admin/cache/sync-kv 실행 시 questions_bundle·glossary_bundle에 syncedVersionNo를, cache_meta에 syncedQuestionsVersionNo·syncedGlossaryVersionNo를 저장",
+      "getQuestionsKvWithUnsyncedDelta·getGlossaryKvWithUnsyncedDelta의 D1 증분 조회를 비인덱스/문자열 시각 비교(updated_at >= ?1)에서 인덱스 범위 스캔(WHERE version_no > ?1 ORDER BY version_no ASC, ...)으로 전환(기존 syncedVersionNo 미보유 번들은 차기 sync-kv 전까지 updated_at 폴백 호환)",
+    ],
+  },
   {
     version: "1.65.0",
     date: "2026-12-26",
@@ -3710,6 +3720,8 @@ export function getOpenApiSpec(serverOrigin = "") {
                       version: "v_1766576400000",
                       etag: "\"a1b2c3d4e5f60718\"",
                       updatedAt: "2026-12-24T09:00:00.000Z",
+                      syncedQuestionsVersionNo: 2150,
+                      syncedGlossaryVersionNo: 420,
                       serverUpdatedAt: "2026-12-24T09:00:00.000Z",
                       questionsServerUpdatedAt: "2026-12-24T09:00:00.000Z",
                       glossaryServerUpdatedAt: "2026-12-24T08:45:00.000Z",
@@ -3736,7 +3748,7 @@ export function getOpenApiSpec(serverOrigin = "") {
           operationId: "adminSyncKvCache",
           summary: "[관리자] D1 문제·용어 전체 번들을 Cloudflare KV에 수동 적재",
           description:
-            "프론트엔드 관리자 화면에서 호출하는 수동 KV 캐시 동기화 API입니다. D1의 전체 퀴즈 문제(사용자 제출 필드 제외)와 전체 용어 사전(200건 단위 자동 페이지네이션)을 읽어 연결된 KV 네임스페이스(`CACHE_KV` 등 자동 감지)에 `questions_bundle`, `glossary_bundle`, `cache_meta` 키로 적재하며, 이전 KV 문제 번들 대비 D1에서 삭제된 ID가 있으면 `questions_deleted_log`도 자동 갱신합니다. (평상시 문제·학습정보·용어 CRUD 및 배치 실행 중에는 KV 쓰기가 발생하지 않으며 이 동기화 호출 시에만 KV에 기록됩니다. `Authorization: Bearer <Supabase JWT>` 관리자 토큰 필수)",
+            "프론트엔드 관리자 화면에서 호출하는 수동 KV 캐시 동기화 API입니다. D1의 전체 퀴즈 문제(사용자 제출 필드 제외)와 전체 용어 사전(200건 단위 자동 페이지네이션)을 읽어 연결된 KV 네임스페이스(`CACHE_KV` 등 자동 감지)에 `questions_bundle`, `glossary_bundle`, `cache_meta` 키로 적재하며(`syncedVersionNo` 포함), 이전 KV 문제 번들 대비 D1에서 삭제된 ID가 있으면 `questions_deleted_log`도 자동 갱신합니다. (평상시 문제·학습정보·용어 CRUD 및 배치 실행 중에는 KV 쓰기가 발생하지 않으며 이 동기화 호출 시에만 KV에 기록됩니다. `Authorization: Bearer <Supabase JWT>` 관리자 토큰 필수)",
           responses: {
             200: {
               description: "KV 캐시 적재 성공",
@@ -3751,6 +3763,8 @@ export function getOpenApiSpec(serverOrigin = "") {
                     version: "v_1766576400000",
                     etag: "\"a1b2c3d4e5f60718\"",
                     syncedAt: "2026-12-24T09:00:00.000Z",
+                    syncedQuestionsVersionNo: 2150,
+                    syncedGlossaryVersionNo: 420,
                     serverUpdatedAt: "2026-12-24T09:00:00.000Z",
                     questionsServerUpdatedAt: "2026-12-24T09:00:00.000Z",
                     glossaryServerUpdatedAt: "2026-12-24T08:45:00.000Z",
