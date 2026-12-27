@@ -4,9 +4,18 @@
  * so both `/openapi.json` and `/docs` stay in sync for frontend developers.
  */
 
-export const API_VERSION = "1.68.0";
+export const API_VERSION = "1.69.0";
 
 export const API_CHANGELOG = [
+  {
+    version: "1.69.0",
+    date: "2026-12-27",
+    summary: "학습 진단 화면용 권리 카테고리(topic)별 일일 문제 HIT/MISS 집계 API 추가",
+    changes: [
+      "GET /api/stats/diagnosis (별칭: /api/me/diagnosis, /api/stats/hit-miss/topics) 추가: user_question_point_logs의 최초 제출 정오답(initial_is_correct)과 KV 문제 번들(누락 시 D1 부분 조회)을 매핑해 essential(일일 문제)의 권리 카테고리(topic)별 정답수(hitCount)·오답수(missCount)·풀이수(totalCount) 원본 숫자만 반환 (practice·anyone 및 복습/다시풀기 제외, 취약/강점 판단은 프론트에서 계산)",
+      "GET /api/stats/hit-miss에 선택 쿼리 파라미터 byTopic=true(별칭 includeTopics=true) 지원 추가",
+    ],
+  },
   {
     version: "1.68.0",
     date: "2026-12-27",
@@ -2840,6 +2849,13 @@ export function getOpenApiSpec(serverOrigin = "") {
               description: "비로그인 사용자 키 (Bearer JWT 전달 시 토큰 sub 우선 사용)",
               schema: { type: "string", example: "web-user-1024" },
             },
+            {
+              name: "byTopic",
+              in: "query",
+              required: false,
+              description: "true 전달 시 권리 카테고리(topic)별 정답수/오답수 목록(topics)을 함께 포함",
+              schema: { type: "boolean", example: true },
+            },
           ],
           responses: {
             200: {
@@ -2866,6 +2882,62 @@ export function getOpenApiSpec(serverOrigin = "") {
                         updatedAt: "2026-12-27 00:00:00",
                       },
                     },
+                  },
+                },
+              },
+            },
+            400: {
+              description: "userKey 또는 인증 토큰 누락",
+              content: {
+                "application/json": {
+                  schema: { $ref: "#/components/schemas/ErrorResponse" },
+                },
+              },
+            },
+            401: {
+              description: "유효하지 않은 인증 토큰",
+              content: {
+                "application/json": {
+                  schema: { $ref: "#/components/schemas/ErrorResponse" },
+                },
+              },
+            },
+          },
+        },
+      },
+      "/api/stats/diagnosis": {
+        get: {
+          tags: ["User"],
+          operationId: "getUserDiagnosisStats",
+          summary: "권리 카테고리(topic)별 일일 문제 최초 제출 정답수·오답수 조회",
+          description:
+            "학습 진단 화면에서 취약/강점 판단을 프론트엔드에서 직접 계산할 수 있도록, `user_question_point_logs`의 최초 제출 정오답 중 `essential`(일일 문제) 문항만 권리 카테고리(`topic`)별로 묶어 `hitCount`(정답수), `missCount`(오답수), `totalCount`(풀이수)를 반환합니다. `practice`(연습 문제), `anyone`(누구나 문제), 복습/다시풀기는 제외되며 기존 학습 기록도 즉시 반영됩니다. (`/api/me/diagnosis`, `/api/stats/hit-miss/topics` 별칭 동일 지원)",
+          parameters: [
+            {
+              name: "userKey",
+              in: "query",
+              required: false,
+              description: "비로그인 사용자 키 (Bearer JWT 전달 시 토큰 sub 우선 사용)",
+              schema: { type: "string", example: "web-user-1024" },
+            },
+          ],
+          responses: {
+            200: {
+              description: "권리 카테고리별 HIT/MISS 조회 성공",
+              content: {
+                "application/json": {
+                  example: {
+                    ok: true,
+                    userKey: "web-user-1024",
+                    eligibleCategories: ["essential"],
+                    excludedCategories: ["practice", "anyone"],
+                    totalHit: 12,
+                    totalMiss: 3,
+                    totalAttempts: 15,
+                    topics: [
+                      { topic: "임차인 대항력", hitCount: 4, missCount: 1, totalCount: 5 },
+                      { topic: "근저당권", hitCount: 2, missCount: 2, totalCount: 4 },
+                    ],
                   },
                 },
               },

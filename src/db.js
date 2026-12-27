@@ -7168,6 +7168,113 @@ export async function getUserCategoryHitMissFromDb(db, userKey) {
   };
 }
 
+export async function getUserTopicHitMissFromDb(
+  db,
+  userKey,
+  { questionsMetaMap = null } = {}
+) {
+  await ensureQuestionsSchema(db);
+  const trimmedUser = String(userKey ?? "").trim();
+  if (!trimmedUser) {
+    const err = new Error("userKey 쿼리 파라미터 또는 Authorization: Bearer <Supabase JWT> 헤더가 필요합니다.");
+    err.status = 400;
+    throw err;
+  }
+
+  let logRows = [];
+  try {
+    const res = await db
+      .prepare(
+        `SELECT question_id, initial_is_correct
+         FROM user_question_point_logs
+         WHERE user_key = ?1`
+      )
+      .bind(trimmedUser)
+      .all();
+    logRows = res?.results || [];
+  } catch {
+    logRows = [];
+  }
+
+  const metaMap = questionsMetaMap instanceof Map ? new Map(questionsMetaMap) : new Map();
+  const missingIds = [];
+  const missingSeen = new Set();
+  for (const row of logRows) {
+    const qId = String(row?.question_id ?? "").trim();
+    if (!qId) continue;
+    if (!metaMap.has(qId) && !missingSeen.has(qId)) {
+      missingSeen.add(qId);
+      missingIds.push(qId);
+    }
+  }
+
+  if (missingIds.length > 0) {
+    const chunkSize = 80;
+    for (let i = 0; i < missingIds.length; i += chunkSize) {
+      const chunk = missingIds.slice(i, i + chunkSize);
+      const placeholders = chunk.map((_, idx) => `?${idx + 1}`).join(", ");
+      try {
+        const qRes = await db
+          .prepare(`SELECT id, category, topic FROM questions WHERE id IN (${placeholders})`)
+          .bind(...chunk)
+          .all();
+        for (const qRow of qRes?.results || []) {
+          const qId = String(qRow?.id ?? "").trim();
+          if (qId) {
+            metaMap.set(qId, {
+              category: normalizeQuestionCategory(qRow.category),
+              topic: String(qRow.topic ?? "").trim() || "기타",
+            });
+          }
+        }
+      } catch {
+        // Ignore lookup error; items without verified metadata are excluded
+      }
+    }
+  }
+
+  const topicBuckets = new Map();
+  let totalHit = 0;
+  let totalMiss = 0;
+
+  for (const row of logRows) {
+    const qId = String(row?.question_id ?? "").trim();
+    if (!qId) continue;
+    const meta = metaMap.get(qId);
+    if (!meta) continue;
+    if (!isHitMissEligibleCategory(normalizeQuestionCategory(meta.category))) continue;
+
+    const topicName = String(meta.topic ?? "").trim() || "기타";
+    let bucket = topicBuckets.get(topicName);
+    if (!bucket) {
+      bucket = { topic: topicName, hitCount: 0, missCount: 0, totalCount: 0 };
+      topicBuckets.set(topicName, bucket);
+    }
+    if (Number(row?.initial_is_correct ?? 0) === 1) {
+      bucket.hitCount += 1;
+      totalHit += 1;
+    } else {
+      bucket.missCount += 1;
+      totalMiss += 1;
+    }
+    bucket.totalCount = bucket.hitCount + bucket.missCount;
+  }
+
+  const topics = Array.from(topicBuckets.values()).sort(
+    (a, b) => b.totalCount - a.totalCount || a.topic.localeCompare(b.topic, "ko")
+  );
+
+  return {
+    userKey: trimmedUser,
+    eligibleCategories: [...HIT_MISS_ELIGIBLE_CATEGORIES],
+    excludedCategories: [...HIT_MISS_EXCLUDED_CATEGORIES],
+    totalHit,
+    totalMiss,
+    totalAttempts: totalHit + totalMiss,
+    topics,
+  };
+}
+
 export async function getUserRankFromDb(
   db,
   userKey,

@@ -94,6 +94,7 @@ import {
   getUserNotificationSettingsFromDb,
   getUserRankFromDb,
   getUserSolvedMapFromDb,
+  getUserTopicHitMissFromDb,
   getUserLatestSelectionsFromDb,
   getUserSelectionsForDayFromDb,
   getUserSubmissionsFromDb,
@@ -6348,7 +6349,37 @@ export default {
           );
         }
 
+        const rawByTopic =
+          url.searchParams.get("byTopic") ?? url.searchParams.get("includeTopics");
+        const includeTopics =
+          String(rawByTopic ?? "").trim().toLowerCase() === "true" ||
+          String(rawByTopic ?? "").trim() === "1";
+
         const hitMiss = await getUserCategoryHitMissFromDb(env.DB, userKey);
+        if (includeTopics) {
+          let questionsMetaMap = null;
+          const bundleRes = await getKvQuestionsBundleCached(env, ctx).catch(() => null);
+          if (Array.isArray(bundleRes?.questions) && bundleRes.questions.length > 0) {
+            questionsMetaMap = new Map();
+            for (const q of bundleRes.questions) {
+              const qId = String(q?.id ?? "").trim();
+              if (qId) {
+                questionsMetaMap.set(qId, {
+                  category: normalizeQuestionCategory(q.category),
+                  topic: String(q.topic ?? "").trim() || "기타",
+                });
+              }
+            }
+          }
+          const topicStats = await getUserTopicHitMissFromDb(env.DB, userKey, {
+            questionsMetaMap,
+          });
+          return jsonResponse({
+            ok: true,
+            ...hitMiss,
+            topics: topicStats.topics,
+          });
+        }
         return jsonResponse({
           ok: true,
           ...hitMiss,
@@ -6360,6 +6391,75 @@ export default {
           {
             ok: false,
             error: status !== 500 ? err.message : "HIT/MISS 통계를 조회하는 중 오류가 발생했습니다.",
+            ...(status === 500 ? { detail: err instanceof Error ? err.message : String(err) } : {}),
+          },
+          status
+        );
+      }
+    }
+
+    if (
+      (url.pathname === "/api/stats/diagnosis" ||
+        url.pathname === "/api/me/diagnosis" ||
+        url.pathname === "/api/stats/hit-miss/topics") &&
+      request.method === "GET"
+    ) {
+      if (!env.DB) {
+        return jsonResponse(
+          {
+            ok: false,
+            error: "D1 바인딩(DB)이 연결되어 있지 않습니다.",
+          },
+          500
+        );
+      }
+      try {
+        const auth = await resolveRequestAuth(request, env);
+        if (auth.error) {
+          return jsonResponse({ ok: false, error: auth.error }, 401);
+        }
+
+        const queryUserKey = (url.searchParams.get("userKey") || url.searchParams.get("user_key") || "").trim();
+        const userKey = extractUserKey(request, { userKey: queryUserKey }, "", auth);
+        if (!userKey) {
+          return jsonResponse(
+            {
+              ok: false,
+              error: "userKey 쿼리 파라미터 또는 Authorization: Bearer <Supabase JWT> 헤더가 필요합니다.",
+            },
+            400
+          );
+        }
+
+        let questionsMetaMap = null;
+        const bundleRes = await getKvQuestionsBundleCached(env, ctx).catch(() => null);
+        if (Array.isArray(bundleRes?.questions) && bundleRes.questions.length > 0) {
+          questionsMetaMap = new Map();
+          for (const q of bundleRes.questions) {
+            const qId = String(q?.id ?? "").trim();
+            if (qId) {
+              questionsMetaMap.set(qId, {
+                category: normalizeQuestionCategory(q.category),
+                topic: String(q.topic ?? "").trim() || "기타",
+              });
+            }
+          }
+        }
+
+        const diagnosis = await getUserTopicHitMissFromDb(env.DB, userKey, {
+          questionsMetaMap,
+        });
+        return jsonResponse({
+          ok: true,
+          ...diagnosis,
+        });
+      } catch (err) {
+        const status =
+          err && typeof err === "object" && typeof err.status === "number" ? err.status : 500;
+        return jsonResponse(
+          {
+            ok: false,
+            error: status !== 500 ? err.message : "학습 진단 통계를 조회하는 중 오류가 발생했습니다.",
             ...(status === 500 ? { detail: err instanceof Error ? err.message : String(err) } : {}),
           },
           status
