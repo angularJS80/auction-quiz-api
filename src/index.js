@@ -41,6 +41,7 @@ import {
   normalizeAiModel,
   normalizeCategoryValue,
   normalizeGlossaryTermKey,
+  normalizeQuestionCategory,
   recordAiAutoRunResultInDb,
   recordAnonymousCleanupAutoRunResultInDb,
   recordStudyInfoAutoRunResultInDb,
@@ -89,6 +90,7 @@ import {
   getRankLeaderboardFromDb,
   getUserAdModeFromDb,
   getUserFavoritesFromDb,
+  getUserCategoryHitMissFromDb,
   getUserNotificationSettingsFromDb,
   getUserRankFromDb,
   getUserSolvedMapFromDb,
@@ -584,8 +586,8 @@ export function filterAndSortQuestionsInMemory(questions, options = {}) {
 
   let list = [...questions];
 
-  if (category === "essential" || category === "anyone") {
-    list = list.filter((q) => q.category === category);
+  if (category === "essential" || category === "practice" || category === "anyone") {
+    list = list.filter((q) => normalizeQuestionCategory(q.category) === category);
   }
 
   const sinceParam = since || modifiedAfter || sinceUpdatedAt;
@@ -1859,10 +1861,14 @@ function parseQuestionsQuery(url) {
     const normalized = normalizeCategoryValue(categoryParam);
     if (normalized === undefined) {
       return {
-        error: "category 파라미터는 essential(필수 문제), anyone(누구나 문제) 또는 all 이어야 합니다.",
+        error:
+          "category 파라미터는 essential(일일 문제), practice(연습 문제), anyone(누구나 문제) 또는 all 이어야 합니다.",
       };
     }
-    categoryFilter = normalized === "essential" || normalized === "anyone" ? normalized : null;
+    categoryFilter =
+      normalized === "essential" || normalized === "practice" || normalized === "anyone"
+        ? normalized
+        : null;
   }
 
   const search = (
@@ -2088,9 +2094,10 @@ function validateCreateQuestionBody(body, optionsConfig = {}, request = null, au
     category = forceCategory;
   } else if (body.category !== undefined && body.category !== null && String(body.category).trim() !== "") {
     const normalized = normalizeCategoryValue(body.category);
-    if (normalized !== "essential" && normalized !== "anyone") {
+    if (normalized !== "essential" && normalized !== "practice" && normalized !== "anyone") {
       return {
-        error: "category는 essential(필수 문제) 또는 anyone(누구나 문제) 이어야 합니다.",
+        error:
+          "category는 essential(일일 문제), practice(연습 문제) 또는 anyone(누구나 문제) 이어야 합니다.",
       };
     }
     category = normalized;
@@ -2132,9 +2139,10 @@ function validateUpdateQuestionBody(body) {
 
   if (body.category !== undefined) {
     const normalized = normalizeCategoryValue(body.category);
-    if (normalized !== "essential" && normalized !== "anyone") {
+    if (normalized !== "essential" && normalized !== "practice" && normalized !== "anyone") {
       return {
-        error: "category는 essential(필수 문제) 또는 anyone(누구나 문제) 이어야 합니다.",
+        error:
+          "category는 essential(일일 문제), practice(연습 문제) 또는 anyone(누구나 문제) 이어야 합니다.",
       };
     }
     patch.category = normalized;
@@ -2421,7 +2429,7 @@ async function generateAndInsertAiQuestions(db, env, options = {}) {
   } = options;
 
   const normalizedCount = Math.min(Math.max(Number(count ?? 5) || 5, 1), 10);
-  const normalizedCategory = category === "anyone" ? "anyone" : "essential";
+  const normalizedCategory = normalizeQuestionCategory(category);
   const targetModel = normalizeAiModel(model, DEFAULT_AI_MODEL);
 
   const generatedList = await generateAiQuestionsWithGemini(
@@ -4899,12 +4907,16 @@ export default {
             return jsonResponse(
               {
                 ok: false,
-                error: "category 파라미터는 essential(필수 문제), anyone(누구나 문제) 또는 all 이어야 합니다.",
+                error:
+                  "category 파라미터는 essential(일일 문제), practice(연습 문제), anyone(누구나 문제) 또는 all 이어야 합니다.",
               },
               400
             );
           }
-          categoryFilter = normalized === "essential" || normalized === "anyone" ? normalized : null;
+          categoryFilter =
+            normalized === "essential" || normalized === "practice" || normalized === "anyone"
+              ? normalized
+              : null;
         }
         const categoryKey = categoryFilter || "all";
 
@@ -5004,8 +5016,8 @@ export default {
         }
 
         let filtered = allPublicQuestions;
-        if (categoryFilter === "essential" || categoryFilter === "anyone") {
-          filtered = filtered.filter((q) => q.category === categoryFilter);
+        if (categoryFilter === "essential" || categoryFilter === "practice" || categoryFilter === "anyone") {
+          filtered = filtered.filter((q) => normalizeQuestionCategory(q.category) === categoryFilter);
         }
 
         if (sinceUpdatedAt) {
@@ -6299,6 +6311,58 @@ export default {
             detail: err instanceof Error ? err.message : String(err),
           },
           500
+        );
+      }
+    }
+
+    if (
+      (url.pathname === "/api/stats/hit-miss" ||
+        url.pathname === "/api/me/hit-miss" ||
+        url.pathname === "/api/progress/hit-miss") &&
+      request.method === "GET"
+    ) {
+      if (!env.DB) {
+        return jsonResponse(
+          {
+            ok: false,
+            error: "D1 바인딩(DB)이 연결되어 있지 않습니다.",
+          },
+          500
+        );
+      }
+      try {
+        const auth = await resolveRequestAuth(request, env);
+        if (auth.error) {
+          return jsonResponse({ ok: false, error: auth.error }, 401);
+        }
+
+        const queryUserKey = (url.searchParams.get("userKey") || url.searchParams.get("user_key") || "").trim();
+        const userKey = extractUserKey(request, { userKey: queryUserKey }, "", auth);
+        if (!userKey) {
+          return jsonResponse(
+            {
+              ok: false,
+              error: "userKey 쿼리 파라미터 또는 Authorization: Bearer <Supabase JWT> 헤더가 필요합니다.",
+            },
+            400
+          );
+        }
+
+        const hitMiss = await getUserCategoryHitMissFromDb(env.DB, userKey);
+        return jsonResponse({
+          ok: true,
+          ...hitMiss,
+        });
+      } catch (err) {
+        const status =
+          err && typeof err === "object" && typeof err.status === "number" ? err.status : 500;
+        return jsonResponse(
+          {
+            ok: false,
+            error: status !== 500 ? err.message : "HIT/MISS 통계를 조회하는 중 오류가 발생했습니다.",
+            ...(status === 500 ? { detail: err instanceof Error ? err.message : String(err) } : {}),
+          },
+          status
         );
       }
     }
@@ -8425,8 +8489,26 @@ export default {
         const count = Math.min(Math.max(Number(body.count ?? 5) || 5, 1), 10);
         const optionalTopic = String(body.topic ?? "").trim();
         const optionalLevel = String(body.level ?? "").trim();
-        const requestedCategory = String(body.category ?? "essential").trim();
-        const category = requestedCategory === "anyone" ? "anyone" : "essential";
+        const requestedCategoryRaw = body.category;
+        let category = "essential";
+        if (
+          requestedCategoryRaw !== undefined &&
+          requestedCategoryRaw !== null &&
+          String(requestedCategoryRaw).trim() !== ""
+        ) {
+          const normalized = normalizeCategoryValue(requestedCategoryRaw);
+          if (normalized !== "essential" && normalized !== "practice" && normalized !== "anyone") {
+            return jsonResponse(
+              {
+                ok: false,
+                error:
+                  "category는 essential(일일 문제), practice(연습 문제) 또는 anyone(누구나 문제) 이어야 합니다.",
+              },
+              400
+            );
+          }
+          category = normalized;
+        }
 
         const requestedModel = normalizeAiModel(body?.model, DEFAULT_AI_MODEL);
 
@@ -9369,7 +9451,13 @@ export default {
         const displayName = explicitDisplayName || (useFallbackNickname ? rawFallbackNickname : null);
         const rank = await recordRankActivityInDb(env.DB, {
           userKey,
-          items: [{ questionId: submitRes.questionId, isCorrect: submitRes.isCorrect }],
+          items: [
+            {
+              questionId: submitRes.questionId,
+              category: submitRes.category,
+              isCorrect: submitRes.isCorrect,
+            },
+          ],
           solveMode,
           displayName,
           fallbackDisplayNameOnlyIfEmpty: useFallbackNickname,
@@ -9380,6 +9468,7 @@ export default {
           id: submitRes.submissionId,
           userKey,
           questionId: submitRes.questionId,
+          category: submitRes.category,
           selectedIndex: submitRes.selectedIndex,
           correctIndex: submitRes.correctIndex,
           isCorrect: submitRes.isCorrect,

@@ -4,9 +4,21 @@
  * so both `/openapi.json` and `/docs` stay in sync for frontend developers.
  */
 
-export const API_VERSION = "1.66.0";
+export const API_VERSION = "1.67.0";
 
 export const API_CHANGELOG = [
+  {
+    version: "1.67.0",
+    date: "2026-12-27",
+    summary: "문제 카테고리 3종(일일/연습/누구나) 확장 및 일일 문제 최초 제출 전용 HIT/MISS 집계 API 추가",
+    changes: [
+      "문항 카테고리를 essential('일일 문제', 기존 필수 문제), practice('연습 문제', AI 등록용), anyone('누구나 문제', 사용자 등록용) 3종으로 확장하고 모든 조회·필터·번들·수정·AI 생성(POST /api/admin/questions/ai-generate, ai-auto-config) API에서 practice를 지원(별칭: 일일/일일문제/daily, 연습/연습문제/practice, 누구나/누구나문제/anyone)",
+      "user_category_hit_miss 테이블을 연동해 최초 문제 제출(classification='first', 복습/다시풀기 제외) 중 essential('일일 문제') 문항의 HIT/MISS만 집계(practice·anyone 제외)",
+      "GET /api/stats/hit-miss (별칭: /api/me/hit-miss, /api/progress/hit-miss) 엔드포인트 추가 및 GET /api/rank/me 응답(rank.hitMiss) 확장",
+      "사용자 계정 삭제(DELETE /api/me) 및 익명→정식 병합 시 user_category_hit_miss 데이터를 함께 삭제·합산하며, 일반 풀이 초기화(/api/submissions/reset)에서는 최초 HIT/MISS 이력을 유지",
+      "좋아요 100개 자동 승격 대상은 anyone('누구나 문제') → essential('일일 문제')로만 유지(practice는 자동 승격 제외)",
+    ],
+  },
   {
     version: "1.66.0",
     date: "2026-12-26",
@@ -1563,8 +1575,8 @@ export function getOpenApiSpec(serverOrigin = "") {
               name: "category",
               in: "query",
               required: false,
-              schema: { type: "string", enum: ["essential", "anyone", "all"] },
-              description: "카테고리 필터 (essential, anyone, all)",
+              schema: { type: "string", enum: ["essential", "practice", "anyone", "all"] },
+              description: "카테고리 필터 (essential: 일일 문제, practice: 연습 문제, anyone: 누구나 문제, all)",
             },
             {
               name: "onlyWrong",
@@ -1665,8 +1677,8 @@ export function getOpenApiSpec(serverOrigin = "") {
               name: "category",
               in: "query",
               required: false,
-              schema: { type: "string", enum: ["essential", "anyone", "all"], default: "essential" },
-              description: "집계 대상 문제 분류 (기본값: essential)",
+              schema: { type: "string", enum: ["essential", "practice", "anyone", "all"], default: "essential" },
+              description: "집계 대상 문제 분류 (기본값: essential — 일일 문제)",
             },
             {
               name: "limit",
@@ -1728,7 +1740,7 @@ export function getOpenApiSpec(serverOrigin = "") {
               name: "category",
               in: "query",
               required: false,
-              schema: { type: "string", enum: ["essential", "anyone", "all"], default: "essential" },
+              schema: { type: "string", enum: ["essential", "practice", "anyone", "all"], default: "essential" },
             },
           ],
           responses: {
@@ -1761,7 +1773,7 @@ export function getOpenApiSpec(serverOrigin = "") {
                     },
                     category: {
                       type: "string",
-                      enum: ["essential", "anyone", "all"],
+                      enum: ["essential", "practice", "anyone", "all"],
                       description: "선택적 문제 분류 필터 (day 지정 시 해당 분류만 초기화)",
                       example: "essential",
                     },
@@ -2779,6 +2791,70 @@ export function getOpenApiSpec(serverOrigin = "") {
                         reviewCount: 2,
                         reviewPoints: 4,
                         maxDailyReviewRewardCount: 20,
+                      },
+                    },
+                  },
+                },
+              },
+            },
+            400: {
+              description: "userKey 또는 인증 토큰 누락",
+              content: {
+                "application/json": {
+                  schema: { $ref: "#/components/schemas/ErrorResponse" },
+                },
+              },
+            },
+            401: {
+              description: "유효하지 않은 인증 토큰",
+              content: {
+                "application/json": {
+                  schema: { $ref: "#/components/schemas/ErrorResponse" },
+                },
+              },
+            },
+          },
+        },
+      },
+      "/api/stats/hit-miss": {
+        get: {
+          tags: ["User"],
+          operationId: "getUserHitMissStats",
+          summary: "일일 문제 최초 제출 기준 HIT/MISS 통계 조회",
+          description:
+            "복습(review) 및 다시풀기(retry)를 제외한 최초 문제 제출(`classification: 'first'`) 중 `essential`(일일 문제) 카테고리 문항의 HIT(정답)/MISS(오답) 누계를 반환합니다. `practice`(연습 문제)와 `anyone`(누구나 문제)은 HIT/MISS에 반영되지 않습니다. (`/api/me/hit-miss`, `/api/progress/hit-miss` 별칭 동일 지원)",
+          parameters: [
+            {
+              name: "userKey",
+              in: "query",
+              required: false,
+              description: "비로그인 사용자 키 (Bearer JWT 전달 시 토큰 sub 우선 사용)",
+              schema: { type: "string", example: "web-user-1024" },
+            },
+          ],
+          responses: {
+            200: {
+              description: "HIT/MISS 통계 조회 성공",
+              content: {
+                "application/json": {
+                  example: {
+                    ok: true,
+                    userKey: "web-user-1024",
+                    eligibleCategories: ["essential"],
+                    excludedCategories: ["practice", "anyone"],
+                    totalHit: 12,
+                    totalMiss: 3,
+                    totalAttempts: 15,
+                    hitRate: 80,
+                    byCategory: {
+                      essential: {
+                        category: "essential",
+                        label: "일일 문제",
+                        hitCount: 12,
+                        missCount: 3,
+                        totalCount: 15,
+                        hitRate: 80,
+                        updatedAt: "2026-12-27 00:00:00",
                       },
                     },
                   },
@@ -4047,9 +4123,9 @@ export function getOpenApiSpec(serverOrigin = "") {
                     },
                     category: {
                       type: "string",
-                      enum: ["essential", "anyone"],
+                      enum: ["essential", "practice", "anyone"],
                       default: "essential",
-                      description: "저장할 분류 (essential 또는 anyone)",
+                      description: "저장할 분류 (essential: 일일 문제, practice: 연습 문제, anyone: 누구나 문제)",
                       example: "essential",
                     },
                   },
@@ -4238,9 +4314,9 @@ export function getOpenApiSpec(serverOrigin = "") {
                     },
                     category: {
                       type: "string",
-                      enum: ["essential", "anyone"],
+                      enum: ["essential", "practice", "anyone"],
                       default: "essential",
-                      description: "저장할 문제 분류",
+                      description: "저장할 문제 분류 (essential: 일일 문제, practice: 연습 문제, anyone: 누구나 문제)",
                     },
                     topic: {
                       type: "string",
@@ -6032,8 +6108,8 @@ export function getOpenApiSpec(serverOrigin = "") {
             },
             category: {
               type: "string",
-              enum: ["essential", "anyone"],
-              description: "문제 분류 코드 ('essential': 필수 문제, 'anyone': 누구나 문제)",
+              enum: ["essential", "practice", "anyone"],
+              description: "문제 분류 코드 ('essential': 일일 문제, 'practice': 연습 문제, 'anyone': 누구나 문제)",
               example: "essential",
             },
             categoryLabel: {
@@ -6182,8 +6258,8 @@ export function getOpenApiSpec(serverOrigin = "") {
               description: "누적 좋아요 100개 달성으로 필수 문제 승격 여부",
               example: true,
             },
-            category: { type: "string", enum: ["essential", "anyone"], example: "essential" },
-            categoryLabel: { type: "string", enum: ["필수 문제", "누구나 문제"], example: "필수 문제" },
+            category: { type: "string", enum: ["essential", "practice", "anyone"], example: "essential" },
+            categoryLabel: { type: "string", enum: ["일일 문제", "연습 문제", "누구나 문제"], example: "일일 문제" },
           },
         },
         OptionStat: {
@@ -6295,7 +6371,7 @@ export function getOpenApiSpec(serverOrigin = "") {
             },
             category: {
               type: "string",
-              enum: ["essential", "anyone"],
+              enum: ["essential", "practice", "anyone"],
               description: "category 필터 쿼리 전달 시 포함되는 분류 코드",
               example: "essential",
             },
@@ -6428,9 +6504,9 @@ export function getOpenApiSpec(serverOrigin = "") {
           properties: {
             category: {
               type: "string",
-              enum: ["essential", "anyone"],
+              enum: ["essential", "practice", "anyone"],
               default: "essential",
-              description: "문제 분류 ('essential': 필수 문제, 'anyone': 누구나 문제). 생략 시 'essential'로 저장",
+              description: "문제 분류 ('essential': 일일 문제, 'practice': 연습 문제, 'anyone': 누구나 문제). 생략 시 'essential'로 저장",
               example: "essential",
             },
             authorKey: {
@@ -6498,8 +6574,8 @@ export function getOpenApiSpec(serverOrigin = "") {
           properties: {
             category: {
               type: "string",
-              enum: ["essential", "anyone"],
-              description: "변경할 문제 분류 ('essential': 필수 문제, 'anyone': 누구나 문제). '누구나 문제'를 '필수 문제'로 승격할 때 사용",
+              enum: ["essential", "practice", "anyone"],
+              description: "변경할 문제 분류 ('essential': 일일 문제, 'practice': 연습 문제, 'anyone': 누구나 문제)",
               example: "essential",
             },
             authorKey: { type: "string", description: "변경할 작성자 키", example: "admin" },

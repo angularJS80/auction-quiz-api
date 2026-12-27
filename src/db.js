@@ -5,22 +5,52 @@
  */
 
 export const QUESTION_CATEGORIES = {
-  essential: { code: "essential", label: "필수 문제" },
+  essential: { code: "essential", label: "일일 문제" },
+  practice: { code: "practice", label: "연습 문제" },
   anyone: { code: "anyone", label: "누구나 문제" },
 };
 
+export const HIT_MISS_ELIGIBLE_CATEGORIES = ["essential"];
+export const HIT_MISS_EXCLUDED_CATEGORIES = ["practice", "anyone"];
+
+export function isHitMissEligibleCategory(category) {
+  return category === "essential";
+}
+
+export function normalizeQuestionCategory(rawCategory) {
+  const val = String(rawCategory ?? "").trim().toLowerCase();
+  if (val === "anyone" || val === "누구나" || val === "누구나문제" || val === "누구나 문제") {
+    return "anyone";
+  }
+  if (val === "practice" || val === "연습" || val === "연습문제" || val === "연습 문제") {
+    return "practice";
+  }
+  return "essential";
+}
+
 export function getCategoryLabel(category) {
-  return category === "anyone"
-    ? QUESTION_CATEGORIES.anyone.label
-    : QUESTION_CATEGORIES.essential.label;
+  const normalized = normalizeQuestionCategory(category);
+  return QUESTION_CATEGORIES[normalized].label;
 }
 
 export function normalizeCategoryValue(rawCategory) {
   if (rawCategory === undefined || rawCategory === null) return null;
   const val = String(rawCategory).trim().toLowerCase();
   if (!val || val === "all" || val === "전체") return "all";
-  if (val === "essential" || val === "필수" || val === "필수문제" || val === "필수 문제") {
+  if (
+    val === "essential" ||
+    val === "daily" ||
+    val === "필수" ||
+    val === "필수문제" ||
+    val === "필수 문제" ||
+    val === "일일" ||
+    val === "일일문제" ||
+    val === "일일 문제"
+  ) {
     return "essential";
+  }
+  if (val === "practice" || val === "연습" || val === "연습문제" || val === "연습 문제") {
+    return "practice";
   }
   if (val === "anyone" || val === "누구나" || val === "누구나문제" || val === "누구나 문제") {
     return "anyone";
@@ -1270,7 +1300,7 @@ export async function seedQuestionsToDb(db, questions, options = {}) {
       .bind(
         item.id,
         item.no,
-        item.category === "anyone" ? "anyone" : "essential",
+        normalizeQuestionCategory(item.category),
         String(item.authorKey ?? "admin"),
         String(item.level ?? ""),
         String(item.topic ?? ""),
@@ -1448,7 +1478,7 @@ export async function getQuestionsFromDb(db, options = {}) {
   const conditions = [];
   const bindings = [];
 
-  if (category === "essential" || category === "anyone") {
+  if (category === "essential" || category === "practice" || category === "anyone") {
     bindings.push(category);
     conditions.push(`category = ?${bindings.length}`);
   }
@@ -1560,7 +1590,7 @@ export async function getQuestionsFromDb(db, options = {}) {
     } catch {
       parsedOptions = [];
     }
-    const normalizedCategory = row.category === "anyone" ? "anyone" : "essential";
+    const normalizedCategory = normalizeQuestionCategory(row.category);
     const feedback = reactionMap.get(row.id) || { likes: 0, dislikes: 0 };
     const favoriteCount = favoriteMap.get(row.id) ?? 0;
     return {
@@ -1606,7 +1636,7 @@ export async function getQuestionByIdFromDb(db, id) {
   } catch {
     parsedOptions = [];
   }
-  const normalizedCategory = row.category === "anyone" ? "anyone" : "essential";
+  const normalizedCategory = normalizeQuestionCategory(row.category);
 
   return {
     id: row.id,
@@ -1651,7 +1681,7 @@ export async function getQuestionsMissingStudyInfoFromDb(db, limit = 10) {
     } catch {
       parsedOptions = [];
     }
-    const normalizedCategory = row.category === "anyone" ? "anyone" : "essential";
+    const normalizedCategory = normalizeQuestionCategory(row.category);
     return {
       id: row.id,
       no: Number(row.no),
@@ -1679,7 +1709,7 @@ function mapQuestionDeltaRow(row) {
   } catch {
     parsedOptions = [];
   }
-  const normalizedCategory = row.category === "anyone" ? "anyone" : "essential";
+  const normalizedCategory = normalizeQuestionCategory(row.category);
   return {
     id: row.id,
     no: Number(row.no),
@@ -1834,7 +1864,7 @@ export async function insertQuestionToDb(db, input, options = {}) {
     throw err;
   }
 
-  const category = input.category === "anyone" ? "anyone" : "essential";
+  const category = normalizeQuestionCategory(input.category);
   const authorKey = String(input.authorKey ?? (category === "anyone" ? "anonymous" : "admin")).trim() || "admin";
   const studyInfo = String(input.studyInfo ?? input.study_info ?? "").trim();
   const hasStudyInfo = studyInfo !== "" ? 1 : 0;
@@ -1934,7 +1964,7 @@ export async function updateQuestionInDb(db, id, patch, options = {}) {
     existingOptions = [];
   }
 
-  const existingCategory = existing.category === "anyone" ? "anyone" : "essential";
+  const existingCategory = normalizeQuestionCategory(existing.category);
   const nextNo = patch.no !== undefined ? patch.no : Number(existing.no);
   const nextCategory = patch.category !== undefined ? patch.category : existingCategory;
   const nextAuthorKey =
@@ -2218,14 +2248,11 @@ export function applyStatsToQuestions(questions, aggregateRows) {
   let answeredQuestions = 0;
   let matchedSubmissions = 0;
   let matchedCorrectCount = 0;
-  const categoryCounts = { essential: 0, anyone: 0 };
+  const categoryCounts = { essential: 0, practice: 0, anyone: 0 };
 
   const enrichedQuestions = questions.map((q) => {
-    if (q.category === "anyone") {
-      categoryCounts.anyone += 1;
-    } else {
-      categoryCounts.essential += 1;
-    }
+    const qCat = normalizeQuestionCategory(q.category);
+    categoryCounts[qCat] += 1;
 
     const acc = accumulatorById.get(q.id);
     const total = acc.totalSubmissions;
@@ -2375,7 +2402,7 @@ export async function saveQuestionFeedbackToDb(db, questionId, userKey, rawReact
   const likes = Number(countsRow?.likes ?? 0);
   const dislikes = Number(countsRow?.dislikes ?? 0);
 
-  let currentCategory = qRow.category === "anyone" ? "anyone" : "essential";
+  let currentCategory = normalizeQuestionCategory(qRow.category);
   let promoted = false;
 
   if (currentCategory === "anyone" && likes >= 100) {
@@ -2550,7 +2577,7 @@ export async function shuffleQuestionsAnswersInDb(db, config = {}) {
 }
 
 function formatAiAutoConfigRow(row) {
-  const category = row?.category === "anyone" ? "anyone" : "essential";
+  const category = normalizeQuestionCategory(row?.category);
   const intervalMinutes = Math.max(5, Number(row?.interval_minutes ?? (Number(row?.interval_hours ?? 6) * 60)));
   const model = normalizeAiModel(row?.model, DEFAULT_AI_MODEL);
   return {
@@ -2639,8 +2666,10 @@ export async function updateAiAutoConfigInDb(db, patch, updatedBy = "admin") {
   let nextCategory = current.category;
   if (patch.category !== undefined) {
     const normalized = normalizeCategoryValue(patch.category);
-    if (normalized !== "essential" && normalized !== "anyone") {
-      const err = new Error("category는 essential(필수 문제) 또는 anyone(누구나 문제) 이어야 합니다.");
+    if (normalized !== "essential" && normalized !== "practice" && normalized !== "anyone") {
+      const err = new Error(
+        "category는 essential(일일 문제), practice(연습 문제) 또는 anyone(누구나 문제) 이어야 합니다."
+      );
       err.status = 400;
       throw err;
     }
@@ -3934,7 +3963,7 @@ export async function addCommentToDb(db, questionId, userKey, content, options =
   Object.defineProperty(resultObj, "_pushContext", {
     value: {
       questionNo: Number(qRow.no),
-      category: qRow.category === "anyone" ? "anyone" : "essential",
+      category: normalizeQuestionCategory(qRow.category),
       parentUserKey: parentRow?.user_key ? String(parentRow.user_key) : null,
     },
     enumerable: false,
@@ -4035,7 +4064,7 @@ function mapQuestionRowForGrading(row) {
   return {
     id,
     no,
-    category: row.category === "anyone" ? "anyone" : "essential",
+    category: normalizeQuestionCategory(row.category),
     options: parsedOptions,
     answer,
   };
@@ -4221,8 +4250,10 @@ export async function gradeQuizSetInDb(
       if (isCorrect) {
         correctCount += 1;
       }
+      const targetCategory = normalizeQuestionCategory(targetQuestion.category);
       answeredItems.push({
         questionId: targetQuestion.id,
+        category: targetCategory,
         isCorrect,
       });
       const optionValueForDb =
@@ -4237,7 +4268,7 @@ export async function gradeQuizSetInDb(
           .bind(
             trimmedUser,
             targetQuestion.id,
-            targetQuestion.category === "anyone" ? "anyone" : "essential",
+            targetCategory,
             optionValueForDb,
             isCorrect ? 1 : 0,
             source,
@@ -4405,7 +4436,7 @@ export async function submitSingleQuizAnswerInDb(
   const isCorrect = resolvedSelectedIndex !== null && resolvedSelectedIndex === correctIndex;
   const optionValueForDb =
     rawSelectedOption || String(options[resolvedSelectedIndex] ?? resolvedSelectedIndex);
-  const category = targetQuestion.category === "anyone" ? "anyone" : "essential";
+  const category = normalizeQuestionCategory(targetQuestion.category);
 
   const insertRes = await db
     .prepare(
@@ -4641,11 +4672,13 @@ export async function getUserSubmissionsFromDb(
   if (category !== null && category !== undefined && String(category).trim() !== "") {
     const normalizedCat = normalizeCategoryValue(category);
     if (normalizedCat === undefined) {
-      const err = new Error("category 파라미터는 essential(필수 문제), anyone(누구나 문제) 또는 all 이어야 합니다.");
+      const err = new Error(
+        "category 파라미터는 essential(일일 문제), practice(연습 문제), anyone(누구나 문제) 또는 all 이어야 합니다."
+      );
       err.status = 400;
       throw err;
     }
-    if (normalizedCat === "essential" || normalizedCat === "anyone") {
+    if (normalizedCat === "essential" || normalizedCat === "practice" || normalizedCat === "anyone") {
       categoryFilter = normalizedCat;
     }
   }
@@ -4696,7 +4729,7 @@ export async function getUserSubmissionsFromDb(
     latestRows.push({
       questionId,
       day: Number.isInteger(rowDay) ? rowDay : null,
-      category: row.category === "anyone" ? "anyone" : "essential",
+      category: normalizeQuestionCategory(row.category),
       selectedOption: String(row.selected_option ?? ""),
       isCorrect,
       submittedAt: String(row.created_at ?? ""),
@@ -4805,13 +4838,17 @@ export async function getQuizDaysProgressFromDb(
     : category;
   const normalizedCategory = normalizeCategoryValue(rawCategory);
   if (normalizedCategory === undefined) {
-    const err = new Error("category 파라미터는 essential(필수 문제), anyone(누구나 문제) 또는 all 이어야 합니다.");
+    const err = new Error(
+      "category 파라미터는 essential(일일 문제), practice(연습 문제), anyone(누구나 문제) 또는 all 이어야 합니다."
+    );
     err.status = 400;
     throw err;
   }
 
   const categoryFilter =
-    normalizedCategory === "essential" || normalizedCategory === "anyone"
+    normalizedCategory === "essential" ||
+    normalizedCategory === "practice" ||
+    normalizedCategory === "anyone"
       ? normalizedCategory
       : null;
 
@@ -5190,11 +5227,13 @@ export async function resetUserSubmissionsInDb(
   if (category !== null && category !== undefined && String(category).trim() !== "") {
     const normalizedCat = normalizeCategoryValue(category);
     if (normalizedCat === undefined) {
-      const err = new Error("category 파라미터는 essential(필수 문제), anyone(누구나 문제) 또는 all 이어야 합니다.");
+      const err = new Error(
+        "category 파라미터는 essential(일일 문제), practice(연습 문제), anyone(누구나 문제) 또는 all 이어야 합니다."
+      );
       err.status = 400;
       throw err;
     }
-    if (normalizedCat === "essential" || normalizedCat === "anyone") {
+    if (normalizedCat === "essential" || normalizedCat === "practice" || normalizedCat === "anyone") {
       categoryFilter = normalizedCat;
     }
   }
@@ -5300,6 +5339,7 @@ export async function resetUserActivityInDb(db, userKey) {
   const results = await db.batch([
     db.prepare("DELETE FROM submissions WHERE user_key = ?1").bind(trimmedUser),
     db.prepare("DELETE FROM user_question_point_logs WHERE user_key = ?1").bind(trimmedUser),
+    db.prepare("DELETE FROM user_category_hit_miss WHERE user_key = ?1").bind(trimmedUser),
     db.prepare("DELETE FROM user_ranks WHERE user_key = ?1").bind(trimmedUser),
     db.prepare("DELETE FROM user_daily_progress WHERE user_key = ?1").bind(trimmedUser),
     db.prepare("DELETE FROM favorites WHERE user_key = ?1").bind(trimmedUser),
@@ -5345,6 +5385,7 @@ export async function deleteUserInDb(db, userKey) {
   const tables = [
     ["submissions", "DELETE FROM submissions WHERE user_key = ?1"],
     ["user_question_point_logs", "DELETE FROM user_question_point_logs WHERE user_key = ?1"],
+    ["user_category_hit_miss", "DELETE FROM user_category_hit_miss WHERE user_key = ?1"],
     ["user_ranks", "DELETE FROM user_ranks WHERE user_key = ?1"],
     ["user_daily_progress", "DELETE FROM user_daily_progress WHERE user_key = ?1"],
     ["favorites", "DELETE FROM favorites WHERE user_key = ?1"],
@@ -6600,9 +6641,16 @@ export async function recordRankActivityInDb(
         continue;
       }
       seenIds.add(qId);
+      const rawCat =
+        rawItem?.category !== undefined && rawItem?.category !== null && String(rawItem.category).trim() !== ""
+          ? normalizeCategoryValue(rawItem.category)
+          : null;
+      const validCat =
+        rawCat === "essential" || rawCat === "practice" || rawCat === "anyone" ? rawCat : null;
       uniqueItems.push({
         questionId: qId,
         isCorrect: Boolean(rawItem?.isCorrect),
+        category: validCat,
       });
     }
     if (uniqueItems.length === 0 && duplicateRequestIds.length === 0) {
@@ -6641,29 +6689,62 @@ export async function recordRankActivityInDb(
     return map;
   };
 
-  const [existingRank, existingDaily, existingProfile, pointLogsMap] = await Promise.all([
-    db
-      .prepare(
-        `SELECT user_key, display_name, total_points, current_streak, longest_streak,
-                total_answered, total_correct, last_goal_date, last_active_date, updated_at
-         FROM user_ranks WHERE user_key = ?1`
-      )
-      .bind(trimmedUser)
-      .first(),
-    db
-      .prepare(
-        `SELECT answered_count, correct_count, base_points, bonus_points,
-                review_answered_count, review_points, daily_goal_completed
-         FROM user_daily_progress WHERE user_key = ?1 AND activity_date = ?2`
-      )
-      .bind(trimmedUser, todayStr)
-      .first(),
-    db
-      .prepare("SELECT nickname FROM user_profiles WHERE user_key = ?1 LIMIT 1")
-      .bind(trimmedUser)
-      .first(),
-    fetchPointLogsMap(),
-  ]);
+  const fetchMissingCategoriesMap = async () => {
+    const map = new Map();
+    if (!hasItemList || uniqueItems.length === 0) {
+      return map;
+    }
+    const missingIds = uniqueItems.filter((it) => !it.category).map((it) => it.questionId);
+    if (missingIds.length === 0) {
+      return map;
+    }
+    const chunkSize = 80;
+    for (let i = 0; i < missingIds.length; i += chunkSize) {
+      const chunk = missingIds.slice(i, i + chunkSize);
+      const placeholders = chunk.map((_, idx) => `?${idx + 1}`).join(", ");
+      try {
+        const res = await db
+          .prepare(`SELECT id, category FROM questions WHERE id IN (${placeholders})`)
+          .bind(...chunk)
+          .all();
+        for (const row of res?.results || []) {
+          const qId = String(row?.id ?? "").trim();
+          if (qId) {
+            map.set(qId, normalizeQuestionCategory(row.category));
+          }
+        }
+      } catch {
+        // Ignore lookup error; items without verified category are excluded from HIT/MISS
+      }
+    }
+    return map;
+  };
+
+  const [existingRank, existingDaily, existingProfile, pointLogsMap, missingCategoriesMap] =
+    await Promise.all([
+      db
+        .prepare(
+          `SELECT user_key, display_name, total_points, current_streak, longest_streak,
+                  total_answered, total_correct, last_goal_date, last_active_date, updated_at
+           FROM user_ranks WHERE user_key = ?1`
+        )
+        .bind(trimmedUser)
+        .first(),
+      db
+        .prepare(
+          `SELECT answered_count, correct_count, base_points, bonus_points,
+                  review_answered_count, review_points, daily_goal_completed
+           FROM user_daily_progress WHERE user_key = ?1 AND activity_date = ?2`
+        )
+        .bind(trimmedUser, todayStr)
+        .first(),
+      db
+        .prepare("SELECT nickname FROM user_profiles WHERE user_key = ?1 LIMIT 1")
+        .bind(trimmedUser)
+        .first(),
+      fetchPointLogsMap(),
+      fetchMissingCategoriesMap(),
+    ]);
   const profileNickname = existingProfile?.nickname ? String(existingProfile.nickname).trim() : null;
 
   const prevPoints = Number(existingRank?.total_points ?? 0);
@@ -6691,6 +6772,8 @@ export async function recordRankActivityInDb(
   let reviewSkippedCount = 0;
   let nextDailyReviewCount = prevDailyReviewCount;
   let nextDailyReviewPoints = prevDailyReviewPoints;
+  let essentialFirstHitDelta = 0;
+  let essentialFirstMissDelta = 0;
   const itemResults = [];
   const logStatements = [];
 
@@ -6778,6 +6861,15 @@ export async function recordRankActivityInDb(
         if (item.isCorrect) {
           newCorrectCount += 1;
         }
+        const resolvedCategory = item.category || missingCategoriesMap.get(item.questionId) || null;
+        const hitMissRecorded = isHitMissEligibleCategory(resolvedCategory);
+        if (hitMissRecorded) {
+          if (item.isCorrect) {
+            essentialFirstHitDelta += 1;
+          } else {
+            essentialFirstMissDelta += 1;
+          }
+        }
         pointLogsMap.set(item.questionId, {
           questionId: item.questionId,
           lastReviewRewardDate: null,
@@ -6793,11 +6885,29 @@ export async function recordRankActivityInDb(
         );
         itemResults.push({
           questionId: item.questionId,
+          ...(resolvedCategory ? { category: resolvedCategory } : {}),
           classification: "first",
           pointsAwarded: pts,
+          hitMissRecorded,
           reason: null,
         });
       }
+    }
+
+    if (essentialFirstHitDelta > 0 || essentialFirstMissDelta > 0) {
+      logStatements.push(
+        db
+          .prepare(
+            `INSERT INTO user_category_hit_miss (
+               user_key, category, hit_count, miss_count, updated_at
+             ) VALUES (?1, 'essential', ?2, ?3, datetime('now'))
+             ON CONFLICT(user_key, category) DO UPDATE SET
+               hit_count = user_category_hit_miss.hit_count + excluded.hit_count,
+               miss_count = user_category_hit_miss.miss_count + excluded.miss_count,
+               updated_at = datetime('now')`
+          )
+          .bind(trimmedUser, essentialFirstHitDelta, essentialFirstMissDelta)
+      );
     }
 
     for (const dupId of duplicateRequestIds) {
@@ -6982,7 +7092,65 @@ export async function recordRankActivityInDb(
       retryCount,
       reviewRewardedCount,
       reviewSkippedCount,
+      hitMissDelta: {
+        essential: {
+          hit: essentialFirstHitDelta,
+          miss: essentialFirstMissDelta,
+        },
+      },
       ...(itemResults.length > 0 ? { items: itemResults } : {}),
+    },
+  };
+}
+
+export async function getUserCategoryHitMissFromDb(db, userKey) {
+  await ensureQuestionsSchema(db);
+  const trimmedUser = String(userKey ?? "").trim();
+  if (!trimmedUser) {
+    const err = new Error("userKey 쿼리 파라미터 또는 Authorization: Bearer <Supabase JWT> 헤더가 필요합니다.");
+    err.status = 400;
+    throw err;
+  }
+
+  let rows = [];
+  try {
+    const res = await db
+      .prepare(
+        `SELECT category, hit_count, miss_count, updated_at
+         FROM user_category_hit_miss
+         WHERE user_key = ?1`
+      )
+      .bind(trimmedUser)
+      .all();
+    rows = res?.results || [];
+  } catch {
+    rows = [];
+  }
+
+  const essentialRow = rows.find((r) => r?.category === "essential") || null;
+  const hitCount = Number(essentialRow?.hit_count ?? 0);
+  const missCount = Number(essentialRow?.miss_count ?? 0);
+  const totalCount = hitCount + missCount;
+  const hitRate = totalCount > 0 ? roundOneDecimal((hitCount / totalCount) * 100) : 0;
+
+  return {
+    userKey: trimmedUser,
+    eligibleCategories: [...HIT_MISS_ELIGIBLE_CATEGORIES],
+    excludedCategories: [...HIT_MISS_EXCLUDED_CATEGORIES],
+    totalHit: hitCount,
+    totalMiss: missCount,
+    totalAttempts: totalCount,
+    hitRate,
+    byCategory: {
+      essential: {
+        category: "essential",
+        label: QUESTION_CATEGORIES.essential.label,
+        hitCount,
+        missCount,
+        totalCount,
+        hitRate,
+        updatedAt: essentialRow?.updated_at || null,
+      },
     },
   };
 }
@@ -6997,7 +7165,7 @@ export async function getUserRankFromDb(
   const trimmedUser = String(userKey ?? "").trim();
   const todayStr = getKstDateString(nowMs);
 
-  const [row, dailyRow, totalRow, profileRow] = await Promise.all([
+  const [row, dailyRow, totalRow, profileRow, hitMiss] = await Promise.all([
     db
       .prepare(
         `SELECT user_key, display_name, total_points, current_streak, longest_streak,
@@ -7027,6 +7195,7 @@ export async function getUserRankFromDb(
       .prepare("SELECT nickname, provider FROM user_profiles WHERE user_key = ?1 LIMIT 1")
       .bind(trimmedUser)
       .first(),
+    getUserCategoryHitMissFromDb(db, trimmedUser),
   ]);
 
   const totalUsers = Number(totalRow?.cnt ?? 0);
@@ -7076,6 +7245,7 @@ export async function getUserRankFromDb(
     totalCorrect,
     accuracyRate,
     startDay,
+    hitMiss,
     today: {
       date: todayStr,
       answeredCount: Number(dailyRow?.answered_count ?? 0),
@@ -7413,6 +7583,21 @@ export async function mergeGuestUserDataInDb(
       )
       .bind(dstKey, srcKey),
     db.prepare("DELETE FROM user_question_point_logs WHERE user_key = ?1").bind(srcKey),
+    db
+      .prepare(
+        `INSERT INTO user_category_hit_miss (
+           user_key, category, hit_count, miss_count, updated_at
+         )
+         SELECT ?1, category, hit_count, miss_count, updated_at
+         FROM user_category_hit_miss
+         WHERE user_key = ?2
+         ON CONFLICT(user_key, category) DO UPDATE SET
+           hit_count = user_category_hit_miss.hit_count + excluded.hit_count,
+           miss_count = user_category_hit_miss.miss_count + excluded.miss_count,
+           updated_at = datetime('now')`
+      )
+      .bind(dstKey, srcKey),
+    db.prepare("DELETE FROM user_category_hit_miss WHERE user_key = ?1").bind(srcKey),
     db
       .prepare(
         `INSERT OR IGNORE INTO favorites (user_key, question_id, created_at)
@@ -8926,11 +9111,11 @@ export async function extractAndRegisterGlossaryTermsFromAllQuestionsInDb(
   if (category !== null && category !== undefined && String(category).trim() !== "") {
     const normalizedCat = normalizeCategoryValue(category);
     if (normalizedCat === undefined) {
-      const err = new Error("category는 all, essential 또는 anyone이어야 합니다.");
+      const err = new Error("category는 all, essential, practice 또는 anyone이어야 합니다.");
       err.status = 400;
       throw err;
     }
-    if (normalizedCat === "essential" || normalizedCat === "anyone") {
+    if (normalizedCat === "essential" || normalizedCat === "practice" || normalizedCat === "anyone") {
       effectiveCategory = normalizedCat;
     }
   }
@@ -8953,7 +9138,7 @@ export async function extractAndRegisterGlossaryTermsFromAllQuestionsInDb(
       if (effectiveFromNo !== null && (!Number.isFinite(itemNo) || itemNo < effectiveFromNo)) return false;
       if (effectiveToNo !== null && (!Number.isFinite(itemNo) || itemNo > effectiveToNo)) return false;
       if (effectiveCategory) {
-        const itemCat = item.category === "anyone" ? "anyone" : "essential";
+        const itemCat = normalizeQuestionCategory(item.category);
         if (itemCat !== effectiveCategory) return false;
       }
       return true;
