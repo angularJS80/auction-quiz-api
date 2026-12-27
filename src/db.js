@@ -313,6 +313,16 @@ CREATE TABLE IF NOT EXISTS user_notification_settings (
   updated_at TEXT NOT NULL DEFAULT (datetime('now'))
 )`;
 
+export const USER_CATEGORY_HIT_MISS_TABLE_SQL = `
+CREATE TABLE IF NOT EXISTS user_category_hit_miss (
+  user_key TEXT NOT NULL,
+  category TEXT NOT NULL,
+  hit_count INTEGER NOT NULL DEFAULT 0,
+  miss_count INTEGER NOT NULL DEFAULT 0,
+  updated_at TEXT NOT NULL DEFAULT (datetime('now')),
+  PRIMARY KEY (user_key, category)
+)`;
+
 export const USER_FCM_TOKENS_TABLE_SQL = `
 CREATE TABLE IF NOT EXISTS user_fcm_tokens (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -1169,6 +1179,7 @@ export async function ensureQuestionsSchema(db, options = {}) {
         db.prepare(USER_PROFILES_TABLE_SQL),
         db.prepare(USER_PROFILES_NICKNAME_UNIQUE_INDEX_SQL),
         db.prepare(USER_NOTIFICATION_SETTINGS_TABLE_SQL),
+        db.prepare(USER_CATEGORY_HIT_MISS_TABLE_SQL),
         db.prepare(USER_FCM_TOKENS_TABLE_SQL),
         db.prepare(USER_FCM_TOKENS_USER_INDEX_SQL),
         db.prepare(FCM_REMINDER_LOGS_TABLE_SQL),
