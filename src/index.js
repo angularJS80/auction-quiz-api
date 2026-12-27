@@ -4136,6 +4136,151 @@ export default {
     }
 
     if (
+      (url.pathname === "/api/me" ||
+        url.pathname === "/api/auth/me" ||
+        url.pathname === "/api/me/study-start-date") &&
+      (request.method === "PATCH" || request.method === "PUT")
+    ) {
+      if (!env.DB) {
+        return jsonResponse(
+          { ok: false, error: "D1 바인딩(DB)이 연결되어 있지 않습니다." },
+          500
+        );
+      }
+      try {
+        const auth = await resolveRequestAuth(request, env);
+        if (!auth.authenticated || (!auth.sub && !auth.userKey)) {
+          return jsonResponse(
+            {
+              ok: false,
+              error:
+                auth.error ||
+                "학습 시작일 변경을 위해서는 로그인이 필요합니다. Authorization: Bearer <Supabase JWT> 헤더를 전달해 주세요.",
+            },
+            401
+          );
+        }
+
+        const body = await request.json().catch(() => null);
+        if (!body || typeof body !== "object" || Array.isArray(body)) {
+          return jsonResponse({ ok: false, error: "JSON 객체 형식의 요청 본문이 필요합니다." }, 400);
+        }
+
+        const rawDate =
+          body.studyStartDate ??
+          body.study_start_date ??
+          body.startDate ??
+          body.date ??
+          "";
+        const targetUserKey = auth.sub || auth.userKey;
+        const updated = await updateUserStudyStartDateInDb(env.DB, targetUserKey, rawDate);
+
+        return jsonResponse({
+          ok: true,
+          ...updated,
+          message: "학습 시작일이 성공적으로 변경되었습니다.",
+        });
+      } catch (err) {
+        const status =
+          err && typeof err === "object" && typeof err.status === "number" ? err.status : 500;
+        return jsonResponse(
+          {
+            ok: false,
+            error: status !== 500 ? err.message : "학습 시작일 변경 중 오류가 발생했습니다.",
+            ...(err && typeof err === "object" && err.code ? { code: err.code } : {}),
+            ...(status === 500
+              ? { detail: err instanceof Error ? err.message : String(err) }
+              : {}),
+          },
+          status
+        );
+      }
+    }
+
+    if (
+      (url.pathname === "/api/progress/calendar" ||
+        url.pathname === "/api/quiz/progress/calendar" ||
+        url.pathname === "/api/submissions/calendar") &&
+      request.method === "GET"
+    ) {
+      if (!env.DB) {
+        return jsonResponse(
+          { ok: false, error: "D1 바인딩(DB)이 연결되어 있지 않습니다." },
+          500
+        );
+      }
+      try {
+        const auth = await resolveRequestAuth(request, env);
+        if (auth.error) {
+          return jsonResponse({ ok: false, error: auth.error }, 401);
+        }
+
+        const queryUserKey = (
+          url.searchParams.get("userKey") ??
+          url.searchParams.get("user_key") ??
+          ""
+        ).trim();
+        const userKey = extractUserKey(request, { userKey: queryUserKey }, "", auth);
+        if (!userKey) {
+          return jsonResponse(
+            {
+              ok: false,
+              error:
+                "userKey 쿼리 파라미터 또는 Authorization: Bearer <Supabase JWT> 헤더가 필요합니다.",
+            },
+            400
+          );
+        }
+
+        const yearParam = url.searchParams.get("year");
+        const monthParam = url.searchParams.get("month");
+        const categoryParam = url.searchParams.get("category") ?? "essential";
+        const modeParam = url.searchParams.get("mode") ?? "curriculum";
+        const rawLimit =
+          url.searchParams.get("limit") ??
+          url.searchParams.get("totalPerDay") ??
+          url.searchParams.get("perDay");
+        let totalPerDay = 5;
+        if (rawLimit !== null && rawLimit.trim() !== "") {
+          const parsedLimit = Number(rawLimit);
+          if (!Number.isInteger(parsedLimit) || parsedLimit < 1 || parsedLimit > 50) {
+            return jsonResponse(
+              { ok: false, error: "limit 파라미터는 1 이상 50 이하의 정수여야 합니다." },
+              400
+            );
+          }
+          totalPerDay = parsedLimit;
+        }
+
+        const calendarResult = await getUserProgressCalendarFromDb(env.DB, userKey, {
+          year: yearParam,
+          month: monthParam,
+          category: categoryParam,
+          mode: modeParam,
+          totalPerDay,
+        });
+
+        return jsonResponse(calendarResult);
+      } catch (err) {
+        const status =
+          err && typeof err === "object" && typeof err.status === "number" ? err.status : 500;
+        return jsonResponse(
+          {
+            ok: false,
+            error:
+              status !== 500
+                ? err.message
+                : "월간 캘린더 진도 정보를 조회하는 중 오류가 발생했습니다.",
+            ...(status === 500
+              ? { detail: err instanceof Error ? err.message : String(err) }
+              : {}),
+          },
+          status
+        );
+      }
+    }
+
+    if (
       url.pathname === "/api/profile/nickname" &&
       (request.method === "PUT" || request.method === "POST" || request.method === "PATCH")
     ) {

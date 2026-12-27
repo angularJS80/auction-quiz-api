@@ -248,6 +248,7 @@ CREATE TABLE IF NOT EXISTS user_ranks (
   last_goal_date TEXT,
   last_active_date TEXT,
   start_day INTEGER,
+  study_start_date TEXT,
   updated_at TEXT NOT NULL DEFAULT (datetime('now'))
 )`;
 
@@ -293,6 +294,7 @@ CREATE TABLE IF NOT EXISTS user_profiles (
   provider TEXT,
   needs_nickname_setup INTEGER NOT NULL DEFAULT 1,
   ad_mode_enabled INTEGER NOT NULL DEFAULT 0,
+  study_start_date TEXT,
   created_at TEXT NOT NULL DEFAULT (datetime('now')),
   updated_at TEXT NOT NULL DEFAULT (datetime('now'))
 )`;
@@ -958,6 +960,9 @@ async function migrateUserRanksColumnsIfNeeded(db) {
   if (!existingCols.has("start_day")) {
     await db.prepare("ALTER TABLE user_ranks ADD COLUMN start_day INTEGER").run();
   }
+  if (!existingCols.has("study_start_date")) {
+    await db.prepare("ALTER TABLE user_ranks ADD COLUMN study_start_date TEXT").run();
+  }
 }
 
 async function migrateUserProfilesColumnsIfNeeded(db) {
@@ -966,6 +971,11 @@ async function migrateUserProfilesColumnsIfNeeded(db) {
   if (!existingCols.has("ad_mode_enabled")) {
     await db
       .prepare("ALTER TABLE user_profiles ADD COLUMN ad_mode_enabled INTEGER NOT NULL DEFAULT 0")
+      .run();
+  }
+  if (!existingCols.has("study_start_date")) {
+    await db
+      .prepare("ALTER TABLE user_profiles ADD COLUMN study_start_date TEXT")
       .run();
   }
 }
@@ -4874,8 +4884,12 @@ export async function getQuizDaysProgressFromDb(
     };
   }
 
+  const userStart = await getUserStudyStartDateFromDb(db, trimmedUser).catch(() => null);
+
   return {
     userKey: trimmedUser,
+    studyStartDate: userStart?.studyStartDate ?? null,
+    todayDayNumber: userStart?.todayDayNumber ?? null,
     category: categoryFilter ?? "all",
     categoryLabel: categoryFilter ? getCategoryLabel(categoryFilter) : "전체 문제",
     totalQuestionsPerDay: perDay,
@@ -4884,6 +4898,242 @@ export async function getQuizDaysProgressFromDb(
     solvedDayCount: solvedDays.length,
     completedDayCount: completedDays.length,
     days,
+  };
+}
+
+export async function getUserProgressCalendarFromDb(
+  db,
+  userKey,
+  {
+    year,
+    month,
+    category = "essential",
+    mode = "curriculum",
+    totalPerDay = 5,
+    nowMs = Date.now(),
+  } = {}
+) {
+  await ensureQuestionsSchema(db);
+  const trimmedUser = String(userKey ?? "").trim();
+  if (!trimmedUser) {
+    const err = new Error("userKey 쿼리 파라미터 또는 Authorization: Bearer <Supabase JWT> 헤더가 필요합니다.");
+    err.status = 400;
+    throw err;
+  }
+
+  const todayKst = getKstDateString(nowMs);
+  const [curYear, curMonth] = todayKst.split("-").map(Number);
+
+  let targetYear = curYear;
+  if (year !== undefined && year !== null && String(year).trim() !== "") {
+    const parsedYear = Number(year);
+    if (!Number.isInteger(parsedYear) || parsedYear < 2000 || parsedYear > 2100) {
+      const err = new Error("year 파라미터는 2000 이상 2100 이하의 연도여야 합니다.");
+      err.status = 400;
+      throw err;
+    }
+    targetYear = parsedYear;
+  }
+
+  let targetMonth = curMonth;
+  if (month !== undefined && month !== null && String(month).trim() !== "") {
+    const parsedMonth = Number(month);
+    if (!Number.isInteger(parsedMonth) || parsedMonth < 1 || parsedMonth > 12) {
+      const err = new Error("month 파라미터는 1 이상 12 이하의 정수여야 합니다.");
+      err.status = 400;
+      throw err;
+    }
+    targetMonth = parsedMonth;
+  }
+
+  const perDay = Math.min(50, Math.max(1, Math.trunc(Number(totalPerDay) || 5)));
+
+  const { studyStartDate, todayDayNumber } = await getUserStudyStartDateFromDb(
+    db,
+    trimmedUser,
+    nowMs,
+    { createIfMissing: true }
+  );
+
+  const daysInMonth = new Date(Date.UTC(targetYear, targetMonth, 0)).getUTCDate();
+  const pad = (n) => String(n).padStart(2, "0");
+  const monthStartStr = `${targetYear}-${pad(targetMonth)}-01`;
+  const monthEndStr = `${targetYear}-${pad(targetMonth)}-${pad(daysInMonth)}`;
+
+  const progressRows = await db
+    .prepare(
+      `SELECT activity_date, answered_count, correct_count, base_points, bonus_points,
+              comment_count, review_answered_count, daily_goal_completed
+       FROM user_daily_progress
+       WHERE user_key = ?1
+         AND activity_date BETWEEN ?2 AND ?3
+       ORDER BY activity_date ASC`
+    )
+    .bind(trimmedUser, monthStartStr, monthEndStr)
+    .all();
+
+  const progressByDate = new Map();
+  for (const row of progressRows?.results || []) {
+    if (row.activity_date) {
+      progressByDate.set(String(row.activity_date).trim(), row);
+    }
+  }
+
+  let subRows = { results: [] };
+  try {
+    subRows = await db
+      .prepare(
+        `SELECT substr(created_at, 1, 10) AS sub_date, quiz_day, COUNT(*) AS cnt,
+                SUM(CASE WHEN is_correct = 1 THEN 1 ELSE 0 END) AS correct_cnt
+         FROM submissions
+         WHERE user_key = ?1
+           AND substr(created_at, 1, 10) BETWEEN ?2 AND ?3
+         GROUP BY substr(created_at, 1, 10), quiz_day`
+      )
+      .bind(trimmedUser, monthStartStr, monthEndStr)
+      .all();
+  } catch {
+    // ignore
+  }
+
+  const subByDate = new Map();
+  for (const s of subRows?.results || []) {
+    const d = String(s.sub_date ?? "").trim();
+    if (!d) continue;
+    if (!subByDate.has(d)) {
+      subByDate.set(d, { quizDay: Number(s.quiz_day) || null, count: 0, correctCount: 0 });
+    }
+    const cur = subByDate.get(d);
+    cur.count += Number(s.cnt ?? 0);
+    cur.correctCount += Number(s.correct_cnt ?? 0);
+    if (!cur.quizDay && s.quiz_day) cur.quizDay = Number(s.quiz_day);
+  }
+
+  let cumulativeCount = 0;
+  if (mode === "cumulative") {
+    const priorAttended = await db
+      .prepare(
+        `SELECT COUNT(DISTINCT activity_date) AS cnt
+         FROM user_daily_progress
+         WHERE user_key = ?1
+           AND activity_date < ?2
+           AND answered_count > 0`
+      )
+      .bind(trimmedUser, monthStartStr)
+      .first()
+      .catch(() => null);
+    cumulativeCount = Number(priorAttended?.cnt ?? 0);
+  }
+
+  const calendar = {};
+  let attendedDaysCount = 0;
+  let completedDaysCount = 0;
+  let missedDaysCount = 0;
+  let totalAnswered = 0;
+  let totalCorrect = 0;
+
+  for (let dayNum = 1; dayNum <= daysInMonth; dayNum++) {
+    const dateStr = `${targetYear}-${pad(targetMonth)}-${pad(dayNum)}`;
+    const isToday = dateStr === todayKst;
+    const isFuture = dateStr > todayKst;
+
+    const diffFromStart = calculateDaysBetween(studyStartDate, dateStr);
+    const isBeforeStart = diffFromStart < 0;
+
+    let day = null;
+    let quizDay = null;
+    if (!isBeforeStart) {
+      day = (diffFromStart % 365) + 1;
+      quizDay = day;
+    }
+
+    const prog = progressByDate.get(dateStr);
+    const sub = subByDate.get(dateStr);
+
+    const answeredCount = Math.max(Number(prog?.answered_count ?? 0), Number(sub?.count ?? 0));
+    const correctCount = Math.max(Number(prog?.correct_count ?? 0), Number(sub?.correctCount ?? 0));
+    const goalCompleted = Boolean(prog?.daily_goal_completed);
+    const completed = goalCompleted || answeredCount >= perDay;
+
+    if (sub?.quizDay) {
+      quizDay = sub.quizDay;
+    }
+
+    let cumulativeDay = null;
+    if (answeredCount > 0) {
+      cumulativeCount += 1;
+      cumulativeDay = cumulativeCount;
+      attendedDaysCount += 1;
+    }
+
+    if (completed) {
+      completedDaysCount += 1;
+    }
+
+    totalAnswered += answeredCount;
+    totalCorrect += correctCount;
+
+    let status;
+    if (isFuture) {
+      status = "future";
+    } else if (isBeforeStart) {
+      status = answeredCount > 0 ? (completed ? "completed" : "in_progress") : "before_start";
+    } else if (completed) {
+      status = "completed";
+    } else if (answeredCount > 0) {
+      status = "in_progress";
+    } else {
+      status = "missed";
+      missedDaysCount += 1;
+    }
+
+    const scoreRate = answeredCount > 0 ? roundOneDecimal((correctCount / answeredCount) * 100) : 0;
+
+    calendar[dateStr] = {
+      date: dateStr,
+      day,
+      quizDay: quizDay ?? day ?? 1,
+      completed,
+      answeredCount,
+      correctCount,
+      totalCount: Math.max(perDay, answeredCount),
+      scoreRate,
+      isToday,
+      isFuture,
+      status,
+      ...(mode === "cumulative" ? { cumulativeDay } : {}),
+    };
+  }
+
+  return {
+    ok: true,
+    userKey: trimmedUser,
+    year: targetYear,
+    month: targetMonth,
+    studyStartDate,
+    today: todayKst,
+    todayDayNumber,
+    mode: mode === "cumulative" ? "cumulative" : "curriculum",
+    policy: {
+      type: mode === "cumulative" ? "cumulative" : "calendar_fixed",
+      name: mode === "cumulative" ? "출석 누적형" : "달력 고정형 (365일 권리분석 커리큘럼)",
+      description:
+        mode === "cumulative"
+          ? "접속해서 실제로 문제를 푼 날만 1일씩 누적 카운트되는 방식입니다."
+          : "시작일로부터 매일 +1일차씩 진행되며, 건너뛴 날은 미완료 상태로 남아 과거 날짜를 눌러 언제든 보충 학습할 수 있습니다.",
+      allowPastMakeup: true,
+    },
+    summary: {
+      daysInMonth,
+      attendedDaysCount,
+      completedDaysCount,
+      missedDaysCount,
+      totalAnswered,
+      totalCorrect,
+      monthlyAccuracyRate:
+        totalAnswered > 0 ? roundOneDecimal((totalCorrect / totalAnswered) * 100) : 0,
+    },
+    calendar,
   };
 }
 
@@ -5375,9 +5625,49 @@ export const RANK_RULES = {
   timezone: "Asia/Seoul",
 };
 
-function getKstDateString(nowMs = Date.now()) {
+export function getKstDateString(nowMs = Date.now()) {
   const kstMs = nowMs + 9 * 60 * 60 * 1000;
   return new Date(kstMs).toISOString().slice(0, 10);
+}
+
+export function isValidDateString(raw) {
+  if (typeof raw !== "string") return false;
+  const trimmed = raw.trim();
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(trimmed)) return false;
+  const [y, m, d] = trimmed.split("-").map(Number);
+  if (y < 2000 || y > 2100 || m < 1 || m > 12 || d < 1 || d > 31) return false;
+  const dateObj = new Date(Date.UTC(y, m - 1, d));
+  return (
+    dateObj.getUTCFullYear() === y &&
+    dateObj.getUTCMonth() === m - 1 &&
+    dateObj.getUTCDate() === d
+  );
+}
+
+export function calculateCurriculumDay(studyStartDate, targetDateStr = getKstDateString()) {
+  if (!isValidDateString(studyStartDate) || !isValidDateString(targetDateStr)) {
+    return 1;
+  }
+  const [sy, sm, sd] = studyStartDate.split("-").map(Number);
+  const [ty, tm, td] = targetDateStr.split("-").map(Number);
+  const startUtc = Date.UTC(sy, sm - 1, sd);
+  const targetUtc = Date.UTC(ty, tm - 1, td);
+  const diffDays = Math.floor((targetUtc - startUtc) / (24 * 60 * 60 * 1000));
+  if (diffDays < 0) {
+    return 1;
+  }
+  return (diffDays % 365) + 1;
+}
+
+export function calculateDaysBetween(startDateStr, endDateStr) {
+  if (!isValidDateString(startDateStr) || !isValidDateString(endDateStr)) {
+    return 0;
+  }
+  const [sy, sm, sd] = startDateStr.split("-").map(Number);
+  const [ey, em, ed] = endDateStr.split("-").map(Number);
+  const startUtc = Date.UTC(sy, sm - 1, sd);
+  const endUtc = Date.UTC(ey, em - 1, ed);
+  return Math.floor((endUtc - startUtc) / (24 * 60 * 60 * 1000));
 }
 
 export function getKstDayOfYear(nowMs = Date.now()) {
@@ -5393,6 +5683,222 @@ export function getCycleTierForOffset(dayOffset) {
   const safeOffset = ((Math.trunc(Number(dayOffset) || 0)) % 365 + 365) % 365;
   const tierIndex = Math.min(RANK_TIERS.length - 1, Math.floor((safeOffset * RANK_TIERS.length) / 365));
   return RANK_TIERS[tierIndex];
+}
+
+export async function getUserStudyStartDateFromDb(
+  db,
+  userKey,
+  nowMs = Date.now(),
+  { createIfMissing = false } = {}
+) {
+  await ensureQuestionsSchema(db);
+  const trimmedUser = String(userKey ?? "").trim();
+  const todayKst = getKstDateString(nowMs);
+  if (!trimmedUser) {
+    return {
+      studyStartDate: todayKst,
+      todayDayNumber: 1,
+      isDefault: true,
+      source: "fallback",
+    };
+  }
+
+  // 1. Check user_profiles
+  let profileRow = null;
+  try {
+    profileRow = await db
+      .prepare("SELECT study_start_date, created_at FROM user_profiles WHERE user_key = ?1 LIMIT 1")
+      .bind(trimmedUser)
+      .first();
+  } catch {
+    // ignore
+  }
+
+  if (profileRow?.study_start_date && isValidDateString(profileRow.study_start_date)) {
+    const studyStartDate = String(profileRow.study_start_date).trim();
+    return {
+      studyStartDate,
+      todayDayNumber: calculateCurriculumDay(studyStartDate, todayKst),
+      isDefault: false,
+      source: "profile",
+    };
+  }
+
+  // 2. Check user_ranks
+  let rankRow = null;
+  try {
+    rankRow = await db
+      .prepare("SELECT study_start_date, updated_at FROM user_ranks WHERE user_key = ?1 LIMIT 1")
+      .bind(trimmedUser)
+      .first();
+  } catch {
+    // ignore
+  }
+
+  if (rankRow?.study_start_date && isValidDateString(rankRow.study_start_date)) {
+    const studyStartDate = String(rankRow.study_start_date).trim();
+    if (profileRow) {
+      try {
+        await db
+          .prepare("UPDATE user_profiles SET study_start_date = ?1 WHERE user_key = ?2")
+          .bind(studyStartDate, trimmedUser)
+          .run();
+      } catch {
+        // ignore
+      }
+    }
+    return {
+      studyStartDate,
+      todayDayNumber: calculateCurriculumDay(studyStartDate, todayKst),
+      isDefault: false,
+      source: "rank",
+    };
+  }
+
+  // 3. Fallback: earliest submission -> profile created_at -> earliest daily progress -> today
+  let resolvedStartDate = null;
+  let source = "today";
+
+  try {
+    const firstSub = await db
+      .prepare("SELECT created_at FROM submissions WHERE user_key = ?1 ORDER BY id ASC LIMIT 1")
+      .bind(trimmedUser)
+      .first();
+    if (firstSub?.created_at) {
+      const subDate = String(firstSub.created_at).slice(0, 10);
+      if (isValidDateString(subDate)) {
+        resolvedStartDate = subDate;
+        source = "first_submission";
+      }
+    }
+  } catch {
+    // ignore
+  }
+
+  if (!resolvedStartDate && profileRow?.created_at) {
+    const profDate = String(profileRow.created_at).slice(0, 10);
+    if (isValidDateString(profDate)) {
+      resolvedStartDate = profDate;
+      source = "profile_created_at";
+    }
+  }
+
+  if (!resolvedStartDate) {
+    try {
+      const firstProg = await db
+        .prepare(
+          "SELECT activity_date FROM user_daily_progress WHERE user_key = ?1 ORDER BY activity_date ASC LIMIT 1"
+        )
+        .bind(trimmedUser)
+        .first();
+      if (firstProg?.activity_date && isValidDateString(firstProg.activity_date)) {
+        resolvedStartDate = String(firstProg.activity_date).trim();
+        source = "first_activity";
+      }
+    } catch {
+      // ignore
+    }
+  }
+
+  if (!resolvedStartDate) {
+    resolvedStartDate = todayKst;
+    source = "today";
+  }
+
+  if (createIfMissing) {
+    try {
+      await db
+        .prepare(
+          `INSERT INTO user_profiles (
+             user_key, needs_nickname_setup, study_start_date, created_at, updated_at
+           ) VALUES (?1, 1, ?2, datetime('now'), datetime('now'))
+           ON CONFLICT(user_key) DO UPDATE SET
+             study_start_date = COALESCE(user_profiles.study_start_date, excluded.study_start_date),
+             updated_at = datetime('now')`
+        )
+        .bind(trimmedUser, resolvedStartDate)
+        .run();
+
+      await db
+        .prepare(
+          `UPDATE user_ranks SET study_start_date = COALESCE(study_start_date, ?1) WHERE user_key = ?2`
+        )
+        .bind(resolvedStartDate, trimmedUser)
+        .run()
+        .catch(() => null);
+    } catch {
+      // ignore
+    }
+  }
+
+  return {
+    studyStartDate: resolvedStartDate,
+    todayDayNumber: calculateCurriculumDay(resolvedStartDate, todayKst),
+    isDefault: true,
+    source,
+  };
+}
+
+export async function updateUserStudyStartDateInDb(
+  db,
+  userKey,
+  rawDate,
+  nowMs = Date.now()
+) {
+  await ensureQuestionsSchema(db);
+  const trimmedUser = String(userKey ?? "").trim();
+  if (!trimmedUser || trimmedUser.length > 200) {
+    const err = new Error("유효한 userKey가 필요합니다.");
+    err.status = 400;
+    throw err;
+  }
+
+  const cleanDate = String(rawDate ?? "").trim();
+  if (!isValidDateString(cleanDate)) {
+    const err = new Error(
+      "학습 시작일(studyStartDate)은 'YYYY-MM-DD' 형식의 유효한 날짜여야 합니다 (예: 2026-01-01)."
+    );
+    err.status = 400;
+    err.code = "INVALID_DATE_FORMAT";
+    throw err;
+  }
+
+  const todayKst = getKstDateString(nowMs);
+
+  await db
+    .prepare(
+      `INSERT INTO user_profiles (
+         user_key, needs_nickname_setup, study_start_date, created_at, updated_at
+       ) VALUES (?1, 1, ?2, datetime('now'), datetime('now'))
+       ON CONFLICT(user_key) DO UPDATE SET
+         study_start_date = excluded.study_start_date,
+         updated_at = datetime('now')`
+    )
+    .bind(trimmedUser, cleanDate)
+    .run();
+
+  try {
+    await db
+      .prepare(
+        `UPDATE user_ranks
+         SET study_start_date = ?1, updated_at = datetime('now')
+         WHERE user_key = ?2`
+      )
+      .bind(cleanDate, trimmedUser)
+      .run();
+  } catch {
+    // ignore if user_ranks row does not exist
+  }
+
+  const todayDayNumber = calculateCurriculumDay(cleanDate, todayKst);
+
+  return {
+    userKey: trimmedUser,
+    studyStartDate: cleanDate,
+    today: todayKst,
+    todayDayNumber,
+    updatedAt: new Date(nowMs).toISOString(),
+  };
 }
 
 export async function ensureUserStartDayInDb(
@@ -5613,26 +6119,33 @@ export async function getUserProfileFromDb(db, userKey) {
   const trimmedUser = String(userKey ?? "").trim();
   if (!trimmedUser) return null;
 
-  const row = await db
-    .prepare(
-      `SELECT user_key, nickname, nickname_normalized, email, provider, needs_nickname_setup, ad_mode_enabled, created_at, updated_at
-       FROM user_profiles
-       WHERE user_key = ?1
-       LIMIT 1`
-    )
-    .bind(trimmedUser)
-    .first();
+  const [row, studyInfo] = await Promise.all([
+    db
+      .prepare(
+        `SELECT user_key, nickname, nickname_normalized, email, provider, needs_nickname_setup, ad_mode_enabled, study_start_date, created_at, updated_at
+         FROM user_profiles
+         WHERE user_key = ?1
+         LIMIT 1`
+      )
+      .bind(trimmedUser)
+      .first(),
+    getUserStudyStartDateFromDb(db, trimmedUser).catch(() => null),
+  ]);
 
-  if (!row) return null;
+  if (!row && !studyInfo) return null;
+  const studyStart = row?.study_start_date || studyInfo?.studyStartDate || null;
+
   return {
-    userKey: String(row.user_key),
-    nickname: row.nickname ? String(row.nickname).trim() : null,
-    email: row.email ? String(row.email) : null,
-    provider: row.provider ? String(row.provider) : null,
-    needsNickname: !row.nickname || !String(row.nickname).trim() || Boolean(row.needs_nickname_setup),
-    adModeEnabled: Boolean(row.ad_mode_enabled),
-    createdAt: row.created_at || null,
-    updatedAt: row.updated_at || null,
+    userKey: String(row?.user_key || trimmedUser),
+    nickname: row?.nickname ? String(row.nickname).trim() : null,
+    email: row?.email ? String(row.email) : null,
+    provider: row?.provider ? String(row.provider) : null,
+    needsNickname: !row?.nickname || !String(row.nickname).trim() || Boolean(row?.needs_nickname_setup ?? 1),
+    adModeEnabled: Boolean(row?.ad_mode_enabled),
+    studyStartDate: studyStart,
+    todayDayNumber: studyStart ? calculateCurriculumDay(studyStart, getKstDateString()) : 1,
+    createdAt: row?.created_at || null,
+    updatedAt: row?.updated_at || null,
   };
 }
 
