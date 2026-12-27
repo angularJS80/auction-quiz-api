@@ -1069,11 +1069,15 @@ async function migrateGlossaryColumnsIfNeeded(db) {
 
 async function getMaxTableVersionNo(db, tableName) {
   const safeTable = tableName === "glossary_terms" ? "glossary_terms" : "questions";
-  const row = await db
-    .prepare(`SELECT COALESCE(MAX(version_no), 0) AS max_ver FROM ${safeTable}`)
-    .first();
-  const val = Number(row?.max_ver ?? 0);
-  return Number.isFinite(val) && val >= 0 ? Math.trunc(val) : 0;
+  try {
+    const row = await db
+      .prepare(`SELECT COALESCE(MAX(version_no), 0) AS max_ver FROM ${safeTable}`)
+      .first();
+    const val = Number(row?.max_ver ?? 0);
+    return Number.isFinite(val) && val >= 0 ? Math.trunc(val) : 0;
+  } catch {
+    return 0;
+  }
 }
 
 async function migrateSubmissionsColumnsIfNeeded(db) {
@@ -1133,7 +1137,6 @@ export async function ensureQuestionsSchema(db, options = {}) {
         db.prepare(QUESTIONS_INDEX_SQL),
         db.prepare(QUESTIONS_CATEGORY_INDEX_SQL),
         db.prepare(QUESTIONS_UPDATED_AT_INDEX_SQL),
-        db.prepare(QUESTIONS_VERSION_NO_INDEX_SQL),
         db.prepare(SUBMISSIONS_TABLE_SQL),
         db.prepare(SUBMISSIONS_INDEX_SQL),
         db.prepare(SUBMISSIONS_USER_INDEX_SQL),
@@ -1165,7 +1168,6 @@ export async function ensureQuestionsSchema(db, options = {}) {
         db.prepare(GLOSSARY_TERMS_TABLE_SQL),
         db.prepare(GLOSSARY_TERMS_INDEX_SQL),
         db.prepare(GLOSSARY_TERMS_UPDATED_AT_INDEX_SQL),
-        db.prepare(GLOSSARY_TERMS_VERSION_NO_INDEX_SQL),
         db.prepare(APP_VERSIONS_TABLE_SQL),
         db.prepare(APP_VERSIONS_CURRENT_INDEX_SQL),
         db.prepare(APP_VERSIONS_CREATED_INDEX_SQL),
