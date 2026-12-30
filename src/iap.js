@@ -16,7 +16,9 @@ import {
 } from "./playTesters.js";
 import {
   countIapProductsInDb,
+  extractSkuTrailingCount,
   getIapLastSyncedAtFromDb,
+  listIapProductRulesFromDb,
   listIapProductsFromDb,
   upsertIapProductsInDb,
 } from "./db.js";
@@ -196,6 +198,16 @@ export function formatPublicIapProduct(item, { lang = null } = {}) {
     purchaseOptions,
     defaultPurchaseOptionId: purchaseOptions[0]?.purchaseOptionId || null,
     ...(item.productType === "subscription" || basePlans.length > 0 ? { basePlans } : {}),
+    grantRule:
+      item.grantRule && item.grantRule.isActive !== false
+        ? {
+            quotaKey: item.grantRule.quotaKey,
+            grantType: item.grantRule.grantType,
+            grantCount: Number(item.grantRule.grantCount ?? 0),
+            unlimitedDays: Number(item.grantRule.unlimitedDays ?? 0),
+            ruleSource: item.grantRule.ruleSource || "db_rule",
+          }
+        : null,
     syncedAt: item.syncedAt || iapLastSyncedAt || null,
   };
 }
@@ -221,6 +233,7 @@ export function formatAdminIapProduct(item, { includeRaw = false } = {}) {
     purchaseOptions,
     defaultPurchaseOptionId: purchaseOptions.find((o) => o.state === "ACTIVE")?.purchaseOptionId || purchaseOptions[0]?.purchaseOptionId || null,
     ...(item.productType === "subscription" || basePlans.length > 0 ? { basePlans } : {}),
+    grantRule: item.grantRule || null,
     syncedAt: item.syncedAt || iapLastSyncedAt || null,
     updatedAt: item.updatedAt || null,
   };
@@ -547,6 +560,48 @@ export async function fetchGooglePlayInAppProducts(env, { packageName = null } =
   };
 }
 
+async function enrichIapProductsWithRules(db, products) {
+  const list = Array.isArray(products) ? products : [];
+  const ruleMap = new Map();
+  if (db) {
+    try {
+      const rules = await listIapProductRulesFromDb(db);
+      for (const r of rules) {
+        if (r?.sku) {
+          ruleMap.set(r.sku, { ...r, ruleSource: "db_rule" });
+        }
+      }
+    } catch {
+      // ignore if rules unavailable
+    }
+  }
+
+  return list.map((item) => {
+    if (!item || typeof item !== "object") return item;
+    const dbRule = ruleMap.get(item.sku);
+    if (dbRule) {
+      return { ...item, grantRule: dbRule };
+    }
+    const trailing = item.productType !== "subscription" ? extractSkuTrailingCount(item.sku) : null;
+    if (trailing !== null && trailing <= 1000000) {
+      return {
+        ...item,
+        grantRule: {
+          sku: item.sku,
+          quotaKey: "default",
+          grantType: "count",
+          grantCount: trailing,
+          unlimitedDays: 0,
+          isActive: true,
+          description: `SKU 접미사(_${trailing}) 자동 규칙`,
+          ruleSource: "sku_suffix",
+        },
+      };
+    }
+    return { ...item, grantRule: null };
+  });
+}
+
 /**
  * Reloads in-memory IAP products cache directly from D1 (no Google API call).
  */
@@ -556,9 +611,10 @@ export async function reloadIapMemoryCacheFromDb(env) {
     return { count: 0, syncedAt: null };
   }
   const dbProducts = await listIapProductsFromDb(env.DB, { activeOnly: false });
+  const enriched = await enrichIapProductsWithRules(env.DB, dbProducts);
   const syncedAt = await getIapLastSyncedAtFromDb(env.DB);
-  setIapMemoryCache(dbProducts, syncedAt || null, env.DB);
-  return { count: dbProducts.length, syncedAt: syncedAt || null };
+  setIapMemoryCache(enriched, syncedAt || null, env.DB);
+  return { count: enriched.length, syncedAt: syncedAt || null };
 }
 
 /**
@@ -586,8 +642,9 @@ export async function initializeIapProductsCache(env, { forceRefreshGoogle = fal
         try {
           const dbProducts = await listIapProductsFromDb(env.DB, { activeOnly: false });
           if (dbProducts && dbProducts.length > 0) {
+            const enriched = await enrichIapProductsWithRules(env.DB, dbProducts);
             const syncedAt = await getIapLastSyncedAtFromDb(env.DB);
-            setIapMemoryCache(dbProducts, syncedAt || new Date().toISOString(), env.DB);
+            setIapMemoryCache(enriched, syncedAt || new Date().toISOString(), env.DB);
             return iapMemoryCache;
           }
         } catch (dbErr) {
@@ -607,19 +664,22 @@ export async function initializeIapProductsCache(env, { forceRefreshGoogle = fal
       if (hasGoogleAuth && hasPackage) {
         try {
           const fetched = await fetchGooglePlayInAppProducts(env);
+          let effectiveProducts = fetched.products;
           if (env?.DB && fetched.products.length > 0) {
             await upsertIapProductsInDb(env.DB, fetched.products, {
               syncedAt: fetched.fetchedAt,
               markMissingInactive: false,
             });
+            effectiveProducts = await listIapProductsFromDb(env.DB, { activeOnly: false });
           }
-          setIapMemoryCache(fetched.products, fetched.fetchedAt, env?.DB || null);
+          const enriched = await enrichIapProductsWithRules(env?.DB, effectiveProducts);
+          setIapMemoryCache(enriched, fetched.fetchedAt, env?.DB || null);
 
           if (env?.CACHE_KV && typeof env.CACHE_KV.put === "function") {
             try {
               await env.CACHE_KV.put(
                 KV_IAP_PRODUCTS_KEY,
-                JSON.stringify({ products: fetched.products, syncedAt: fetched.fetchedAt })
+                JSON.stringify({ products: enriched, syncedAt: fetched.fetchedAt })
               );
             } catch (kvErr) {
               console.warn("[IAP] KV cache update warning:", kvErr);
@@ -669,6 +729,7 @@ export async function syncIapProductsFromGoogle(
     effectiveProducts = await listIapProductsFromDb(env.DB, { activeOnly: false });
   }
 
+  effectiveProducts = await enrichIapProductsWithRules(env?.DB, effectiveProducts);
   setIapMemoryCache(effectiveProducts, fetched.fetchedAt, env?.DB || null);
 
   if (env?.CACHE_KV && typeof env.CACHE_KV.put === "function") {

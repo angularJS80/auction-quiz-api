@@ -6001,6 +6001,8 @@ export async function getUserStudyStartDateFromDb(
         .bind(resolvedStartDate, trimmedUser)
         .run()
         .catch(() => null);
+
+      await ensureInitialUserUsageQuotaInDb(db, trimmedUser).catch(() => null);
     } catch {
       // ignore
     }
@@ -6436,6 +6438,8 @@ export async function syncUserProfileAndResolveNicknameInDb(
     .bind(trimmedUser, cleanEmail, cleanProvider)
     .run();
 
+  await ensureInitialUserUsageQuotaInDb(db, trimmedUser).catch(() => null);
+
   const candidate = socialNicknameCandidate ? String(socialNicknameCandidate).trim() : "";
   if (candidate) {
     const check = await checkNicknameAvailabilityInDb(db, candidate, {
@@ -6592,6 +6596,8 @@ export async function updateUserNicknameInDb(
       )
       .bind(trimmedUser, check.nickname, check.normalized, cleanEmail, cleanProvider)
       .run();
+
+    await ensureInitialUserUsageQuotaInDb(db, trimmedUser).catch(() => null);
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
     if (/UNIQUE/i.test(msg)) {
@@ -10123,6 +10129,21 @@ export async function upsertIapProductsInDb(
           String(syncedAt)
         )
     );
+    const isInappActive =
+      item.productType !== "subscription" &&
+      (item.status === "inactive" ? "inactive" : "active") === "active";
+    const trailingCount = isInappActive ? extractSkuTrailingCount(sku) : null;
+    if (trailingCount !== null && trailingCount <= 1000000) {
+      statements.push(
+        db
+          .prepare(
+            `INSERT OR IGNORE INTO iap_product_rules (
+               sku, quota_key, grant_type, grant_count, unlimited_days, is_active, description, updated_at
+             ) VALUES (?1, 'default', 'count', ?2, 0, 1, ?3, datetime('now'))`
+          )
+          .bind(sku, trailingCount, `SKU 접미사(_${trailingCount}) 자동 등록 규칙`)
+      );
+    }
   }
 
   let inactivatedCount = 0;
@@ -10348,15 +10369,303 @@ export async function deleteIapProductRuleFromDb(db, sku) {
   return Number(res?.meta?.changes ?? 0) > 0;
 }
 
+export const DEFAULT_INITIAL_QUOTA_COUNT = 1;
+
+export function extractSkuTrailingCount(sku) {
+  const match = String(sku ?? "").trim().match(/_(\d+)$/);
+  if (!match) return null;
+  const n = Number(match[1]);
+  return Number.isSafeInteger(n) && n > 0 ? n : null;
+}
+
+export async function resolveEffectiveIapProductRuleFromDb(db, sku) {
+  const cleanSku = String(sku ?? "").trim();
+  if (!cleanSku) return null;
+
+  const dbRule = await getIapProductRuleFromDb(db, cleanSku);
+  if (dbRule) {
+    if (!dbRule.isActive) {
+      return {
+        ...dbRule,
+        ruleSource: "db_rule",
+        blockedByInactiveRule: true,
+      };
+    }
+    return {
+      ...dbRule,
+      ruleSource: "db_rule",
+      blockedByInactiveRule: false,
+    };
+  }
+
+  const trailingCount = extractSkuTrailingCount(cleanSku);
+  if (trailingCount !== null && trailingCount <= 1000000) {
+    return {
+      sku: cleanSku,
+      quotaKey: "default",
+      grantType: "count",
+      grantCount: trailingCount,
+      unlimitedDays: 0,
+      isActive: true,
+      description: `SKU 접미사(_${trailingCount}) 자동 규칙`,
+      updatedAt: null,
+      ruleSource: "sku_suffix",
+      blockedByInactiveRule: false,
+    };
+  }
+
+  return null;
+}
+
+/**
+ * Resolves the minimum initial count for a quotaKey by utilizing configured SKU rules:
+ * 1) Active `iap_product_rules` (`grant_type = 'count'`): prefers rules whose SKU ends with `_<number>`
+ *    (using `grant_count` configured on the SKU rule, or trailing number), or the minimum `grant_count`
+ *    among active `count` rules if none end with `_<number>`.
+ * 2) Active `iap_products` (`product_type = 'inapp'`) whose SKU ends with `_<number>`.
+ * 3) Fallback to DEFAULT_INITIAL_QUOTA_COUNT (1) if none match.
+ */
+export async function resolveMinInitialQuotaCountFromDb(db, quotaKey = null) {
+  const cleanKey = quotaKey ? normalizeQuotaKey(quotaKey) : null;
+  let suffixMin = null;
+  let suffixSku = null;
+  let anyRuleMin = null;
+  let anyRuleSku = null;
+
+  // 1. Check active count rules configured on SKUs (using grant_count from iap_product_rules)
+  try {
+    const ruleStmt = cleanKey
+      ? db
+          .prepare(
+            `SELECT sku, grant_count FROM iap_product_rules
+             WHERE is_active = 1 AND grant_type = 'count' AND quota_key = ?1`
+          )
+          .bind(cleanKey)
+      : db.prepare(
+          `SELECT sku, grant_count FROM iap_product_rules
+           WHERE is_active = 1 AND grant_type = 'count'`
+        );
+    const ruleRes = await ruleStmt.all();
+    for (const row of ruleRes?.results || []) {
+      const sku = String(row?.sku || "").trim();
+      const configuredCount = Math.floor(Number(row?.grant_count ?? 0));
+      const trailing = extractSkuTrailingCount(sku);
+      const effectiveCount =
+        Number.isFinite(configuredCount) && configuredCount > 0 ? configuredCount : trailing;
+
+      if (effectiveCount === null || effectiveCount <= 0) continue;
+
+      if (trailing !== null && (suffixMin === null || effectiveCount < suffixMin)) {
+        suffixMin = effectiveCount;
+        suffixSku = sku;
+      }
+      if (anyRuleMin === null || effectiveCount < anyRuleMin) {
+        anyRuleMin = effectiveCount;
+        anyRuleSku = sku;
+      }
+    }
+  } catch {
+    // ignore if table unavailable
+  }
+
+  if (suffixMin !== null) {
+    return {
+      count: suffixMin,
+      matchedSku: suffixSku,
+      source: "rule_sku_suffix_min",
+    };
+  }
+  if (anyRuleMin !== null) {
+    return {
+      count: anyRuleMin,
+      matchedSku: anyRuleSku,
+      source: "rule_grant_count_min",
+    };
+  }
+
+  // 2. Fallback to active one-time products in iap_products whose SKU ends with `_<number>`
+  let prodMin = null;
+  let prodSku = null;
+  try {
+    const prodRes = await db
+      .prepare(
+        `SELECT sku FROM iap_products
+         WHERE status = 'active' AND product_type = 'inapp'`
+      )
+      .all();
+    for (const row of prodRes?.results || []) {
+      const trailing = extractSkuTrailingCount(row?.sku);
+      if (trailing !== null && (prodMin === null || trailing < prodMin)) {
+        prodMin = trailing;
+        prodSku = String(row.sku);
+      }
+    }
+  } catch {
+    // ignore if table unavailable
+  }
+
+  if (prodMin !== null) {
+    return {
+      count: prodMin,
+      matchedSku: prodSku,
+      source: "min_product_sku_suffix",
+    };
+  }
+
+  return {
+    count: DEFAULT_INITIAL_QUOTA_COUNT,
+    matchedSku: null,
+    source: "fallback_default",
+  };
+}
+
+/**
+ * Ensures a user has received the minimum SKU suffix count (e.g. `quiz_5` -> 5) once per quota_key.
+ * Strictly idempotent via UNIQUE (user_key, idempotency_key).
+ */
+export async function ensureInitialUserUsageQuotaInDb(
+  db,
+  userKey,
+  { defaultCount = null, quotaKeys = null } = {}
+) {
+  await ensureQuestionsSchema(db);
+  const cleanUser = String(userKey ?? "").trim();
+  if (!cleanUser) return { grantedKeys: [] };
+
+  let targetKeys = [];
+  if (Array.isArray(quotaKeys) && quotaKeys.length > 0) {
+    targetKeys = Array.from(
+      new Set(quotaKeys.map((k) => normalizeQuotaKey(k)).filter(Boolean))
+    );
+  } else {
+    const keySet = new Set();
+    try {
+      const ruleRes = await db
+        .prepare(
+          `SELECT DISTINCT quota_key FROM iap_product_rules
+           WHERE is_active = 1 AND grant_type = 'count'`
+        )
+        .all();
+      for (const r of ruleRes?.results || []) {
+        const k = normalizeQuotaKey(r?.quota_key);
+        if (k) keySet.add(k);
+      }
+    } catch {
+      // ignore if rules table empty or unavailable
+    }
+    if (keySet.size === 0) {
+      keySet.add("default");
+    }
+    targetKeys = Array.from(keySet);
+  }
+
+  const explicitCount =
+    defaultCount !== null && defaultCount !== undefined && Number(defaultCount) > 0
+      ? Math.floor(Number(defaultCount))
+      : null;
+
+  const grantedKeys = [];
+  for (const key of targetKeys) {
+    const idemKey = `initial_signup:${key}`;
+
+    // Skip quickly if already granted previously
+    const existingLog = await db
+      .prepare(
+        "SELECT id FROM user_usage_quota_logs WHERE user_key = ?1 AND idempotency_key = ?2 LIMIT 1"
+      )
+      .bind(cleanUser, idemKey)
+      .first();
+    if (existingLog) continue;
+
+    const resolved = explicitCount
+      ? { count: explicitCount, matchedSku: null, source: "explicit_default" }
+      : await resolveMinInitialQuotaCountFromDb(db, key);
+    const grantCount = Math.max(1, resolved.count);
+
+    // Reserve idempotency log FIRST to guarantee single initial grant under concurrency
+    let logId = 0;
+    try {
+      const logRes = await db
+        .prepare(
+          `INSERT INTO user_usage_quota_logs (
+             user_key, quota_key, action, delta, balance_after,
+             idempotency_key, verification_status, reason, meta_json, created_at
+           ) VALUES (?1, ?2, 'grant', ?3, ?3, ?4, 'initial_default', 'signup_default_quota', ?5, datetime('now'))`
+        )
+        .bind(
+          cleanUser,
+          key,
+          grantCount,
+          idemKey,
+          JSON.stringify({
+            source: resolved.source,
+            matchedSku: resolved.matchedSku,
+            defaultCount: grantCount,
+          })
+        )
+        .run();
+      logId = Number(logRes?.meta?.last_row_id ?? 0);
+    } catch (err) {
+      if (isUniqueConstraintError(err)) {
+        continue;
+      }
+      throw err;
+    }
+
+    await db
+      .prepare(
+        `INSERT OR IGNORE INTO user_usage_quotas (
+           user_key, quota_key, remaining_count, total_granted_count, total_consumed_count, is_unlimited, updated_at
+         ) VALUES (?1, ?2, 0, 0, 0, 0, datetime('now'))`
+      )
+      .bind(cleanUser, key)
+      .run();
+
+    await db
+      .prepare(
+        `UPDATE user_usage_quotas
+         SET remaining_count = remaining_count + ?3,
+             total_granted_count = total_granted_count + ?3,
+             updated_at = datetime('now')
+         WHERE user_key = ?1 AND quota_key = ?2`
+      )
+      .bind(cleanUser, key, grantCount)
+      .run();
+
+    if (logId) {
+      const updatedRow = await db
+        .prepare("SELECT remaining_count FROM user_usage_quotas WHERE user_key = ?1 AND quota_key = ?2 LIMIT 1")
+        .bind(cleanUser, key)
+        .first();
+      await db
+        .prepare("UPDATE user_usage_quota_logs SET balance_after = ?1 WHERE id = ?2")
+        .bind(Math.max(0, Number(updatedRow?.remaining_count ?? grantCount)), logId)
+        .run();
+    }
+
+    grantedKeys.push(key);
+  }
+
+  return { grantedKeys };
+}
+
 export async function getUserUsageQuotaFromDb(
   db,
   userKey,
-  { quotaKey = null, includeLogs = false, logLimit = 20 } = {}
+  { quotaKey = null, includeLogs = false, logLimit = 20, skipInitialGrant = false } = {}
 ) {
   await ensureQuestionsSchema(db);
   const cleanUser = String(userKey ?? "").trim();
   if (!cleanUser) {
     return { quotas: [], logs: [] };
+  }
+
+  if (!skipInitialGrant) {
+    await ensureInitialUserUsageQuotaInDb(
+      db,
+      cleanUser,
+      quotaKey ? { quotaKeys: [quotaKey] } : {}
+    ).catch(() => null);
   }
 
   let quotaRows = [];
@@ -10439,6 +10748,11 @@ export async function grantUserUsageQuotaInDb(
   const cleanToken = purchaseToken ? String(purchaseToken).trim() : null;
   const cleanIdem = idempotencyKey ? String(idempotencyKey).trim() : null;
 
+  // Ensure initial default count (1) is applied before purchase grant so user keeps free credit + purchased credit
+  if (grantType === "count") {
+    await ensureInitialUserUsageQuotaInDb(db, cleanUser, { quotaKeys: [cleanKey] }).catch(() => null);
+  }
+
   // 1. Check duplicate purchaseToken first
   if (cleanToken) {
     const existingByToken = await db
@@ -10452,7 +10766,10 @@ export async function grantUserUsageQuotaInDb(
         err.code = "PURCHASE_TOKEN_ALREADY_USED";
         throw err;
       }
-      const { quotas } = await getUserUsageQuotaFromDb(db, cleanUser, { quotaKey: cleanKey });
+      const { quotas } = await getUserUsageQuotaFromDb(db, cleanUser, {
+        quotaKey: cleanKey,
+        skipInitialGrant: true,
+      });
       return {
         alreadyProcessed: true,
         quota: quotas[0],
@@ -10470,7 +10787,10 @@ export async function grantUserUsageQuotaInDb(
       .bind(cleanUser, cleanIdem)
       .first();
     if (existingByIdem) {
-      const { quotas } = await getUserUsageQuotaFromDb(db, cleanUser, { quotaKey: cleanKey });
+      const { quotas } = await getUserUsageQuotaFromDb(db, cleanUser, {
+        quotaKey: cleanKey,
+        skipInitialGrant: true,
+      });
       return {
         alreadyProcessed: true,
         quota: quotas[0],
@@ -10639,6 +10959,9 @@ export async function consumeUserUsageQuotaInDb(
   const consumeAmount = Math.floor(Number(amount) || 1);
   const cleanIdem = idempotencyKey ? String(idempotencyKey).trim() : null;
 
+  // Ensure initial default count (1) is applied before the user's first consumption
+  await ensureInitialUserUsageQuotaInDb(db, cleanUser, { quotaKeys: [cleanKey] }).catch(() => null);
+
   if (cleanIdem) {
     const existing = await db
       .prepare(
@@ -10647,7 +10970,10 @@ export async function consumeUserUsageQuotaInDb(
       .bind(cleanUser, cleanIdem)
       .first();
     if (existing) {
-      const { quotas } = await getUserUsageQuotaFromDb(db, cleanUser, { quotaKey: cleanKey });
+      const { quotas } = await getUserUsageQuotaFromDb(db, cleanUser, {
+        quotaKey: cleanKey,
+        skipInitialGrant: true,
+      });
       return {
         ok: true,
         alreadyProcessed: true,

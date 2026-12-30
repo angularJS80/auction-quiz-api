@@ -151,12 +151,12 @@ import {
 import {
   consumeUserUsageQuotaInDb,
   deleteIapProductRuleFromDb,
-  getIapProductRuleFromDb,
   getUserUsageQuotaFromDb,
   grantUserUsageQuotaInDb,
   listIapProductRulesFromDb,
   listIapProductsFromDb,
   normalizeQuotaKey,
+  resolveEffectiveIapProductRuleFromDb,
   upsertIapProductRuleInDb,
 } from "./db.js";
 
@@ -3983,9 +3983,9 @@ export default {
           return jsonResponse({ ok: false, error: "유효한 상품 ID(sku 또는 productId)가 필요합니다." }, 400);
         }
 
-        // Look up server-authoritative rule (never trust client-supplied grantCount/grantType)
-        const rule = await getIapProductRuleFromDb(env.DB, sku);
-        if (!rule || !rule.isActive) {
+        // Look up server-authoritative rule (DB rule first, fallback to _<number> SKU suffix; never trust client-supplied values)
+        const rule = await resolveEffectiveIapProductRuleFromDb(env.DB, sku);
+        if (!rule || rule.blockedByInactiveRule || !rule.isActive) {
           return jsonResponse(
             {
               ok: false,
@@ -4056,6 +4056,7 @@ export default {
             grantType: rule.grantType,
             grantCount: rule.grantCount,
             unlimitedDays: rule.unlimitedDays,
+            ruleSource: rule.ruleSource,
           },
         });
 
@@ -4071,6 +4072,7 @@ export default {
               grantType: rule.grantType,
               grantCount: rule.grantCount,
               unlimitedDays: rule.unlimitedDays,
+              ruleSource: rule.ruleSource,
             },
             quota: granted.quota,
             log: granted.log,
@@ -10133,6 +10135,7 @@ export default {
           isActive: body.isActive ?? body.is_active ?? true,
           description: body.description ?? "",
         });
+        await reloadIapMemoryCacheFromDb(env).catch(() => null);
         return jsonResponse(
           {
             ok: true,
@@ -10162,6 +10165,7 @@ export default {
         if (!deleted) {
           return jsonResponse({ ok: false, error: `규칙(${sku})을 찾을 수 없습니다.` }, 404);
         }
+        await reloadIapMemoryCacheFromDb(env).catch(() => null);
         return jsonResponse({ ok: true, deleted: true, sku });
       } catch (err) {
         return jsonResponse(

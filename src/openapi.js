@@ -4,9 +4,38 @@
  * so both `/openapi.json` and `/docs` stay in sync for frontend developers.
  */
 
-export const API_VERSION = "1.74.0";
+export const API_VERSION = "1.77.0";
 
 export const API_CHANGELOG = [
+  {
+    version: "1.77.0",
+    date: "2026-12-30",
+    summary: "SKU에 지정된 규칙(iap_product_rules.grant_count 및 _숫자 패턴)을 초기 지급·결제 지급·상품 조회 전반에 통합 활용",
+    changes: [
+      "초기 기본 이용 횟수 계산(resolveMinInitialQuotaCountFromDb) 시 활성 iap_product_rules(grant_type='count')에 설정된 grant_count를 우선 사용하도록 개선 (_숫자 SKU 우선, 없으면 전체 활성 count 규칙 중 최소 grant_count 사용 후 iap_products 폴백)",
+      "POST /api/admin/iap/sync 및 기동 워밍업에서 활성 일회성(inapp) 상품 중 SKU가 _숫자로 끝나는 경우 iap_product_rules에 기본 count 규칙을 자동 등록(INSERT OR IGNORE, 관리자 수정 규칙 보존)",
+      "POST /api/iap/quota/grant (별칭: /api/payments/complete, /api/usage/grant)는 DB 등록 규칙(db_rule)을 우선 적용하고, 미등록 SKU가 _숫자로 끝나면 자동으로 해당 횟수(sku_suffix) 규칙을 적용(비활성화된 DB 규칙은 차단 유지)",
+      "GET /api/iap/products, GET /api/iap/products/{sku}, GET /api/admin/iap/products 응답에 각 상품의 적용 지급 규칙(grantRule) 포함 및 관리자 규칙 수정·삭제 시 메모리 캐시 즉시 갱신",
+    ],
+  },
+  {
+    version: "1.76.0",
+    date: "2026-12-30",
+    summary: "사용자 생성 기본 지급 횟수를 _숫자 로 끝나는 상품 ID의 최소 카운트로 변경",
+    changes: [
+      "고정 1회 지급 대신 활성 iap_product_rules(grant_type='count') → 활성 iap_products(product_type='inapp') 순으로 아이디가 `_숫자`로 끝나는 상품의 최소 숫자를 계산해 최초 1회 자동 지급 (예: quiz_5, quiz_10, quiz_30 → 5회 지급)",
+      "해당 패턴의 상품이 전혀 없을 때만 기존 기본값 1회로 폴백하며, 지급 이력 meta에 source 및 matchedSku를 기록",
+    ],
+  },
+  {
+    version: "1.75.0",
+    date: "2026-12-30",
+    summary: "사용자 생성(및 최초 이용 횟수 조회/사용) 시 횟수형 일회성 상품 기본 1회 자동 지급",
+    changes: [
+      "신규 사용자 프로필 생성(닉네임 설정/소셜 동기화/학습 시작일 생성) 및 최초 /api/iap/quota 조회·차감·결제 지급 시점에 활성 횟수형 규칙(grant_type='count')의 quotaKey별(미등록 시 'default') 기본 1회를 1회 한정(initial_signup:<quotaKey> 멱등 보장)으로 자동 지급",
+      "기본 1회 소진 후에는 재지급되지 않으며, 결제 시 기존 잔여 1회 + 구매 수량이 누적 반영됨",
+    ],
+  },
   {
     version: "1.74.0",
     date: "2026-12-30",
@@ -3921,7 +3950,7 @@ export function getOpenApiSpec(serverOrigin = "") {
           operationId: "listIapProducts",
           summary: "인앱결제(IAP) 활성 상품 목록 조회 (메모리 캐시)",
           description:
-            "서버 기동 시점에 DB(`iap_products`) 및 Google Play 콘솔에서 적재된 인메모리 캐시에서 활성 상품 목록을 지연 없이 반환합니다. (`/api/payments/products`, `/api/store/products` 별칭 동일 지원)",
+            "서버 기동 시점에 DB(`iap_products`) 및 Google Play 콘솔에서 적재된 인메모리 캐시에서 활성 상품 목록과 각 상품에 적용되는 지급 규칙(`grantRule`)을 지연 없이 반환합니다. (`/api/payments/products`, `/api/store/products` 별칭 동일 지원)",
           parameters: [
             { name: "type", in: "query", required: false, schema: { type: "string", enum: ["inapp", "subscription"] } },
             { name: "lang", in: "query", required: false, schema: { type: "string", example: "ko-KR" } },
@@ -4041,7 +4070,7 @@ export function getOpenApiSpec(serverOrigin = "") {
           operationId: "grantUserUsageQuota",
           summary: "결제 완료 후 상품 규칙에 따른 이용 횟수 지급",
           description:
-            "Google Play 결제 토큰을 서버에서 검증한 뒤, 관리자가 등록한 `iap_product_rules` 규칙에 따라 이용 횟수를 증가시키거나 무제한 권한을 부여합니다. 동일 `purchaseToken`은 중복 지급되지 않으며, 별칭 `/api/payments/complete`, `/api/usage/grant`도 동일하게 동작합니다.",
+            "Google Play 결제 토큰을 서버에서 검증한 뒤, 관리자가 등록한 `iap_product_rules` 규칙(`db_rule`) 또는 미등록 일회성 `_숫자` SKU 규칙(`sku_suffix`)에 따라 이용 횟수를 증가시키거나 무제한 권한을 부여합니다. 동일 `purchaseToken`은 중복 지급되지 않으며, 별칭 `/api/payments/complete`, `/api/usage/grant`도 동일하게 동작합니다.",
           security: [{ BearerAuth: [] }],
           requestBody: {
             required: true,
