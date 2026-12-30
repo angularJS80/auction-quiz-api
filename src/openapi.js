@@ -4,9 +4,18 @@
  * so both `/openapi.json` and `/docs` stay in sync for frontend developers.
  */
 
-export const API_VERSION = "1.73.0";
+export const API_VERSION = "1.74.0";
 
 export const API_CHANGELOG = [
+  {
+    version: "1.74.0",
+    date: "2026-12-30",
+    summary: "인앱결제 상품 응답에 일회성 상품 purchaseOptions 및 구독 basePlans 옵션 필드 추가",
+    changes: [
+      "GET /api/iap/products, GET /api/iap/products/{sku}: rawDetails에서 추출한 활성 purchaseOptions[](purchaseOptionId, state, type, buy/rent 옵션, KRW 가격, availability, offerTags), defaultPurchaseOptionId, 구독 basePlans[] 포함",
+      "GET /api/admin/iap/products, POST /api/admin/iap/sync: 비활성 옵션을 포함한 전체 purchaseOptions[] 및 basePlans[] 포함",
+    ],
+  },
   {
     version: "1.73.0",
     date: "2026-12-30",

@@ -87,11 +87,100 @@ export function clearIapMemoryCache() {
   iapMemoryCacheDb = null;
 }
 
+function normalizeOfferTags(rawTags) {
+  if (!Array.isArray(rawTags)) return [];
+  return rawTags
+    .map((entry) => {
+      if (typeof entry === "string") return entry.trim();
+      if (entry && typeof entry === "object" && entry.tag) return String(entry.tag).trim();
+      return "";
+    })
+    .filter(Boolean);
+}
+
+export function extractPurchaseOptions(rawItem, { activeOnly = false } = {}) {
+  const rawOptions = Array.isArray(rawItem?.purchaseOptions) ? rawItem.purchaseOptions : [];
+  const options = [];
+  for (const opt of rawOptions) {
+    if (!opt || typeof opt !== "object") continue;
+    const state = String(opt.state || "ACTIVE").toUpperCase();
+    if (activeOnly && state !== "ACTIVE") continue;
+
+    const regionalCfg = pickPreferredRegionalConfig(opt.regionalPricingAndAvailabilityConfigs);
+    const extracted = extractPriceFromMoneyObject(regionalCfg?.price);
+    const priceMicros = extracted?.priceMicros ?? 0;
+    const currency = extracted?.currency || "KRW";
+    const buyOption = opt.buyOption && typeof opt.buyOption === "object" ? opt.buyOption : null;
+    const rentOption = opt.rentOption && typeof opt.rentOption === "object" ? opt.rentOption : null;
+
+    options.push({
+      purchaseOptionId: String(opt.purchaseOptionId || "").trim(),
+      state,
+      type: rentOption ? "rent" : buyOption ? "buy" : "standard",
+      ...(buyOption
+        ? {
+            legacyCompatible: Boolean(buyOption.legacyCompatible),
+            multiQuantityEnabled: Boolean(buyOption.multiQuantityEnabled),
+          }
+        : {}),
+      ...(rentOption
+        ? {
+            rentalPeriod: rentOption.rentalPeriod || null,
+            expirationPeriod: rentOption.expirationPeriod || null,
+          }
+        : {}),
+      priceMicros,
+      currency,
+      formattedPrice: formatPrice(priceMicros, currency),
+      regionCode: regionalCfg?.regionCode ? String(regionalCfg.regionCode).toUpperCase() : null,
+      availability: regionalCfg?.availability ? String(regionalCfg.availability).toUpperCase() : null,
+      offerTags: normalizeOfferTags(opt.offerTags),
+    });
+  }
+  return options;
+}
+
+export function extractBasePlans(rawItem, { activeOnly = false } = {}) {
+  const rawPlans = Array.isArray(rawItem?.basePlans) ? rawItem.basePlans : [];
+  const plans = [];
+  for (const plan of rawPlans) {
+    if (!plan || typeof plan !== "object") continue;
+    const state = String(plan.state || "ACTIVE").toUpperCase();
+    if (activeOnly && state !== "ACTIVE") continue;
+
+    const regionalCfg = pickPreferredRegionalConfig(plan.regionalConfigs);
+    const extracted =
+      extractPriceFromMoneyObject(regionalCfg?.price) ||
+      extractPriceFromMoneyObject(plan.pricingPhases?.[0]?.price);
+    const priceMicros = extracted?.priceMicros ?? 0;
+    const currency = extracted?.currency || "KRW";
+    const billingPeriodDuration =
+      plan.autoRenewingBasePlanType?.billingPeriodDuration ||
+      plan.prepaidBasePlanType?.billingPeriodDuration ||
+      null;
+
+    plans.push({
+      basePlanId: String(plan.basePlanId || "").trim(),
+      state,
+      priceMicros,
+      currency,
+      formattedPrice: formatPrice(priceMicros, currency),
+      regionCode: regionalCfg?.regionCode ? String(regionalCfg.regionCode).toUpperCase() : null,
+      billingPeriodDuration,
+      offerTags: normalizeOfferTags(plan.offerTags),
+    });
+  }
+  return plans;
+}
+
 export function formatPublicIapProduct(item, { lang = null } = {}) {
   if (!item || typeof item !== "object") return null;
   const listings = item.listings && typeof item.listings === "object" ? item.listings : {};
   const requestedLang = lang ? String(lang).trim() : "";
   const localized = requestedLang ? listings[requestedLang] : null;
+  const rawDetails = item.rawDetails && typeof item.rawDetails === "object" ? item.rawDetails : {};
+  const purchaseOptions = extractPurchaseOptions(rawDetails, { activeOnly: true });
+  const basePlans = extractBasePlans(rawDetails, { activeOnly: true });
 
   return {
     sku: item.sku,
@@ -104,12 +193,19 @@ export function formatPublicIapProduct(item, { lang = null } = {}) {
     formattedPrice: String(item.formattedPrice || formatPrice(item.priceMicros, item.currency)),
     purchaseType: String(item.purchaseType || "managedUserPurchase"),
     defaultLanguage: String(item.defaultLanguage || "ko-KR"),
+    purchaseOptions,
+    defaultPurchaseOptionId: purchaseOptions[0]?.purchaseOptionId || null,
+    ...(item.productType === "subscription" || basePlans.length > 0 ? { basePlans } : {}),
     syncedAt: item.syncedAt || iapLastSyncedAt || null,
   };
 }
 
 export function formatAdminIapProduct(item, { includeRaw = false } = {}) {
   if (!item || typeof item !== "object") return null;
+  const rawDetails = item.rawDetails && typeof item.rawDetails === "object" ? item.rawDetails : {};
+  const purchaseOptions = extractPurchaseOptions(rawDetails, { activeOnly: false });
+  const basePlans = extractBasePlans(rawDetails, { activeOnly: false });
+
   const base = {
     sku: item.sku,
     productType: item.productType,
@@ -122,11 +218,14 @@ export function formatAdminIapProduct(item, { includeRaw = false } = {}) {
     purchaseType: String(item.purchaseType || "managedUserPurchase"),
     defaultLanguage: String(item.defaultLanguage || "ko-KR"),
     listings: item.listings && typeof item.listings === "object" ? item.listings : {},
+    purchaseOptions,
+    defaultPurchaseOptionId: purchaseOptions.find((o) => o.state === "ACTIVE")?.purchaseOptionId || purchaseOptions[0]?.purchaseOptionId || null,
+    ...(item.productType === "subscription" || basePlans.length > 0 ? { basePlans } : {}),
     syncedAt: item.syncedAt || iapLastSyncedAt || null,
     updatedAt: item.updatedAt || null,
   };
   if (includeRaw) {
-    base.rawDetails = item.rawDetails && typeof item.rawDetails === "object" ? item.rawDetails : {};
+    base.rawDetails = rawDetails;
   }
   return base;
 }
