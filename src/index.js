@@ -146,8 +146,19 @@ import {
   isIapMemoryCacheLoaded,
   reloadIapMemoryCacheFromDb,
   syncIapProductsFromGoogle,
+  verifyGooglePlayPurchase,
 } from "./iap.js";
-import { listIapProductsFromDb } from "./db.js";
+import {
+  consumeUserUsageQuotaInDb,
+  deleteIapProductRuleFromDb,
+  getIapProductRuleFromDb,
+  getUserUsageQuotaFromDb,
+  grantUserUsageQuotaInDb,
+  listIapProductRulesFromDb,
+  listIapProductsFromDb,
+  normalizeQuotaKey,
+  upsertIapProductRuleInDb,
+} from "./db.js";
 
 const CORS_HEADERS = {
   "Access-Control-Allow-Origin": "*",
@@ -3875,6 +3886,301 @@ export default {
           {
             ok: false,
             error: "인앱결제 상품 상세 정보를 조회하는 중 오류가 발생했습니다.",
+            detail: err instanceof Error ? err.message : String(err),
+          },
+          500
+        );
+      }
+    }
+
+    if (
+      (url.pathname === "/api/iap/quota" || url.pathname === "/api/usage/quota") &&
+      request.method === "GET"
+    ) {
+      if (!env.DB) {
+        return jsonResponse({ ok: false, error: "D1 바인딩(DB)이 연결되어 있지 않습니다." }, 500);
+      }
+      try {
+        const auth = await resolveRequestAuth(request, env);
+        if (!auth.authenticated || !auth.sub) {
+          return jsonResponse(
+            {
+              ok: false,
+              error: auth.error || "로그인이 필요합니다. Authorization: Bearer <Supabase JWT> 헤더를 전달해 주세요.",
+            },
+            401
+          );
+        }
+
+        const rawQuotaKey = url.searchParams.get("quotaKey") ?? url.searchParams.get("quota_key") ?? "";
+        const quotaKey = rawQuotaKey ? normalizeQuotaKey(rawQuotaKey) : null;
+        if (rawQuotaKey && !quotaKey) {
+          return jsonResponse(
+            { ok: false, error: "quotaKey 형식이 올바르지 않습니다. (영문/숫자/._:- 1~64자)" },
+            400
+          );
+        }
+
+        const includeLogs = url.searchParams.get("includeLogs") === "true";
+        const logLimit = Math.min(100, Math.max(1, parseInt(url.searchParams.get("limit") || "20", 10) || 20));
+        const result = await getUserUsageQuotaFromDb(env.DB, auth.sub, {
+          quotaKey,
+          includeLogs,
+          logLimit,
+        });
+
+        return jsonResponse(
+          {
+            ok: true,
+            userKey: auth.sub,
+            ...(quotaKey ? { quota: result.quotas[0] || null } : {}),
+            quotas: result.quotas,
+            ...(includeLogs ? { logs: result.logs } : {}),
+          },
+          200,
+          { "Cache-Control": "no-store" }
+        );
+      } catch (err) {
+        return jsonResponse(
+          {
+            ok: false,
+            error: "이용 횟수 정보를 조회하는 중 오류가 발생했습니다.",
+            detail: err instanceof Error ? err.message : String(err),
+          },
+          500
+        );
+      }
+    }
+
+    if (
+      (url.pathname === "/api/iap/quota/grant" ||
+        url.pathname === "/api/payments/complete" ||
+        url.pathname === "/api/usage/grant") &&
+      request.method === "POST"
+    ) {
+      if (!env.DB) {
+        return jsonResponse({ ok: false, error: "D1 바인딩(DB)이 연결되어 있지 않습니다." }, 500);
+      }
+      try {
+        const auth = await resolveRequestAuth(request, env);
+        if (!auth.authenticated || !auth.sub) {
+          return jsonResponse(
+            {
+              ok: false,
+              error: auth.error || "결제 반영에는 로그인이 필요합니다. Authorization: Bearer <Supabase JWT> 헤더를 전달해 주세요.",
+            },
+            401
+          );
+        }
+
+        const body = await request.json().catch(() => null);
+        if (!body || typeof body !== "object" || Array.isArray(body)) {
+          return jsonResponse({ ok: false, error: "JSON 객체 형식의 요청 본문이 필요합니다." }, 400);
+        }
+
+        const sku = String(body.sku ?? body.productId ?? body.product_id ?? "").trim();
+        if (!sku || sku.length > 150) {
+          return jsonResponse({ ok: false, error: "유효한 상품 ID(sku 또는 productId)가 필요합니다." }, 400);
+        }
+
+        // Look up server-authoritative rule (never trust client-supplied grantCount/grantType)
+        const rule = await getIapProductRuleFromDb(env.DB, sku);
+        if (!rule || !rule.isActive) {
+          return jsonResponse(
+            {
+              ok: false,
+              code: "RULE_NOT_CONFIGURED",
+              error: `상품(${sku})에 대한 이용 횟수 지급 규칙이 등록되어 있지 않거나 비활성 상태입니다. 관리자가 PUT /api/admin/iap/rules/${encodeURIComponent(sku)} 로 규칙을 등록해 주세요.`,
+            },
+            400
+          );
+        }
+
+        if (!isIapMemoryCacheLoaded()) {
+          await initializeIapProductsCache(env);
+        }
+        const cachedProduct = (getIapMemoryCache({ activeOnly: false }) || []).find((p) => p.sku === sku) || null;
+        const productType =
+          String(body.productType ?? body.product_type ?? cachedProduct?.productType ?? "inapp").toLowerCase() ===
+          "subscription"
+            ? "subscription"
+            : "inapp";
+
+        const purchaseToken = String(body.purchaseToken ?? body.purchase_token ?? "").trim() || null;
+        const allowUnverifiedDev = String(env.ALLOW_UNVERIFIED_IAP_GRANT || "").toLowerCase() === "true";
+
+        if (!purchaseToken && !allowUnverifiedDev) {
+          return jsonResponse(
+            {
+              ok: false,
+              code: "PURCHASE_TOKEN_REQUIRED",
+              error: "결제 검증을 위해 purchaseToken이 필요합니다.",
+            },
+            400
+          );
+        }
+
+        let verificationStatus = "unverified_dev";
+        let verifiedOrderId = body.orderId ?? body.order_id ?? null;
+        let expiresAtOverride = null;
+
+        if (!allowUnverifiedDev) {
+          const verified = await verifyGooglePlayPurchase(env, {
+            sku,
+            productType,
+            purchaseToken,
+          });
+          verificationStatus = "verified";
+          verifiedOrderId = verified.orderId || verifiedOrderId;
+          expiresAtOverride = verified.expiryTime || null;
+        }
+
+        const idempotencyKey =
+          String(body.idempotencyKey ?? body.idempotency_key ?? "").trim() || null;
+
+        const granted = await grantUserUsageQuotaInDb(env.DB, {
+          userKey: auth.sub,
+          quotaKey: rule.quotaKey,
+          grantType: rule.grantType,
+          grantCount: rule.grantCount,
+          unlimitedDays: rule.unlimitedDays,
+          sku,
+          productType,
+          purchaseToken,
+          orderId: verifiedOrderId,
+          idempotencyKey,
+          verificationStatus,
+          reason: `iap_purchase:${sku}`,
+          expiresAtOverride,
+          meta: {
+            grantType: rule.grantType,
+            grantCount: rule.grantCount,
+            unlimitedDays: rule.unlimitedDays,
+          },
+        });
+
+        return jsonResponse(
+          {
+            ok: true,
+            alreadyProcessed: granted.alreadyProcessed,
+            verificationStatus,
+            sku,
+            productType,
+            rule: {
+              quotaKey: rule.quotaKey,
+              grantType: rule.grantType,
+              grantCount: rule.grantCount,
+              unlimitedDays: rule.unlimitedDays,
+            },
+            quota: granted.quota,
+            log: granted.log,
+          },
+          200,
+          { "Cache-Control": "no-store" }
+        );
+      } catch (err) {
+        const status =
+          err && typeof err === "object" && typeof err.status === "number" ? err.status : 500;
+        return jsonResponse(
+          {
+            ok: false,
+            ...(err && typeof err === "object" && err.code ? { code: err.code } : {}),
+            error: status !== 500 ? err.message : "결제 이용 횟수 지급 처리 중 오류가 발생했습니다.",
+            ...(status === 500 ? { detail: err instanceof Error ? err.message : String(err) } : {}),
+          },
+          status
+        );
+      }
+    }
+
+    if (
+      (url.pathname === "/api/iap/quota/consume" || url.pathname === "/api/usage/consume") &&
+      request.method === "POST"
+    ) {
+      if (!env.DB) {
+        return jsonResponse({ ok: false, error: "D1 바인딩(DB)이 연결되어 있지 않습니다." }, 500);
+      }
+      try {
+        const auth = await resolveRequestAuth(request, env);
+        if (!auth.authenticated || !auth.sub) {
+          return jsonResponse(
+            {
+              ok: false,
+              error: auth.error || "로그인이 필요합니다. Authorization: Bearer <Supabase JWT> 헤더를 전달해 주세요.",
+            },
+            401
+          );
+        }
+
+        const body = await request.json().catch(() => ({}));
+        const safeBody = body && typeof body === "object" && !Array.isArray(body) ? body : {};
+        const quotaKey = normalizeQuotaKey(safeBody.quotaKey ?? safeBody.quota_key ?? "default");
+        if (!quotaKey) {
+          return jsonResponse(
+            { ok: false, error: "quotaKey 형식이 올바르지 않습니다. (영문/숫자/._:- 1~64자)" },
+            400
+          );
+        }
+
+        const rawAmount = safeBody.amount ?? safeBody.count ?? 1;
+        const amount = Math.floor(Number(rawAmount));
+        if (!Number.isFinite(amount) || amount < 1 || amount > 1000) {
+          return jsonResponse(
+            { ok: false, error: "차감 횟수(amount)는 1~1,000 사이의 정수여야 합니다." },
+            400
+          );
+        }
+
+        const idempotencyKey =
+          String(safeBody.idempotencyKey ?? safeBody.idempotency_key ?? "").trim() || null;
+        if (idempotencyKey && idempotencyKey.length > 128) {
+          return jsonResponse({ ok: false, error: "idempotencyKey는 128자 이하이어야 합니다." }, 400);
+        }
+        const reason = String(safeBody.reason ?? "feature_usage").trim().slice(0, 200);
+        const meta =
+          safeBody.meta && typeof safeBody.meta === "object" && !Array.isArray(safeBody.meta)
+            ? safeBody.meta
+            : {};
+
+        const result = await consumeUserUsageQuotaInDb(env.DB, {
+          userKey: auth.sub,
+          quotaKey,
+          amount,
+          idempotencyKey,
+          reason,
+          meta,
+        });
+
+        if (!result.ok) {
+          return jsonResponse(
+            {
+              ok: false,
+              code: result.code || "INSUFFICIENT_QUOTA",
+              error: "이용 가능 횟수가 부족합니다.",
+              quota: result.quota,
+            },
+            409,
+            { "Cache-Control": "no-store" }
+          );
+        }
+
+        return jsonResponse(
+          {
+            ok: true,
+            alreadyProcessed: result.alreadyProcessed,
+            consumed: result.consumed,
+            unlimited: result.unlimited,
+            quota: result.quota,
+            log: result.log,
+          },
+          200,
+          { "Cache-Control": "no-store" }
+        );
+      } catch (err) {
+        return jsonResponse(
+          {
+            ok: false,
+            error: "이용 횟수 차감 처리 중 오류가 발생했습니다.",
             detail: err instanceof Error ? err.message : String(err),
           },
           500
@@ -9779,6 +10085,89 @@ export default {
           {
             ok: false,
             error: "DB에서 인앱결제 메모리 캐시를 재로드하는 중 오류가 발생했습니다.",
+            detail: err instanceof Error ? err.message : String(err),
+          },
+          500
+        );
+      }
+    }
+
+    if (url.pathname === "/api/admin/iap/rules" && request.method === "GET") {
+      try {
+        const rules = await listIapProductRulesFromDb(env.DB);
+        return jsonResponse(
+          {
+            ok: true,
+            count: rules.length,
+            rules,
+          },
+          200,
+          { "Cache-Control": "no-store" }
+        );
+      } catch (err) {
+        return jsonResponse(
+          {
+            ok: false,
+            error: "상품 지급 규칙 목록을 조회하는 중 오류가 발생했습니다.",
+            detail: err instanceof Error ? err.message : String(err),
+          },
+          500
+        );
+      }
+    }
+
+    const adminIapRuleMatch = url.pathname.match(/^\/api\/admin\/iap\/rules\/([^/]+)$/);
+    if (adminIapRuleMatch && (request.method === "PUT" || request.method === "POST" || request.method === "PATCH")) {
+      try {
+        const sku = decodeURIComponent(adminIapRuleMatch[1]).trim();
+        const body = await request.json().catch(() => null);
+        if (!body || typeof body !== "object" || Array.isArray(body)) {
+          return jsonResponse({ ok: false, error: "JSON 객체 형식의 요청 본문이 필요합니다." }, 400);
+        }
+        const saved = await upsertIapProductRuleInDb(env.DB, {
+          sku,
+          quotaKey: body.quotaKey ?? body.quota_key ?? "default",
+          grantType: body.grantType ?? body.grant_type ?? "count",
+          grantCount: body.grantCount ?? body.grant_count ?? 0,
+          unlimitedDays: body.unlimitedDays ?? body.unlimited_days ?? 0,
+          isActive: body.isActive ?? body.is_active ?? true,
+          description: body.description ?? "",
+        });
+        return jsonResponse(
+          {
+            ok: true,
+            rule: saved,
+          },
+          200,
+          { "Cache-Control": "no-store" }
+        );
+      } catch (err) {
+        const status =
+          err && typeof err === "object" && typeof err.status === "number" ? err.status : 500;
+        return jsonResponse(
+          {
+            ok: false,
+            error: status !== 500 ? err.message : "상품 지급 규칙을 저장하는 중 오류가 발생했습니다.",
+            ...(status === 500 ? { detail: err instanceof Error ? err.message : String(err) } : {}),
+          },
+          status
+        );
+      }
+    }
+
+    if (adminIapRuleMatch && request.method === "DELETE") {
+      try {
+        const sku = decodeURIComponent(adminIapRuleMatch[1]).trim();
+        const deleted = await deleteIapProductRuleFromDb(env.DB, sku);
+        if (!deleted) {
+          return jsonResponse({ ok: false, error: `규칙(${sku})을 찾을 수 없습니다.` }, 404);
+        }
+        return jsonResponse({ ok: true, deleted: true, sku });
+      } catch (err) {
+        return jsonResponse(
+          {
+            ok: false,
+            error: "상품 지급 규칙을 삭제하는 중 오류가 발생했습니다.",
             detail: err instanceof Error ? err.message : String(err),
           },
           500

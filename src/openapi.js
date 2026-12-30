@@ -4,9 +4,20 @@
  * so both `/openapi.json` and `/docs` stay in sync for frontend developers.
  */
 
-export const API_VERSION = "1.72.0";
+export const API_VERSION = "1.73.0";
 
 export const API_CHANGELOG = [
+  {
+    version: "1.73.0",
+    date: "2026-12-30",
+    summary: "결제 완료 이용 횟수 지급·차감·조회 API 및 상품별 지급 규칙 관리 API 추가",
+    changes: [
+      "POST /api/iap/quota/grant (별칭: /api/payments/complete, /api/usage/grant): 로그인 사용자의 Google Play 결제 토큰을 서버에서 검증하고 D1 iap_product_rules 규칙에 따라 횟수 증가 또는 무제한 기간 부여 (purchaseToken 중복 지급 방지)",
+      "POST /api/iap/quota/consume (별칭: /api/usage/consume): 조건부 원자적 UPDATE로 이용 횟수 차감 (무제한 활성 시 차감 생략, idempotencyKey 중복 차감 방지, 잔여 부족 시 409 INSUFFICIENT_QUOTA)",
+      "GET /api/iap/quota (별칭: /api/usage/quota): 현재 로그인 사용자의 잔여 횟수/무제한 만료일/이력 조회",
+      "GET / PUT / DELETE /api/admin/iap/rules 및 /api/admin/iap/rules/{sku}: 관리자 전용 SKU별 지급 규칙(count, unlimited_days, unlimited_forever) 관리",
+    ],
+  },
   {
     version: "1.72.0",
     date: "2026-12-30",
@@ -3995,6 +4006,144 @@ export function getOpenApiSpec(serverOrigin = "") {
           security: [{ BearerAuth: [] }],
           responses: {
             200: { description: "재로드 성공" },
+          },
+        },
+      },
+      "/api/iap/quota": {
+        get: {
+          tags: ["System"],
+          operationId: "getUserUsageQuota",
+          summary: "내 이용 횟수 및 무제한 권한 조회",
+          security: [{ BearerAuth: [] }],
+          parameters: [
+            { name: "quotaKey", in: "query", required: false, schema: { type: "string", example: "default" } },
+            { name: "includeLogs", in: "query", required: false, schema: { type: "boolean", default: false } },
+            { name: "limit", in: "query", required: false, schema: { type: "integer", default: 20 } },
+          ],
+          responses: {
+            200: { description: "조회 성공" },
+            401: { description: "로그인 필요" },
+          },
+        },
+      },
+      "/api/iap/quota/grant": {
+        post: {
+          tags: ["System"],
+          operationId: "grantUserUsageQuota",
+          summary: "결제 완료 후 상품 규칙에 따른 이용 횟수 지급",
+          description:
+            "Google Play 결제 토큰을 서버에서 검증한 뒤, 관리자가 등록한 `iap_product_rules` 규칙에 따라 이용 횟수를 증가시키거나 무제한 권한을 부여합니다. 동일 `purchaseToken`은 중복 지급되지 않으며, 별칭 `/api/payments/complete`, `/api/usage/grant`도 동일하게 동작합니다.",
+          security: [{ BearerAuth: [] }],
+          requestBody: {
+            required: true,
+            content: {
+              "application/json": {
+                schema: {
+                  type: "object",
+                  required: ["sku"],
+                  properties: {
+                    sku: { type: "string", example: "quiz_pack_10" },
+                    productId: { type: "string", description: "sku 별칭" },
+                    productType: { type: "string", enum: ["inapp", "subscription"], default: "inapp" },
+                    purchaseToken: { type: "string" },
+                    orderId: { type: "string" },
+                    idempotencyKey: { type: "string" },
+                  },
+                },
+              },
+            },
+          },
+          responses: {
+            200: { description: "지급 성공 (재요청 시 alreadyProcessed: true)" },
+            400: { description: "규칙 미등록 또는 토큰 누락/검증 실패" },
+            401: { description: "로그인 필요" },
+            402: { description: "결제/구독이 활성 완료 상태가 아님" },
+            409: { description: "이미 다른 계정에서 사용된 결제 토큰" },
+          },
+        },
+      },
+      "/api/iap/quota/consume": {
+        post: {
+          tags: ["System"],
+          operationId: "consumeUserUsageQuota",
+          summary: "사용자 이용 횟수 차감",
+          description:
+            "원자적 조건부 UPDATE로 잔여 횟수를 차감합니다. 활성 무제한 권한이 있는 경우 횟수를 차감하지 않고 `unlimited: true`로 통과합니다. 별칭 `/api/usage/consume` 지원.",
+          security: [{ BearerAuth: [] }],
+          requestBody: {
+            required: false,
+            content: {
+              "application/json": {
+                schema: {
+                  type: "object",
+                  properties: {
+                    quotaKey: { type: "string", default: "default" },
+                    amount: { type: "integer", minimum: 1, maximum: 1000, default: 1 },
+                    idempotencyKey: { type: "string" },
+                    reason: { type: "string", example: "quiz_analysis" },
+                    meta: { type: "object" },
+                  },
+                },
+              },
+            },
+          },
+          responses: {
+            200: { description: "차감 성공 (또는 무제한 통과)" },
+            401: { description: "로그인 필요" },
+            409: { description: "잔여 횟수 부족 (INSUFFICIENT_QUOTA)" },
+          },
+        },
+      },
+      "/api/admin/iap/rules": {
+        get: {
+          tags: ["Admin"],
+          operationId: "adminListIapProductRules",
+          summary: "[관리자] 상품별 이용 횟수 지급 규칙 목록 조회",
+          security: [{ BearerAuth: [] }],
+          responses: {
+            200: { description: "규칙 목록 조회 성공" },
+          },
+        },
+      },
+      "/api/admin/iap/rules/{sku}": {
+        put: {
+          tags: ["Admin"],
+          operationId: "adminUpsertIapProductRule",
+          summary: "[관리자] 상품별 이용 횟수 지급 규칙 등록·수정",
+          security: [{ BearerAuth: [] }],
+          parameters: [{ name: "sku", in: "path", required: true, schema: { type: "string" } }],
+          requestBody: {
+            required: true,
+            content: {
+              "application/json": {
+                schema: {
+                  type: "object",
+                  required: ["grantType"],
+                  properties: {
+                    quotaKey: { type: "string", default: "default" },
+                    grantType: { type: "string", enum: ["count", "unlimited_days", "unlimited_forever"] },
+                    grantCount: { type: "integer", example: 10 },
+                    unlimitedDays: { type: "integer", example: 30 },
+                    isActive: { type: "boolean", default: true },
+                    description: { type: "string" },
+                  },
+                },
+              },
+            },
+          },
+          responses: {
+            200: { description: "규칙 저장 성공" },
+          },
+        },
+        delete: {
+          tags: ["Admin"],
+          operationId: "adminDeleteIapProductRule",
+          summary: "[관리자] 상품별 이용 횟수 지급 규칙 삭제",
+          security: [{ BearerAuth: [] }],
+          parameters: [{ name: "sku", in: "path", required: true, schema: { type: "string" } }],
+          responses: {
+            200: { description: "규칙 삭제 성공" },
+            404: { description: "규칙 없음" },
           },
         },
       },

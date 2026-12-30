@@ -395,6 +395,64 @@ export const IAP_PRODUCTS_INDEX_SQL = `
 CREATE INDEX IF NOT EXISTS idx_iap_products_status_type
 ON iap_products (status, product_type, sku)`;
 
+export const IAP_PRODUCT_RULES_TABLE_SQL = `
+CREATE TABLE IF NOT EXISTS iap_product_rules (
+  sku TEXT PRIMARY KEY,
+  quota_key TEXT NOT NULL DEFAULT 'default',
+  grant_type TEXT NOT NULL DEFAULT 'count',
+  grant_count INTEGER NOT NULL DEFAULT 0,
+  unlimited_days INTEGER NOT NULL DEFAULT 0,
+  is_active INTEGER NOT NULL DEFAULT 1,
+  description TEXT NOT NULL DEFAULT '',
+  updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+)`;
+
+export const USER_USAGE_QUOTAS_TABLE_SQL = `
+CREATE TABLE IF NOT EXISTS user_usage_quotas (
+  user_key TEXT NOT NULL,
+  quota_key TEXT NOT NULL DEFAULT 'default',
+  remaining_count INTEGER NOT NULL DEFAULT 0,
+  total_granted_count INTEGER NOT NULL DEFAULT 0,
+  total_consumed_count INTEGER NOT NULL DEFAULT 0,
+  is_unlimited INTEGER NOT NULL DEFAULT 0,
+  unlimited_expires_at TEXT,
+  updated_at TEXT NOT NULL DEFAULT (datetime('now')),
+  PRIMARY KEY (user_key, quota_key)
+)`;
+
+export const USER_USAGE_QUOTA_LOGS_TABLE_SQL = `
+CREATE TABLE IF NOT EXISTS user_usage_quota_logs (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  user_key TEXT NOT NULL,
+  quota_key TEXT NOT NULL DEFAULT 'default',
+  action TEXT NOT NULL,
+  delta INTEGER NOT NULL DEFAULT 0,
+  balance_after INTEGER NOT NULL DEFAULT 0,
+  sku TEXT,
+  product_type TEXT,
+  purchase_token TEXT,
+  order_id TEXT,
+  idempotency_key TEXT,
+  verification_status TEXT,
+  reason TEXT,
+  meta_json TEXT NOT NULL DEFAULT '{}',
+  created_at TEXT NOT NULL DEFAULT (datetime('now'))
+)`;
+
+export const USER_USAGE_QUOTA_LOGS_PURCHASE_TOKEN_INDEX_SQL = `
+CREATE UNIQUE INDEX IF NOT EXISTS idx_usage_quota_logs_purchase_token
+ON user_usage_quota_logs (purchase_token)
+WHERE purchase_token IS NOT NULL`;
+
+export const USER_USAGE_QUOTA_LOGS_IDEMPOTENCY_INDEX_SQL = `
+CREATE UNIQUE INDEX IF NOT EXISTS idx_usage_quota_logs_user_idempotency
+ON user_usage_quota_logs (user_key, idempotency_key)
+WHERE idempotency_key IS NOT NULL`;
+
+export const USER_USAGE_QUOTA_LOGS_USER_CREATED_INDEX_SQL = `
+CREATE INDEX IF NOT EXISTS idx_usage_quota_logs_user_created
+ON user_usage_quota_logs (user_key, created_at DESC, id DESC)`;
+
 export const USER_FCM_TOKENS_TABLE_SQL = `
 CREATE TABLE IF NOT EXISTS user_fcm_tokens (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -1256,6 +1314,12 @@ export async function ensureQuestionsSchema(db, options = {}) {
         db.prepare(PLAY_TESTER_REGISTRATIONS_INDEX_SQL),
         db.prepare(IAP_PRODUCTS_TABLE_SQL),
         db.prepare(IAP_PRODUCTS_INDEX_SQL),
+        db.prepare(IAP_PRODUCT_RULES_TABLE_SQL),
+        db.prepare(USER_USAGE_QUOTAS_TABLE_SQL),
+        db.prepare(USER_USAGE_QUOTA_LOGS_TABLE_SQL),
+        db.prepare(USER_USAGE_QUOTA_LOGS_PURCHASE_TOKEN_INDEX_SQL),
+        db.prepare(USER_USAGE_QUOTA_LOGS_IDEMPOTENCY_INDEX_SQL),
+        db.prepare(USER_USAGE_QUOTA_LOGS_USER_CREATED_INDEX_SQL),
         db.prepare(USER_FCM_TOKENS_TABLE_SQL),
         db.prepare(USER_FCM_TOKENS_USER_INDEX_SQL),
         db.prepare(FCM_REMINDER_LOGS_TABLE_SQL),
@@ -10128,4 +10192,666 @@ export async function getIapLastSyncedAtFromDb(db) {
   const row = await db.prepare("SELECT MAX(synced_at) AS last_synced_at FROM iap_products").first();
   return row?.last_synced_at ? String(row.last_synced_at) : null;
 }
+
+const VALID_GRANT_TYPES = new Set(["count", "unlimited_days", "unlimited_forever"]);
+const QUOTA_KEY_REGEX = /^[a-zA-Z0-9._:-]{1,64}$/;
+
+export function normalizeQuotaKey(rawKey) {
+  const clean = String(rawKey ?? "default").trim();
+  if (!clean) return "default";
+  if (!QUOTA_KEY_REGEX.test(clean)) return null;
+  return clean;
+}
+
+function formatIapProductRuleRow(row) {
+  if (!row) return null;
+  return {
+    sku: String(row.sku || ""),
+    quotaKey: String(row.quota_key || "default"),
+    grantType: VALID_GRANT_TYPES.has(row.grant_type) ? row.grant_type : "count",
+    grantCount: Number(row.grant_count ?? 0),
+    unlimitedDays: Number(row.unlimited_days ?? 0),
+    isActive: Boolean(Number(row.is_active ?? 1)),
+    description: String(row.description || ""),
+    updatedAt: row.updated_at || null,
+  };
+}
+
+function formatUserUsageQuotaRow(row) {
+  if (!row) return null;
+  const nowMs = Date.now();
+  const rawExpires = row.unlimited_expires_at ? String(row.unlimited_expires_at) : null;
+  const expiresMs = rawExpires ? Date.parse(rawExpires) : NaN;
+  const flagUnlimited = Boolean(Number(row.is_unlimited ?? 0));
+  const unlimitedActive =
+    flagUnlimited && (!rawExpires || (!Number.isNaN(expiresMs) && expiresMs > nowMs));
+  return {
+    userKey: String(row.user_key || ""),
+    quotaKey: String(row.quota_key || "default"),
+    remainingCount: Math.max(0, Number(row.remaining_count ?? 0)),
+    totalGrantedCount: Math.max(0, Number(row.total_granted_count ?? 0)),
+    totalConsumedCount: Math.max(0, Number(row.total_consumed_count ?? 0)),
+    isUnlimited: unlimitedActive,
+    unlimitedExpiresAt: rawExpires,
+    updatedAt: row.updated_at || null,
+  };
+}
+
+function formatUserUsageQuotaLogRow(row) {
+  if (!row) return null;
+  return {
+    id: Number(row.id ?? 0),
+    userKey: String(row.user_key || ""),
+    quotaKey: String(row.quota_key || "default"),
+    action: String(row.action || ""),
+    delta: Number(row.delta ?? 0),
+    balanceAfter: Number(row.balance_after ?? 0),
+    sku: row.sku || null,
+    productType: row.product_type || null,
+    orderId: row.order_id || null,
+    idempotencyKey: row.idempotency_key || null,
+    verificationStatus: row.verification_status || null,
+    reason: row.reason || null,
+    meta: safeParseJsonObject(row.meta_json, {}),
+    createdAt: row.created_at || null,
+  };
+}
+
+function isUniqueConstraintError(err) {
+  const msg = String(err?.message || err || "");
+  return /UNIQUE constraint failed/i.test(msg);
+}
+
+export async function upsertIapProductRuleInDb(db, rule) {
+  await ensureQuestionsSchema(db);
+  const sku = String(rule?.sku ?? "").trim();
+  if (!sku || sku.length > 150) {
+    const err = new Error("유효한 상품 SKU가 필요합니다.");
+    err.status = 400;
+    throw err;
+  }
+  const quotaKey = normalizeQuotaKey(rule?.quotaKey);
+  if (!quotaKey) {
+    const err = new Error("quotaKey 형식이 올바르지 않습니다. (영문/숫자/._:- 1~64자)");
+    err.status = 400;
+    throw err;
+  }
+  const grantType = String(rule?.grantType ?? "count").trim();
+  if (!VALID_GRANT_TYPES.has(grantType)) {
+    const err = new Error("grantType은 'count', 'unlimited_days', 'unlimited_forever' 중 하나여야 합니다.");
+    err.status = 400;
+    throw err;
+  }
+  const grantCount = Math.floor(Number(rule?.grantCount ?? 0));
+  const unlimitedDays = Math.floor(Number(rule?.unlimitedDays ?? 0));
+  if (grantType === "count" && (!Number.isFinite(grantCount) || grantCount <= 0 || grantCount > 1000000)) {
+    const err = new Error("grantType이 'count'일 때는 1~1,000,000 사이의 grantCount가 필요합니다.");
+    err.status = 400;
+    throw err;
+  }
+  if (grantType === "unlimited_days" && (!Number.isFinite(unlimitedDays) || unlimitedDays <= 0 || unlimitedDays > 3650)) {
+    const err = new Error("grantType이 'unlimited_days'일 때는 1~3,650 사이의 unlimitedDays가 필요합니다.");
+    err.status = 400;
+    throw err;
+  }
+  const isActive = rule?.isActive === false ? 0 : 1;
+  const description = String(rule?.description ?? "").trim().slice(0, 500);
+
+  await db
+    .prepare(
+      `INSERT INTO iap_product_rules (
+         sku, quota_key, grant_type, grant_count, unlimited_days, is_active, description, updated_at
+       ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, datetime('now'))
+       ON CONFLICT(sku) DO UPDATE SET
+         quota_key = excluded.quota_key,
+         grant_type = excluded.grant_type,
+         grant_count = excluded.grant_count,
+         unlimited_days = excluded.unlimited_days,
+         is_active = excluded.is_active,
+         description = excluded.description,
+         updated_at = datetime('now')`
+    )
+    .bind(
+      sku,
+      quotaKey,
+      grantType,
+      grantType === "count" ? grantCount : 0,
+      grantType === "unlimited_days" ? unlimitedDays : 0,
+      isActive,
+      description
+    )
+    .run();
+
+  const row = await db.prepare("SELECT * FROM iap_product_rules WHERE sku = ?1 LIMIT 1").bind(sku).first();
+  return formatIapProductRuleRow(row);
+}
+
+export async function getIapProductRuleFromDb(db, sku) {
+  await ensureQuestionsSchema(db);
+  const cleanSku = String(sku ?? "").trim();
+  if (!cleanSku) return null;
+  const row = await db.prepare("SELECT * FROM iap_product_rules WHERE sku = ?1 LIMIT 1").bind(cleanSku).first();
+  return formatIapProductRuleRow(row);
+}
+
+export async function listIapProductRulesFromDb(db) {
+  await ensureQuestionsSchema(db);
+  const res = await db.prepare("SELECT * FROM iap_product_rules ORDER BY sku ASC").all();
+  return (res?.results || []).map(formatIapProductRuleRow).filter(Boolean);
+}
+
+export async function deleteIapProductRuleFromDb(db, sku) {
+  await ensureQuestionsSchema(db);
+  const cleanSku = String(sku ?? "").trim();
+  if (!cleanSku) return false;
+  const res = await db.prepare("DELETE FROM iap_product_rules WHERE sku = ?1").bind(cleanSku).run();
+  return Number(res?.meta?.changes ?? 0) > 0;
+}
+
+export async function getUserUsageQuotaFromDb(
+  db,
+  userKey,
+  { quotaKey = null, includeLogs = false, logLimit = 20 } = {}
+) {
+  await ensureQuestionsSchema(db);
+  const cleanUser = String(userKey ?? "").trim();
+  if (!cleanUser) {
+    return { quotas: [], logs: [] };
+  }
+
+  let quotaRows = [];
+  if (quotaKey) {
+    const cleanKey = normalizeQuotaKey(quotaKey) || "default";
+    const row = await db
+      .prepare("SELECT * FROM user_usage_quotas WHERE user_key = ?1 AND quota_key = ?2 LIMIT 1")
+      .bind(cleanUser, cleanKey)
+      .first();
+    quotaRows = row
+      ? [formatUserUsageQuotaRow(row)]
+      : [
+          {
+            userKey: cleanUser,
+            quotaKey: cleanKey,
+            remainingCount: 0,
+            totalGrantedCount: 0,
+            totalConsumedCount: 0,
+            isUnlimited: false,
+            unlimitedExpiresAt: null,
+            updatedAt: null,
+          },
+        ];
+  } else {
+    const res = await db
+      .prepare("SELECT * FROM user_usage_quotas WHERE user_key = ?1 ORDER BY quota_key ASC")
+      .bind(cleanUser)
+      .all();
+    quotaRows = (res?.results || []).map(formatUserUsageQuotaRow).filter(Boolean);
+  }
+
+  let logs = [];
+  if (includeLogs) {
+    const safeLimit = Math.min(100, Math.max(1, Number(logLimit) || 20));
+    const logRes = quotaKey
+      ? await db
+          .prepare(
+            `SELECT * FROM user_usage_quota_logs
+             WHERE user_key = ?1 AND quota_key = ?2
+             ORDER BY id DESC LIMIT ?3`
+          )
+          .bind(cleanUser, normalizeQuotaKey(quotaKey) || "default", safeLimit)
+          .all()
+      : await db
+          .prepare(
+            `SELECT * FROM user_usage_quota_logs
+             WHERE user_key = ?1
+             ORDER BY id DESC LIMIT ?2`
+          )
+          .bind(cleanUser, safeLimit)
+          .all();
+    logs = (logRes?.results || []).map(formatUserUsageQuotaLogRow).filter(Boolean);
+  }
+
+  return { quotas: quotaRows, logs };
+}
+
+export async function grantUserUsageQuotaInDb(
+  db,
+  {
+    userKey,
+    quotaKey = "default",
+    grantType = "count",
+    grantCount = 0,
+    unlimitedDays = 0,
+    sku = null,
+    productType = "inapp",
+    purchaseToken = null,
+    orderId = null,
+    idempotencyKey = null,
+    verificationStatus = "verified",
+    reason = "iap_purchase",
+    meta = {},
+    expiresAtOverride = null,
+  }
+) {
+  await ensureQuestionsSchema(db);
+  const cleanUser = String(userKey ?? "").trim();
+  const cleanKey = normalizeQuotaKey(quotaKey) || "default";
+  const cleanToken = purchaseToken ? String(purchaseToken).trim() : null;
+  const cleanIdem = idempotencyKey ? String(idempotencyKey).trim() : null;
+
+  // 1. Check duplicate purchaseToken first
+  if (cleanToken) {
+    const existingByToken = await db
+      .prepare("SELECT * FROM user_usage_quota_logs WHERE purchase_token = ?1 LIMIT 1")
+      .bind(cleanToken)
+      .first();
+    if (existingByToken) {
+      if (String(existingByToken.user_key) !== cleanUser) {
+        const err = new Error("이미 다른 계정에서 사용된 결제 토큰입니다.");
+        err.status = 409;
+        err.code = "PURCHASE_TOKEN_ALREADY_USED";
+        throw err;
+      }
+      const { quotas } = await getUserUsageQuotaFromDb(db, cleanUser, { quotaKey: cleanKey });
+      return {
+        alreadyProcessed: true,
+        quota: quotas[0],
+        log: formatUserUsageQuotaLogRow(existingByToken),
+      };
+    }
+  }
+
+  // 2. Check duplicate idempotencyKey for this user
+  if (cleanIdem) {
+    const existingByIdem = await db
+      .prepare(
+        "SELECT * FROM user_usage_quota_logs WHERE user_key = ?1 AND idempotency_key = ?2 LIMIT 1"
+      )
+      .bind(cleanUser, cleanIdem)
+      .first();
+    if (existingByIdem) {
+      const { quotas } = await getUserUsageQuotaFromDb(db, cleanUser, { quotaKey: cleanKey });
+      return {
+        alreadyProcessed: true,
+        quota: quotas[0],
+        log: formatUserUsageQuotaLogRow(existingByIdem),
+      };
+    }
+  }
+
+  // 3. Ensure quota row exists and read current state
+  await db
+    .prepare(
+      `INSERT OR IGNORE INTO user_usage_quotas (
+         user_key, quota_key, remaining_count, total_granted_count, total_consumed_count, is_unlimited, updated_at
+       ) VALUES (?1, ?2, 0, 0, 0, 0, datetime('now'))`
+    )
+    .bind(cleanUser, cleanKey)
+    .run();
+
+  const currentRow = await db
+    .prepare("SELECT * FROM user_usage_quotas WHERE user_key = ?1 AND quota_key = ?2 LIMIT 1")
+    .bind(cleanUser, cleanKey)
+    .first();
+
+  const currentRemaining = Math.max(0, Number(currentRow?.remaining_count ?? 0));
+  const delta = grantType === "count" ? Math.max(0, Math.floor(Number(grantCount) || 0)) : 0;
+
+  let nextIsUnlimited = Number(currentRow?.is_unlimited ?? 0);
+  let nextExpiresAt = currentRow?.unlimited_expires_at ? String(currentRow.unlimited_expires_at) : null;
+
+  if (grantType === "unlimited_forever") {
+    nextIsUnlimited = 1;
+    nextExpiresAt = null;
+  } else if (grantType === "unlimited_days") {
+    nextIsUnlimited = 1;
+    if (expiresAtOverride) {
+      const overrideMs = Date.parse(String(expiresAtOverride));
+      const curMs = nextExpiresAt ? Date.parse(nextExpiresAt) : NaN;
+      if (!Number.isNaN(overrideMs)) {
+        nextExpiresAt =
+          !Number.isNaN(curMs) && curMs > overrideMs
+            ? new Date(curMs).toISOString()
+            : new Date(overrideMs).toISOString();
+      }
+    } else {
+      const days = Math.max(0, Math.floor(Number(unlimitedDays) || 0));
+      const baseMs = Math.max(
+        Date.now(),
+        nextExpiresAt && !Number.isNaN(Date.parse(nextExpiresAt)) ? Date.parse(nextExpiresAt) : 0
+      );
+      if (days > 0) {
+        nextExpiresAt = new Date(baseMs + days * 24 * 60 * 60 * 1000).toISOString();
+      }
+    }
+  }
+
+  // 4. Insert idempotent ledger row BEFORE mutating quota to block concurrent replay races
+  let insertedLogId = null;
+  try {
+    const logRes = await db
+      .prepare(
+        `INSERT INTO user_usage_quota_logs (
+           user_key, quota_key, action, delta, balance_after, sku, product_type,
+           purchase_token, order_id, idempotency_key, verification_status, reason, meta_json, created_at
+         ) VALUES (?1, ?2, 'grant', ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, datetime('now'))`
+      )
+      .bind(
+        cleanUser,
+        cleanKey,
+        delta,
+        currentRemaining + delta,
+        sku ? String(sku).trim() : null,
+        productType ? String(productType).trim() : null,
+        cleanToken,
+        orderId ? String(orderId).trim() : null,
+        cleanIdem,
+        String(verificationStatus || "verified"),
+        String(reason || "iap_purchase").slice(0, 200),
+        JSON.stringify(meta && typeof meta === "object" ? meta : {})
+      )
+      .run();
+    insertedLogId = Number(logRes?.meta?.last_row_id ?? 0);
+  } catch (err) {
+    if (isUniqueConstraintError(err)) {
+      if (cleanToken) {
+        const dup = await db
+          .prepare("SELECT * FROM user_usage_quota_logs WHERE purchase_token = ?1 LIMIT 1")
+          .bind(cleanToken)
+          .first();
+        if (dup && String(dup.user_key) !== cleanUser) {
+          const conflict = new Error("이미 다른 계정에서 사용된 결제 토큰입니다.");
+          conflict.status = 409;
+          conflict.code = "PURCHASE_TOKEN_ALREADY_USED";
+          throw conflict;
+        }
+        const { quotas } = await getUserUsageQuotaFromDb(db, cleanUser, { quotaKey: cleanKey });
+        return { alreadyProcessed: true, quota: quotas[0], log: formatUserUsageQuotaLogRow(dup) };
+      }
+      const { quotas } = await getUserUsageQuotaFromDb(db, cleanUser, { quotaKey: cleanKey });
+      return { alreadyProcessed: true, quota: quotas[0], log: null };
+    }
+    throw err;
+  }
+
+  // 5. Apply atomic increment / unlimited update
+  if (grantType === "count") {
+    await db
+      .prepare(
+        `UPDATE user_usage_quotas
+         SET remaining_count = remaining_count + ?3,
+             total_granted_count = total_granted_count + ?3,
+             updated_at = datetime('now')
+         WHERE user_key = ?1 AND quota_key = ?2`
+      )
+      .bind(cleanUser, cleanKey, delta)
+      .run();
+  } else {
+    await db
+      .prepare(
+        `UPDATE user_usage_quotas
+         SET is_unlimited = ?3,
+             unlimited_expires_at = ?4,
+             updated_at = datetime('now')
+         WHERE user_key = ?1 AND quota_key = ?2`
+      )
+      .bind(cleanUser, cleanKey, nextIsUnlimited, nextExpiresAt)
+      .run();
+  }
+
+  const updatedRow = await db
+    .prepare("SELECT * FROM user_usage_quotas WHERE user_key = ?1 AND quota_key = ?2 LIMIT 1")
+    .bind(cleanUser, cleanKey)
+    .first();
+
+  if (insertedLogId && updatedRow) {
+    await db
+      .prepare("UPDATE user_usage_quota_logs SET balance_after = ?1 WHERE id = ?2")
+      .bind(Math.max(0, Number(updatedRow.remaining_count ?? 0)), insertedLogId)
+      .run();
+  }
+
+  const finalLog = insertedLogId
+    ? await db.prepare("SELECT * FROM user_usage_quota_logs WHERE id = ?1 LIMIT 1").bind(insertedLogId).first()
+    : null;
+
+  return {
+    alreadyProcessed: false,
+    quota: formatUserUsageQuotaRow(updatedRow),
+    log: formatUserUsageQuotaLogRow(finalLog),
+  };
+}
+
+export async function consumeUserUsageQuotaInDb(
+  db,
+  {
+    userKey,
+    quotaKey = "default",
+    amount = 1,
+    idempotencyKey = null,
+    reason = "feature_usage",
+    meta = {},
+  }
+) {
+  await ensureQuestionsSchema(db);
+  const cleanUser = String(userKey ?? "").trim();
+  const cleanKey = normalizeQuotaKey(quotaKey) || "default";
+  const consumeAmount = Math.floor(Number(amount) || 1);
+  const cleanIdem = idempotencyKey ? String(idempotencyKey).trim() : null;
+
+  if (cleanIdem) {
+    const existing = await db
+      .prepare(
+        "SELECT * FROM user_usage_quota_logs WHERE user_key = ?1 AND idempotency_key = ?2 LIMIT 1"
+      )
+      .bind(cleanUser, cleanIdem)
+      .first();
+    if (existing) {
+      const { quotas } = await getUserUsageQuotaFromDb(db, cleanUser, { quotaKey: cleanKey });
+      return {
+        ok: true,
+        alreadyProcessed: true,
+        consumed: existing.delta < 0,
+        unlimited: quotas[0]?.isUnlimited || false,
+        quota: quotas[0],
+        log: formatUserUsageQuotaLogRow(existing),
+      };
+    }
+  }
+
+  // Ensure row exists
+  await db
+    .prepare(
+      `INSERT OR IGNORE INTO user_usage_quotas (
+         user_key, quota_key, remaining_count, total_granted_count, total_consumed_count, is_unlimited, updated_at
+       ) VALUES (?1, ?2, 0, 0, 0, 0, datetime('now'))`
+    )
+    .bind(cleanUser, cleanKey)
+    .run();
+
+  const currentRow = await db
+    .prepare("SELECT * FROM user_usage_quotas WHERE user_key = ?1 AND quota_key = ?2 LIMIT 1")
+    .bind(cleanUser, cleanKey)
+    .first();
+  const formattedCurrent = formatUserUsageQuotaRow(currentRow);
+
+  // Active unlimited entitlement -> allow usage without decrementing count
+  if (formattedCurrent?.isUnlimited) {
+    let insertedLog = null;
+    try {
+      const logRes = await db
+        .prepare(
+          `INSERT INTO user_usage_quota_logs (
+             user_key, quota_key, action, delta, balance_after, idempotency_key,
+             verification_status, reason, meta_json, created_at
+           ) VALUES (?1, ?2, 'consume', 0, ?3, ?4, 'unlimited', ?5, ?6, datetime('now'))`
+        )
+        .bind(
+          cleanUser,
+          cleanKey,
+          formattedCurrent.remainingCount,
+          cleanIdem,
+          String(reason || "feature_usage").slice(0, 200),
+          JSON.stringify(meta && typeof meta === "object" ? meta : {})
+        )
+        .run();
+      const logId = Number(logRes?.meta?.last_row_id ?? 0);
+      if (logId) {
+        insertedLog = await db
+          .prepare("SELECT * FROM user_usage_quota_logs WHERE id = ?1 LIMIT 1")
+          .bind(logId)
+          .first();
+      }
+    } catch (err) {
+      if (isUniqueConstraintError(err)) {
+        return {
+          ok: true,
+          alreadyProcessed: true,
+          consumed: false,
+          unlimited: true,
+          quota: formattedCurrent,
+          log: null,
+        };
+      }
+      throw err;
+    }
+
+    return {
+      ok: true,
+      alreadyProcessed: false,
+      consumed: false,
+      unlimited: true,
+      quota: formattedCurrent,
+      log: formatUserUsageQuotaLogRow(insertedLog),
+    };
+  }
+
+  // Reserve idempotencyKey first to prevent double-decrement on concurrent retries
+  let reservedLogId = null;
+  if (cleanIdem) {
+    try {
+      const reserveRes = await db
+        .prepare(
+          `INSERT INTO user_usage_quota_logs (
+             user_key, quota_key, action, delta, balance_after, idempotency_key,
+             verification_status, reason, meta_json, created_at
+           ) VALUES (?1, ?2, 'consume', ?3, ?4, ?5, 'pending', ?6, ?7, datetime('now'))`
+        )
+        .bind(
+          cleanUser,
+          cleanKey,
+          -consumeAmount,
+          Math.max(0, formattedCurrent.remainingCount - consumeAmount),
+          cleanIdem,
+          String(reason || "feature_usage").slice(0, 200),
+          JSON.stringify(meta && typeof meta === "object" ? meta : {})
+        )
+        .run();
+      reservedLogId = Number(reserveRes?.meta?.last_row_id ?? 0);
+    } catch (err) {
+      if (isUniqueConstraintError(err)) {
+        const { quotas } = await getUserUsageQuotaFromDb(db, cleanUser, { quotaKey: cleanKey });
+        const existing = await db
+          .prepare(
+            "SELECT * FROM user_usage_quota_logs WHERE user_key = ?1 AND idempotency_key = ?2 LIMIT 1"
+          )
+          .bind(cleanUser, cleanIdem)
+          .first();
+        return {
+          ok: true,
+          alreadyProcessed: true,
+          consumed: existing ? existing.delta < 0 : false,
+          unlimited: quotas[0]?.isUnlimited || false,
+          quota: quotas[0],
+          log: formatUserUsageQuotaLogRow(existing),
+        };
+      }
+      throw err;
+    }
+  }
+
+  // Atomic conditional decrement
+  const updateRes = await db
+    .prepare(
+      `UPDATE user_usage_quotas
+       SET remaining_count = remaining_count - ?3,
+           total_consumed_count = total_consumed_count + ?3,
+           updated_at = datetime('now')
+       WHERE user_key = ?1 AND quota_key = ?2 AND remaining_count >= ?3`
+    )
+    .bind(cleanUser, cleanKey, consumeAmount)
+    .run();
+
+  if (Number(updateRes?.meta?.changes ?? 0) !== 1) {
+    // Roll back pending idempotency reservation when balance is insufficient
+    if (reservedLogId) {
+      await db.prepare("DELETE FROM user_usage_quota_logs WHERE id = ?1").bind(reservedLogId).run();
+    }
+    const latest = await db
+      .prepare("SELECT * FROM user_usage_quotas WHERE user_key = ?1 AND quota_key = ?2 LIMIT 1")
+      .bind(cleanUser, cleanKey)
+      .first();
+    return {
+      ok: false,
+      code: "INSUFFICIENT_QUOTA",
+      quota: formatUserUsageQuotaRow(latest),
+    };
+  }
+
+  const updatedRow = await db
+    .prepare("SELECT * FROM user_usage_quotas WHERE user_key = ?1 AND quota_key = ?2 LIMIT 1")
+    .bind(cleanUser, cleanKey)
+    .first();
+  const formattedUpdated = formatUserUsageQuotaRow(updatedRow);
+
+  let finalLog = null;
+  if (reservedLogId) {
+    await db
+      .prepare(
+        `UPDATE user_usage_quota_logs
+         SET balance_after = ?1, verification_status = 'completed'
+         WHERE id = ?2`
+      )
+      .bind(formattedUpdated.remainingCount, reservedLogId)
+      .run();
+    finalLog = await db
+      .prepare("SELECT * FROM user_usage_quota_logs WHERE id = ?1 LIMIT 1")
+      .bind(reservedLogId)
+      .first();
+  } else {
+    const logRes = await db
+      .prepare(
+        `INSERT INTO user_usage_quota_logs (
+           user_key, quota_key, action, delta, balance_after,
+           verification_status, reason, meta_json, created_at
+         ) VALUES (?1, ?2, 'consume', ?3, ?4, 'completed', ?5, ?6, datetime('now'))`
+      )
+      .bind(
+        cleanUser,
+        cleanKey,
+        -consumeAmount,
+        formattedUpdated.remainingCount,
+        String(reason || "feature_usage").slice(0, 200),
+        JSON.stringify(meta && typeof meta === "object" ? meta : {})
+      )
+      .run();
+    const logId = Number(logRes?.meta?.last_row_id ?? 0);
+    if (logId) {
+      finalLog = await db
+        .prepare("SELECT * FROM user_usage_quota_logs WHERE id = ?1 LIMIT 1")
+        .bind(logId)
+        .first();
+    }
+  }
+
+  return {
+    ok: true,
+    alreadyProcessed: false,
+    consumed: true,
+    unlimited: false,
+    quota: formattedUpdated,
+    log: formatUserUsageQuotaLogRow(finalLog),
+  };
+}
+
 

@@ -648,3 +648,123 @@ export async function getIapConfigStatus(env) {
     lastSyncedAt,
   };
 }
+
+/**
+ * Verifies a Google Play purchase token via Android Publisher v3 API.
+ * - For `inapp` products: checks purchases.products.get (purchaseState === 0)
+ * - For `subscription` products: checks purchases.subscriptionsv2.get (ACTIVE or IN_GRACE_PERIOD)
+ */
+export async function verifyGooglePlayPurchase(
+  env,
+  { sku, productType = "inapp", purchaseToken, packageName = null }
+) {
+  const cleanSku = String(sku ?? "").trim();
+  const cleanToken = String(purchaseToken ?? "").trim();
+  if (!cleanSku || cleanSku.length > 150) {
+    const err = new Error("유효한 상품 SKU가 필요합니다.");
+    err.status = 400;
+    throw err;
+  }
+  if (!cleanToken || cleanToken.length > 2048) {
+    const err = new Error("유효한 purchaseToken이 필요합니다.");
+    err.status = 400;
+    throw err;
+  }
+
+  const serviceAccount = parseGoogleServiceAccount(env);
+  if (!serviceAccount) {
+    const err = new Error(
+      "Google 서비스 계정(FIREBASE_SERVICE_ACCOUNT_JSON 또는 GOOGLE_SERVICE_ACCOUNT_JSON)이 설정되어 있지 않습니다."
+    );
+    err.status = 500;
+    throw err;
+  }
+
+  const cleanPackageName = normalizeAndroidPackageName(packageName || env?.GOOGLE_PLAY_PACKAGE_NAME);
+  if (!cleanPackageName) {
+    const err = new Error(
+      "Android 패키지명(GOOGLE_PLAY_PACKAGE_NAME)이 설정되지 않았거나 형식이 올바르지 않습니다."
+    );
+    err.status = 500;
+    throw err;
+  }
+
+  const accessToken = await getGoogleOAuthAccessToken(serviceAccount, [ANDROID_PUBLISHER_SCOPE]);
+  const headers = {
+    Authorization: `Bearer ${accessToken}`,
+    Accept: "application/json",
+  };
+
+  const isSubscription = String(productType || "").toLowerCase() === "subscription";
+  const verifyUrl = isSubscription
+    ? `${GOOGLE_PLAY_API_BASE}/${encodeURIComponent(cleanPackageName)}/purchases/subscriptionsv2/tokens/${encodeURIComponent(cleanToken)}`
+    : `${GOOGLE_PLAY_API_BASE}/${encodeURIComponent(cleanPackageName)}/purchases/products/${encodeURIComponent(cleanSku)}/tokens/${encodeURIComponent(cleanToken)}`;
+
+  const res = await fetch(verifyUrl, { method: "GET", headers });
+  const rawText = await res.text();
+  let json = null;
+  try {
+    json = rawText ? JSON.parse(rawText) : null;
+  } catch {
+    json = null;
+  }
+
+  if (!res.ok) {
+    const msg = json?.error?.message || rawText.slice(0, 200) || `HTTP ${res.status}`;
+    const err = new Error(`Google Play 결제 검증 실패 (${res.status}): ${msg}`);
+    err.status = res.status === 404 || res.status === 400 ? 400 : 502;
+    err.code = "GOOGLE_PURCHASE_VERIFY_FAILED";
+    throw err;
+  }
+
+  if (isSubscription) {
+    const state = String(json?.subscriptionState || "").toUpperCase();
+    const isActive =
+      state === "SUBSCRIPTION_STATE_ACTIVE" || state === "SUBSCRIPTION_STATE_IN_GRACE_PERIOD";
+    if (!isActive) {
+      const err = new Error(`구독이 활성 상태가 아닙니다. (state: ${state || "UNKNOWN"})`);
+      err.status = 402;
+      err.code = "SUBSCRIPTION_NOT_ACTIVE";
+      throw err;
+    }
+    const lineItems = Array.isArray(json?.lineItems) ? json.lineItems : [];
+    const matchedItem = lineItems.find((item) => String(item?.productId || "") === cleanSku);
+    if (lineItems.length > 0 && !matchedItem) {
+      const err = new Error("결제 토큰의 구독 상품이 요청한 SKU와 일치하지 않습니다.");
+      err.status = 400;
+      err.code = "SKU_MISMATCH";
+      throw err;
+    }
+    return {
+      verified: true,
+      productType: "subscription",
+      sku: cleanSku,
+      orderId: json?.latestOrderId ? String(json.latestOrderId) : null,
+      subscriptionState: state,
+      expiryTime: matchedItem?.expiryTime || lineItems[0]?.expiryTime || null,
+      acknowledgementState: json?.acknowledgementState || null,
+    };
+  }
+
+  const purchaseState = Number(json?.purchaseState);
+  if (purchaseState !== 0) {
+    const err = new Error(
+      `결제가 완료된 상태가 아닙니다. (purchaseState: ${Number.isNaN(purchaseState) ? "UNKNOWN" : purchaseState})`
+    );
+    err.status = 402;
+    err.code = "PURCHASE_NOT_COMPLETED";
+    throw err;
+  }
+
+  return {
+    verified: true,
+    productType: "inapp",
+    sku: cleanSku,
+    orderId: json?.orderId ? String(json.orderId) : null,
+    purchaseState,
+    consumptionState: json?.consumptionState ?? null,
+    acknowledgementState: json?.acknowledgementState ?? null,
+    purchaseTimeMillis: json?.purchaseTimeMillis ?? null,
+  };
+}
+
