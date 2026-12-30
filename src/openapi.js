@@ -4,9 +4,18 @@
  * so both `/openapi.json` and `/docs` stay in sync for frontend developers.
  */
 
-export const API_VERSION = "1.71.0";
+export const API_VERSION = "1.72.0";
 
 export const API_CHANGELOG = [
+  {
+    version: "1.72.0",
+    date: "2026-12-30",
+    summary: "Google Play 신규 일회성 상품 API(oneTimeProducts) 동기화 지원 및 KR/KRW 가격 우선 추출",
+    changes: [
+      "POST /api/admin/iap/sync 및 기동 워밍업에서 신규 Google Play Monetization API(/oneTimeProducts, pageToken 페이지네이션)를 우선 조회하고 기존 /inappproducts 및 /subscriptions와 병합(SKU 기준 중복 제거, 응답에 sources 포함)",
+      "purchaseOptions[].regionalPricingAndAvailabilityConfigs[]에서 KR/KRW 가격과 ACTIVE 상태를 우선 추출하도록 개선",
+    ],
+  },
   {
     version: "1.71.0",
     date: "2026-12-29",

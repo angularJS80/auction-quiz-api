@@ -9737,6 +9737,7 @@ export default {
             syncedCount: result.syncedCount,
             savedToDbCount: result.savedToDbCount,
             inactivatedCount: result.inactivatedCount,
+            sources: result.sources,
             warnings: result.warnings,
             syncedAt: result.syncedAt,
             products: result.products

@@ -131,6 +131,39 @@ export function formatAdminIapProduct(item, { includeRaw = false } = {}) {
   return base;
 }
 
+function extractPriceFromMoneyObject(priceObj) {
+  if (!priceObj || typeof priceObj !== "object") return null;
+  if (priceObj.priceMicros !== undefined && priceObj.priceMicros !== null && priceObj.priceMicros !== "") {
+    return {
+      priceMicros: Number(priceObj.priceMicros || 0),
+      currency: String(priceObj.currency || priceObj.currencyCode || "KRW").toUpperCase(),
+    };
+  }
+  if (priceObj.units !== undefined || priceObj.nanos !== undefined) {
+    const units = Number(priceObj.units ?? 0);
+    const nanos = Number(priceObj.nanos ?? 0);
+    return {
+      priceMicros: Math.round(units * 1000000 + nanos / 1000),
+      currency: String(priceObj.currencyCode || priceObj.currency || "KRW").toUpperCase(),
+    };
+  }
+  return null;
+}
+
+function pickPreferredRegionalConfig(configs, preferredRegion = "KR", preferredCurrency = "KRW") {
+  if (!Array.isArray(configs) || configs.length === 0) return null;
+  const byRegion = configs.find(
+    (c) => String(c?.regionCode || "").toUpperCase() === preferredRegion && c?.price
+  );
+  if (byRegion) return byRegion;
+  const byCurrency = configs.find(
+    (c) =>
+      String(c?.price?.currencyCode || c?.price?.currency || "").toUpperCase() === preferredCurrency
+  );
+  if (byCurrency) return byCurrency;
+  return configs.find((c) => c?.price) || configs[0];
+}
+
 export function normalizeIapProduct(rawItem, productType = "inapp", syncedAt = new Date().toISOString()) {
   if (!rawItem || typeof rawItem !== "object") {
     return null;
@@ -142,20 +175,59 @@ export function normalizeIapProduct(rawItem, productType = "inapp", syncedAt = n
   }
 
   const isSubscription = productType === "subscription" || rawItem.purchaseType === "subscription";
-  const status = String(rawItem.status || "active").toLowerCase() === "inactive" ? "inactive" : "active";
 
-  const defaultPrice =
-    rawItem.defaultPrice ||
-    rawItem.basePlans?.[0]?.regionalConfigs?.[0]?.price ||
-    rawItem.basePlans?.[0]?.pricingPhases?.[0]?.price ||
-    {};
-  const units = Number(defaultPrice.units ?? 0);
-  const nanos = Number(defaultPrice.nanos ?? 0);
-  const priceMicros =
-    defaultPrice.priceMicros !== undefined
-      ? Number(defaultPrice.priceMicros || 0)
-      : Math.round(units * 1000000 + nanos / 1000);
-  const currency = String(defaultPrice.currency || defaultPrice.currencyCode || "KRW").toUpperCase();
+  // Determine status across legacy inappproducts, oneTimeProducts (purchaseOptions), and subscriptions (basePlans)
+  let status = "active";
+  if (typeof rawItem.status === "string" && rawItem.status.trim()) {
+    status = rawItem.status.trim().toLowerCase() === "inactive" ? "inactive" : "active";
+  } else if (Array.isArray(rawItem.purchaseOptions) && rawItem.purchaseOptions.length > 0) {
+    const hasActiveOption = rawItem.purchaseOptions.some((opt) => {
+      const state = String(opt?.state || "").toUpperCase();
+      return !state || state === "ACTIVE";
+    });
+    status = hasActiveOption ? "active" : "inactive";
+  } else if (Array.isArray(rawItem.basePlans) && rawItem.basePlans.length > 0) {
+    const hasActivePlan = rawItem.basePlans.some((plan) => {
+      const state = String(plan?.state || "").toUpperCase();
+      return !state || state === "ACTIVE";
+    });
+    status = hasActivePlan ? "active" : "inactive";
+  }
+
+  // Extract preferred price (KR/KRW first, then defaultPrice, then first regional price)
+  let extractedPrice = null;
+
+  // 1) oneTimeProducts: purchaseOptions[].regionalPricingAndAvailabilityConfigs[]
+  if (Array.isArray(rawItem.purchaseOptions) && rawItem.purchaseOptions.length > 0) {
+    const activeOption =
+      rawItem.purchaseOptions.find((opt) => !opt?.state || String(opt.state).toUpperCase() === "ACTIVE") ||
+      rawItem.purchaseOptions[0];
+    const regionalCfg = pickPreferredRegionalConfig(activeOption?.regionalPricingAndAvailabilityConfigs);
+    extractedPrice = extractPriceFromMoneyObject(regionalCfg?.price);
+  }
+
+  // 2) legacy inappproducts: prices["KR"] or defaultPrice
+  if (!extractedPrice && rawItem.prices && typeof rawItem.prices === "object") {
+    extractedPrice = extractPriceFromMoneyObject(rawItem.prices.KR);
+  }
+  if (!extractedPrice && rawItem.defaultPrice) {
+    extractedPrice = extractPriceFromMoneyObject(rawItem.defaultPrice);
+  }
+
+  // 3) subscriptions: basePlans[].regionalConfigs[] or pricingPhases[]
+  if (!extractedPrice && Array.isArray(rawItem.basePlans) && rawItem.basePlans.length > 0) {
+    const activePlan =
+      rawItem.basePlans.find((plan) => !plan?.state || String(plan.state).toUpperCase() === "ACTIVE") ||
+      rawItem.basePlans[0];
+    const regionalCfg = pickPreferredRegionalConfig(activePlan?.regionalConfigs);
+    extractedPrice = extractPriceFromMoneyObject(regionalCfg?.price);
+    if (!extractedPrice) {
+      extractedPrice = extractPriceFromMoneyObject(activePlan?.pricingPhases?.[0]?.price);
+    }
+  }
+
+  const priceMicros = extractedPrice?.priceMicros ?? 0;
+  const currency = extractedPrice?.currency || "KRW";
   const formattedPrice = formatPrice(priceMicros, currency);
 
   const defaultLanguage = String(rawItem.defaultLanguage || "ko-KR").trim();
@@ -173,8 +245,9 @@ export function normalizeIapProduct(rawItem, productType = "inapp", syncedAt = n
     }
   }
 
-  let title = listings["ko-KR"]?.title || listings[defaultLanguage]?.title;
-  let description = listings["ko-KR"]?.description || listings[defaultLanguage]?.description;
+  let title = listings["ko-KR"]?.title || listings["ko"]?.title || listings[defaultLanguage]?.title;
+  let description =
+    listings["ko-KR"]?.description || listings["ko"]?.description || listings[defaultLanguage]?.description;
 
   if (!title) {
     const firstListing = Object.values(listings)[0];
@@ -187,6 +260,10 @@ export function normalizeIapProduct(rawItem, productType = "inapp", syncedAt = n
   if (!title) title = sku;
   if (!description) description = "";
 
+  const purchaseType = isSubscription
+    ? "subscription"
+    : String(rawItem.purchaseType || (Array.isArray(rawItem.purchaseOptions) ? "oneTimeProduct" : "managedUserPurchase"));
+
   return {
     sku,
     productType: isSubscription ? "subscription" : "inapp",
@@ -196,7 +273,7 @@ export function normalizeIapProduct(rawItem, productType = "inapp", syncedAt = n
     priceMicros,
     currency,
     formattedPrice,
-    purchaseType: String(rawItem.purchaseType || (isSubscription ? "subscription" : "managedUserPurchase")),
+    purchaseType,
     defaultLanguage,
     listings,
     rawDetails: rawItem,
@@ -204,14 +281,23 @@ export function normalizeIapProduct(rawItem, productType = "inapp", syncedAt = n
   };
 }
 
-async function fetchPaginatedPlayList(baseUrl, headers, listKey, productType, fetchedAt) {
+async function fetchPaginatedPlayList(
+  baseUrl,
+  headers,
+  listKey,
+  productType,
+  fetchedAt,
+  { tokenParam = "token" } = {}
+) {
   const collected = [];
   let pageToken = "";
   let pages = 0;
 
   while (pages < MAX_GOOGLE_PAGES) {
     pages += 1;
-    const reqUrl = pageToken ? `${baseUrl}?token=${encodeURIComponent(pageToken)}` : baseUrl;
+    const reqUrl = pageToken
+      ? `${baseUrl}?${encodeURIComponent(tokenParam)}=${encodeURIComponent(pageToken)}`
+      : baseUrl;
     const res = await fetch(reqUrl, { method: "GET", headers });
     if (!res.ok) {
       const errorText = await res.text();
@@ -241,7 +327,7 @@ async function fetchPaginatedPlayList(baseUrl, headers, listKey, productType, fe
 }
 
 /**
- * Directly fetch In-App Products and Subscriptions from Google Play Developer API.
+ * Directly fetch One-Time Products (new API), legacy In-App Products, and Subscriptions from Google Play Developer API.
  */
 export async function fetchGooglePlayInAppProducts(env, { packageName = null } = {}) {
   const serviceAccount = parseGoogleServiceAccount(env);
@@ -269,28 +355,76 @@ export async function fetchGooglePlayInAppProducts(env, { packageName = null } =
   };
 
   const fetchedAt = new Date().toISOString();
-  const results = [];
+  const bySku = new Map();
   const errors = [];
+  const sources = [];
 
-  // 1. Fetch managed in-app products (inappproducts)
+  // 1. Fetch new Monetization One-Time Products API (oneTimeProducts)
   try {
-    const inappUrl = `${GOOGLE_PLAY_API_BASE}/${encodeURIComponent(cleanPackageName)}/inappproducts`;
-    const inappRes = await fetchPaginatedPlayList(inappUrl, headers, "inappproduct", "inapp", fetchedAt);
-    if (inappRes.ok) {
-      results.push(...inappRes.items);
-    } else {
-      errors.push(`인앱 상품 목록 조회 실패 (${inappRes.status}): ${inappRes.message}`);
+    const oneTimeUrl = `${GOOGLE_PLAY_API_BASE}/${encodeURIComponent(cleanPackageName)}/oneTimeProducts`;
+    const oneTimeRes = await fetchPaginatedPlayList(
+      oneTimeUrl,
+      headers,
+      "oneTimeProducts",
+      "inapp",
+      fetchedAt,
+      { tokenParam: "pageToken" }
+    );
+    if (oneTimeRes.ok) {
+      sources.push("oneTimeProducts");
+      for (const item of oneTimeRes.items) {
+        bySku.set(item.sku, item);
+      }
+    } else if (oneTimeRes.status !== 404) {
+      errors.push(`일회성 상품(oneTimeProducts) 조회 실패 (${oneTimeRes.status}): ${oneTimeRes.message}`);
     }
   } catch (err) {
-    errors.push(`인앱 상품 API 호출 에러: ${err instanceof Error ? err.message : String(err)}`);
+    errors.push(`일회성 상품 API 호출 에러: ${err instanceof Error ? err.message : String(err)}`);
   }
 
-  // 2. Fetch subscriptions if available (optional)
+  // 2. Fetch legacy managed in-app products (inappproducts) for backward compatibility
+  try {
+    const inappUrl = `${GOOGLE_PLAY_API_BASE}/${encodeURIComponent(cleanPackageName)}/inappproducts`;
+    const inappRes = await fetchPaginatedPlayList(
+      inappUrl,
+      headers,
+      "inappproduct",
+      "inapp",
+      fetchedAt,
+      { tokenParam: "token" }
+    );
+    if (inappRes.ok) {
+      sources.push("inappproducts");
+      for (const item of inappRes.items) {
+        if (!bySku.has(item.sku)) {
+          bySku.set(item.sku, item);
+        }
+      }
+    } else if (bySku.size === 0 && inappRes.status !== 404) {
+      errors.push(`인앱 상품 목록(inappproducts) 조회 실패 (${inappRes.status}): ${inappRes.message}`);
+    }
+  } catch (err) {
+    if (bySku.size === 0) {
+      errors.push(`인앱 상품 API 호출 에러: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  }
+
+  // 3. Fetch subscriptions (subscriptions)
   try {
     const subUrl = `${GOOGLE_PLAY_API_BASE}/${encodeURIComponent(cleanPackageName)}/subscriptions`;
-    const subRes = await fetchPaginatedPlayList(subUrl, headers, "subscriptions", "subscription", fetchedAt);
+    const subRes = await fetchPaginatedPlayList(
+      subUrl,
+      headers,
+      "subscriptions",
+      "subscription",
+      fetchedAt,
+      { tokenParam: "pageToken" }
+    );
     if (subRes.ok) {
-      results.push(...subRes.items);
+      sources.push("subscriptions");
+      for (const item of subRes.items) {
+        bySku.set(item.sku, item);
+      }
     } else if (subRes.status !== 404 && subRes.status !== 403) {
       errors.push(`구독 상품 목록 조회 실패 (${subRes.status}): ${subRes.message}`);
     }
@@ -298,7 +432,8 @@ export async function fetchGooglePlayInAppProducts(env, { packageName = null } =
     // Subscriptions may not be configured; ignore safely
   }
 
-  if (results.length === 0 && errors.length > 0) {
+  const results = Array.from(bySku.values());
+  if (results.length === 0 && errors.length > 0 && sources.length === 0) {
     const err = new Error(errors.join(" / "));
     err.status = 502;
     throw err;
@@ -307,6 +442,7 @@ export async function fetchGooglePlayInAppProducts(env, { packageName = null } =
   return {
     packageName: cleanPackageName,
     products: results,
+    sources,
     fetchedAt,
     warnings: errors,
   };
@@ -457,6 +593,7 @@ export async function syncIapProductsFromGoogle(
     syncedCount: fetched.products.length,
     savedToDbCount,
     inactivatedCount,
+    sources: fetched.sources,
     warnings: fetched.warnings,
     syncedAt: fetched.fetchedAt,
     products: effectiveProducts,
