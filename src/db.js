@@ -353,6 +353,48 @@ CREATE TABLE IF NOT EXISTS user_category_hit_miss (
   PRIMARY KEY (user_key, category)
 )`;
 
+export const PLAY_TESTER_REGISTRATIONS_TABLE_SQL = `
+CREATE TABLE IF NOT EXISTS play_tester_registrations (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  email TEXT NOT NULL,
+  email_normalized TEXT NOT NULL,
+  group_email TEXT NOT NULL,
+  role TEXT NOT NULL DEFAULT 'MEMBER',
+  status TEXT NOT NULL DEFAULT 'pending',
+  provider TEXT NOT NULL DEFAULT 'admin_sdk',
+  error_message TEXT,
+  requested_by TEXT NOT NULL DEFAULT 'admin',
+  created_at TEXT NOT NULL DEFAULT (datetime('now')),
+  updated_at TEXT NOT NULL DEFAULT (datetime('now')),
+  UNIQUE(email_normalized, group_email)
+)`;
+
+export const PLAY_TESTER_REGISTRATIONS_INDEX_SQL = `
+CREATE INDEX IF NOT EXISTS idx_play_tester_reg_group_updated
+ON play_tester_registrations (group_email, updated_at DESC)`;
+
+export const IAP_PRODUCTS_TABLE_SQL = `
+CREATE TABLE IF NOT EXISTS iap_products (
+  sku TEXT PRIMARY KEY,
+  product_type TEXT NOT NULL DEFAULT 'inapp',
+  status TEXT NOT NULL DEFAULT 'active',
+  title TEXT NOT NULL,
+  description TEXT NOT NULL DEFAULT '',
+  price_micros INTEGER NOT NULL DEFAULT 0,
+  currency TEXT NOT NULL DEFAULT 'KRW',
+  formatted_price TEXT NOT NULL DEFAULT '',
+  purchase_type TEXT NOT NULL DEFAULT 'managedUserPurchase',
+  default_language TEXT NOT NULL DEFAULT 'ko-KR',
+  listings_json TEXT NOT NULL DEFAULT '{}',
+  raw_json TEXT NOT NULL DEFAULT '{}',
+  synced_at TEXT NOT NULL DEFAULT (datetime('now')),
+  updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+)`;
+
+export const IAP_PRODUCTS_INDEX_SQL = `
+CREATE INDEX IF NOT EXISTS idx_iap_products_status_type
+ON iap_products (status, product_type, sku)`;
+
 export const USER_FCM_TOKENS_TABLE_SQL = `
 CREATE TABLE IF NOT EXISTS user_fcm_tokens (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -1210,6 +1252,10 @@ export async function ensureQuestionsSchema(db, options = {}) {
         db.prepare(USER_PROFILES_NICKNAME_UNIQUE_INDEX_SQL),
         db.prepare(USER_NOTIFICATION_SETTINGS_TABLE_SQL),
         db.prepare(USER_CATEGORY_HIT_MISS_TABLE_SQL),
+        db.prepare(PLAY_TESTER_REGISTRATIONS_TABLE_SQL),
+        db.prepare(PLAY_TESTER_REGISTRATIONS_INDEX_SQL),
+        db.prepare(IAP_PRODUCTS_TABLE_SQL),
+        db.prepare(IAP_PRODUCTS_INDEX_SQL),
         db.prepare(USER_FCM_TOKENS_TABLE_SQL),
         db.prepare(USER_FCM_TOKENS_USER_INDEX_SQL),
         db.prepare(FCM_REMINDER_LOGS_TABLE_SQL),
@@ -9814,6 +9860,272 @@ export async function deleteAppVersionFromDb(db, id) {
   };
 }
 
+function formatPlayTesterRegistrationRow(row) {
+  if (!row) return null;
+  return {
+    id: Number(row.id),
+    email: String(row.email),
+    groupEmail: String(row.group_email),
+    role: String(row.role || "MEMBER"),
+    status: String(row.status || "pending"),
+    provider: String(row.provider || "admin_sdk"),
+    errorMessage: row.error_message || null,
+    requestedBy: String(row.requested_by || "admin"),
+    createdAt: row.created_at || null,
+    updatedAt: row.updated_at || null,
+  };
+}
 
+export async function upsertPlayTesterRegistrationInDb(
+  db,
+  {
+    email,
+    groupEmail,
+    role = "MEMBER",
+    status = "added",
+    provider = "admin_sdk",
+    errorMessage = null,
+    requestedBy = "admin",
+  }
+) {
+  await ensureQuestionsSchema(db);
+  const cleanEmail = String(email ?? "").trim();
+  const emailNormalized = cleanEmail.toLowerCase();
+  const cleanGroup = String(groupEmail ?? "").trim().toLowerCase();
+  if (!emailNormalized || !cleanGroup) {
+    return null;
+  }
 
+  await db
+    .prepare(
+      `INSERT INTO play_tester_registrations (
+         email, email_normalized, group_email, role, status, provider, error_message, requested_by, created_at, updated_at
+       ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, datetime('now'), datetime('now'))
+       ON CONFLICT(email_normalized, group_email) DO UPDATE SET
+         email = excluded.email,
+         role = excluded.role,
+         status = excluded.status,
+         provider = excluded.provider,
+         error_message = excluded.error_message,
+         requested_by = excluded.requested_by,
+         updated_at = datetime('now')`
+    )
+    .bind(
+      cleanEmail,
+      emailNormalized,
+      cleanGroup,
+      String(role || "MEMBER"),
+      String(status || "added"),
+      String(provider || "admin_sdk"),
+      errorMessage ? String(errorMessage).slice(0, 500) : null,
+      String(requestedBy || "admin")
+    )
+    .run();
+
+  const row = await db
+    .prepare(
+      `SELECT * FROM play_tester_registrations
+       WHERE email_normalized = ?1 AND group_email = ?2 LIMIT 1`
+    )
+    .bind(emailNormalized, cleanGroup)
+    .first();
+  return formatPlayTesterRegistrationRow(row);
+}
+
+export async function listPlayTesterRegistrationsFromDb(
+  db,
+  { groupEmail = null, status = null, limit = 100, offset = 0 } = {}
+) {
+  await ensureQuestionsSchema(db);
+  const safeLimit = Math.min(200, Math.max(1, Number(limit) || 100));
+  const safeOffset = Math.max(0, Number(offset) || 0);
+  const conditions = [];
+  const bindings = [];
+
+  const cleanGroup = String(groupEmail ?? "").trim().toLowerCase();
+  if (cleanGroup) {
+    bindings.push(cleanGroup);
+    conditions.push(`group_email = ?${bindings.length}`);
+  }
+  const cleanStatus = String(status ?? "").trim();
+  if (cleanStatus) {
+    bindings.push(cleanStatus);
+    conditions.push(`status = ?${bindings.length}`);
+  }
+
+  const whereSql = conditions.length > 0 ? `WHERE ${conditions.join(" AND ")}` : "";
+  const countRow = await (
+    bindings.length > 0
+      ? db.prepare(`SELECT COUNT(*) AS cnt FROM play_tester_registrations ${whereSql}`).bind(...bindings)
+      : db.prepare(`SELECT COUNT(*) AS cnt FROM play_tester_registrations`)
+  ).first();
+
+  const listBindings = [...bindings, safeLimit, safeOffset];
+  const res = await db
+    .prepare(
+      `SELECT * FROM play_tester_registrations
+       ${whereSql}
+       ORDER BY updated_at DESC, id DESC
+       LIMIT ?${bindings.length + 1} OFFSET ?${bindings.length + 2}`
+    )
+    .bind(...listBindings)
+    .all();
+
+  return {
+    total: Number(countRow?.cnt ?? 0),
+    limit: safeLimit,
+    offset: safeOffset,
+    registrations: (res?.results || []).map(formatPlayTesterRegistrationRow).filter(Boolean),
+  };
+}
+
+function safeParseJsonObject(raw, fallback = {}) {
+  if (!raw || typeof raw !== "string") return fallback;
+  try {
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : fallback;
+  } catch {
+    return fallback;
+  }
+}
+
+function formatIapProductRow(row) {
+  if (!row) return null;
+  return {
+    sku: String(row.sku || ""),
+    productType: row.product_type === "subscription" ? "subscription" : "inapp",
+    status: row.status === "inactive" ? "inactive" : "active",
+    title: String(row.title || row.sku || ""),
+    description: String(row.description || ""),
+    priceMicros: Number(row.price_micros ?? 0),
+    currency: String(row.currency || "KRW").toUpperCase(),
+    formattedPrice: String(row.formatted_price || ""),
+    purchaseType: String(row.purchase_type || "managedUserPurchase"),
+    defaultLanguage: String(row.default_language || "ko-KR"),
+    listings: safeParseJsonObject(row.listings_json, {}),
+    rawDetails: safeParseJsonObject(row.raw_json, {}),
+    syncedAt: row.synced_at || null,
+    updatedAt: row.updated_at || null,
+  };
+}
+
+export async function upsertIapProductsInDb(
+  db,
+  products,
+  { syncedAt = new Date().toISOString(), markMissingInactive = false } = {}
+) {
+  await ensureQuestionsSchema(db);
+  const items = Array.isArray(products) ? products.filter((item) => item && item.sku) : [];
+  const statements = [];
+
+  for (const item of items) {
+    const sku = String(item.sku).trim();
+    if (!sku) continue;
+    statements.push(
+      db
+        .prepare(
+          `INSERT INTO iap_products (
+             sku, product_type, status, title, description, price_micros, currency, formatted_price,
+             purchase_type, default_language, listings_json, raw_json, synced_at, updated_at
+           ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, datetime('now'))
+           ON CONFLICT(sku) DO UPDATE SET
+             product_type = excluded.product_type,
+             status = excluded.status,
+             title = excluded.title,
+             description = excluded.description,
+             price_micros = excluded.price_micros,
+             currency = excluded.currency,
+             formatted_price = excluded.formatted_price,
+             purchase_type = excluded.purchase_type,
+             default_language = excluded.default_language,
+             listings_json = excluded.listings_json,
+             raw_json = excluded.raw_json,
+             synced_at = excluded.synced_at,
+             updated_at = datetime('now')`
+        )
+        .bind(
+          sku,
+          item.productType === "subscription" ? "subscription" : "inapp",
+          item.status === "inactive" ? "inactive" : "active",
+          String(item.title || sku).trim(),
+          String(item.description || "").trim(),
+          Number(item.priceMicros ?? 0),
+          String(item.currency || "KRW").toUpperCase(),
+          String(item.formattedPrice || ""),
+          String(item.purchaseType || "managedUserPurchase"),
+          String(item.defaultLanguage || "ko-KR"),
+          JSON.stringify(item.listings && typeof item.listings === "object" ? item.listings : {}),
+          JSON.stringify(item.rawDetails && typeof item.rawDetails === "object" ? item.rawDetails : {}),
+          String(syncedAt)
+        )
+    );
+  }
+
+  let inactivatedCount = 0;
+  if (markMissingInactive) {
+    const activeSkus = items.map((item) => String(item.sku).trim()).filter(Boolean);
+    if (activeSkus.length > 0) {
+      const placeholders = activeSkus.map((_, idx) => `?${idx + 1}`).join(", ");
+      const res = await db
+        .prepare(
+          `UPDATE iap_products
+           SET status = 'inactive', synced_at = ?${activeSkus.length + 1}, updated_at = datetime('now')
+           WHERE status != 'inactive' AND sku NOT IN (${placeholders})`
+        )
+        .bind(...activeSkus, String(syncedAt))
+        .run();
+      inactivatedCount = Number(res?.meta?.changes ?? 0);
+    } else {
+      const res = await db
+        .prepare(
+          `UPDATE iap_products
+           SET status = 'inactive', synced_at = ?1, updated_at = datetime('now')
+           WHERE status != 'inactive'`
+        )
+        .bind(String(syncedAt))
+        .run();
+      inactivatedCount = Number(res?.meta?.changes ?? 0);
+    }
+  }
+
+  if (statements.length > 0) {
+    await db.batch(statements);
+  }
+
+  return { savedCount: statements.length, inactivatedCount };
+}
+
+export async function listIapProductsFromDb(db, { activeOnly = false, productType = null } = {}) {
+  await ensureQuestionsSchema(db);
+  const conditions = [];
+  const bindings = [];
+
+  if (activeOnly) {
+    conditions.push(`status = 'active'`);
+  }
+  if (productType === "inapp" || productType === "subscription") {
+    bindings.push(productType);
+    conditions.push(`product_type = ?${bindings.length}`);
+  }
+
+  const whereSql = conditions.length > 0 ? `WHERE ${conditions.join(" AND ")}` : "";
+  const stmt =
+    bindings.length > 0
+      ? db.prepare(`SELECT * FROM iap_products ${whereSql} ORDER BY product_type ASC, sku ASC`).bind(...bindings)
+      : db.prepare(`SELECT * FROM iap_products ${whereSql} ORDER BY product_type ASC, sku ASC`);
+  const res = await stmt.all();
+  return (res?.results || []).map(formatIapProductRow).filter(Boolean);
+}
+
+export async function countIapProductsInDb(db) {
+  await ensureQuestionsSchema(db);
+  const row = await db.prepare("SELECT COUNT(*) AS cnt FROM iap_products").first();
+  return Number(row?.cnt ?? 0);
+}
+
+export async function getIapLastSyncedAtFromDb(db) {
+  await ensureQuestionsSchema(db);
+  const row = await db.prepare("SELECT MAX(synced_at) AS last_synced_at FROM iap_products").first();
+  return row?.last_synced_at ? String(row.last_synced_at) : null;
+}
 

@@ -4,9 +4,29 @@
  * so both `/openapi.json` and `/docs` stay in sync for frontend developers.
  */
 
-export const API_VERSION = "1.69.0";
+export const API_VERSION = "1.71.0";
 
 export const API_CHANGELOG = [
+  {
+    version: "1.71.0",
+    date: "2026-12-29",
+    summary: "Google Play 인앱결제(IAP) 상품 정보 캐시(DB + 메모리) 조회 및 관리자 동기화 API 추가",
+    changes: [
+      "서버 기동 시점(로컬 Express 기동 및 Worker 콜드 스타트)에 D1 iap_products 또는 Google Play Developer API(androidpublisher v3)에서 인앱/구독 상품을 메모리 캐시로 로드",
+      "GET /api/iap/products (별칭: /api/payments/products, /api/store/products) 및 GET /api/iap/products/{sku}: 메모리 캐시에서 활성 상품 목록/상세를 즉시 반환 (?type=inapp|subscription, ?lang=ko-KR)",
+      "GET /api/admin/iap/status, GET /api/admin/iap/products, POST /api/admin/iap/sync, POST /api/admin/iap/cache/reload: 관리자 전용 상태 확인, Google Play 콘솔 최신 상품 수동 동기화(D1·KV 미러·메모리 즉시 갱신 및 누락 상품 비활성화 옵션), DB→메모리 캐시 재로드",
+    ],
+  },
+  {
+    version: "1.70.0",
+    date: "2026-12-27",
+    summary: "Play Console(Google Groups) 테스터 이메일 등록·삭제·트랙 그룹 연결 관리자 API 추가",
+    changes: [
+      "GET /api/admin/play-testers/status: Google 서비스 계정, 대상 Google Group 이메일(GOOGLE_PLAY_TESTER_GROUP_EMAIL), Play 패키지명(GOOGLE_PLAY_PACKAGE_NAME), 트랙(GOOGLE_PLAY_TRACK), Workspace 관리자 위임(GOOGLE_WORKSPACE_ADMIN_EMAIL) 연동 준비 상태 조회",
+      "GET / POST / DELETE /api/admin/play-testers: Google Workspace/Cloud Identity 그룹에 테스터 이메일 추가(단건/배치 최대 50개)·제거 및 D1 play_tester_registrations 이력 관리(?live=true로 실시간 그룹 멤버 조회 지원)",
+      "GET / PUT / PATCH /api/admin/play-testers/track-groups: Google Play Developer API(androidpublisher v3 edits.testers)를 통해 테스트 트랙에 연결된 Google Groups 조회 및 연결(merge/replace)",
+    ],
+  },
   {
     version: "1.69.0",
     date: "2026-12-27",
@@ -3736,6 +3756,236 @@ export function getOpenApiSpec(serverOrigin = "") {
               description: "관리자 인증 실패",
               content: { "application/json": { schema: { $ref: "#/components/schemas/ErrorResponse" } } },
             },
+          },
+        },
+      },
+      "/api/admin/play-testers/status": {
+        get: {
+          tags: ["Admin"],
+          operationId: "adminGetPlayTestersStatus",
+          summary: "[관리자] Play Console / Google Group 테스터 연동 상태 조회",
+          description:
+            "기존 Google/Firebase 서비스 계정 키 및 `GOOGLE_PLAY_TESTER_GROUP_EMAIL`, `GOOGLE_PLAY_PACKAGE_NAME`, `GOOGLE_PLAY_TRACK`, `GOOGLE_WORKSPACE_ADMIN_EMAIL` 설정 상태를 확인합니다.",
+          security: [{ BearerAuth: [] }],
+          responses: {
+            200: { description: "연동 상태 조회 성공" },
+            401: { description: "관리자 인증 실패", content: { "application/json": { schema: { $ref: "#/components/schemas/ErrorResponse" } } } },
+          },
+        },
+      },
+      "/api/admin/play-testers": {
+        get: {
+          tags: ["Admin"],
+          operationId: "adminListPlayTesters",
+          summary: "[관리자] 등록된 Play 테스터 이력 및 Google Group 멤버 조회",
+          description:
+            "D1 `play_tester_registrations` 등록 이력을 반환하며, `?live=true` 전달 시 Google Admin SDK Directory API로 실제 그룹 멤버 목록(`liveGroup`)을 함께 조회합니다.",
+          security: [{ BearerAuth: [] }],
+          parameters: [
+            { name: "groupEmail", in: "query", required: false, schema: { type: "string" } },
+            { name: "status", in: "query", required: false, schema: { type: "string", enum: ["added", "already_member", "failed", "removed"] } },
+            { name: "live", in: "query", required: false, schema: { type: "boolean", default: false } },
+          ],
+          responses: {
+            200: { description: "테스터 목록 조회 성공" },
+            401: { description: "관리자 인증 실패", content: { "application/json": { schema: { $ref: "#/components/schemas/ErrorResponse" } } } },
+          },
+        },
+        post: {
+          tags: ["Admin"],
+          operationId: "adminAddPlayTesters",
+          summary: "[관리자] Play Console 연동 Google Group에 테스터 이메일 추가",
+          description:
+            "Google Workspace/Cloud Identity 그룹에 단건(`email`) 또는 다건(`emails`, 최대 50개)의 테스터 이메일을 추가하고 D1 이력에 저장합니다. (무료 개인 `@googlegroups.com` 그룹은 Google API 정책상 멤버 추가가 불가해 안내 메시지와 함께 실패 상태를 반환합니다.)",
+          security: [{ BearerAuth: [] }],
+          requestBody: {
+            required: true,
+            content: {
+              "application/json": {
+                schema: {
+                  type: "object",
+                  properties: {
+                    email: { type: "string", format: "email", example: "tester@gmail.com" },
+                    emails: { type: "array", items: { type: "string", format: "email" } },
+                    groupEmail: { type: "string", format: "email", description: "생략 시 GOOGLE_PLAY_TESTER_GROUP_EMAIL 사용" },
+                    role: { type: "string", enum: ["MEMBER", "MANAGER", "OWNER"], default: "MEMBER" },
+                  },
+                },
+              },
+            },
+          },
+          responses: {
+            200: { description: "테스터 추가 성공" },
+            207: { description: "배치 요청 중 일부 성공/일부 실패" },
+            400: { description: "유효하지 않은 이메일/그룹 입력", content: { "application/json": { schema: { $ref: "#/components/schemas/ErrorResponse" } } } },
+            401: { description: "관리자 인증 실패", content: { "application/json": { schema: { $ref: "#/components/schemas/ErrorResponse" } } } },
+          },
+        },
+        delete: {
+          tags: ["Admin"],
+          operationId: "adminRemovePlayTester",
+          summary: "[관리자] Google Group에서 테스터 이메일 제거",
+          security: [{ BearerAuth: [] }],
+          requestBody: {
+            required: false,
+            content: {
+              "application/json": {
+                schema: {
+                  type: "object",
+                  properties: {
+                    email: { type: "string", format: "email" },
+                    groupEmail: { type: "string", format: "email" },
+                  },
+                },
+              },
+            },
+          },
+          responses: {
+            200: { description: "테스터 제거 성공" },
+            400: { description: "유효하지 않은 입력", content: { "application/json": { schema: { $ref: "#/components/schemas/ErrorResponse" } } } },
+          },
+        },
+      },
+      "/api/admin/play-testers/track-groups": {
+        get: {
+          tags: ["Admin"],
+          operationId: "adminGetPlayTrackTesterGroups",
+          summary: "[관리자] Play Console 테스트 트랙에 연결된 Google Groups 조회",
+          security: [{ BearerAuth: [] }],
+          parameters: [
+            { name: "packageName", in: "query", required: false, schema: { type: "string" } },
+            { name: "track", in: "query", required: false, schema: { type: "string", example: "internal" } },
+          ],
+          responses: {
+            200: { description: "트랙 그룹 조회 성공" },
+          },
+        },
+        put: {
+          tags: ["Admin"],
+          operationId: "adminUpdatePlayTrackTesterGroups",
+          summary: "[관리자] Play Console 테스트 트랙에 Google Group 연결·갱신",
+          security: [{ BearerAuth: [] }],
+          requestBody: {
+            required: true,
+            content: {
+              "application/json": {
+                schema: {
+                  type: "object",
+                  properties: {
+                    packageName: { type: "string", example: "com.example.auctionquiz" },
+                    track: { type: "string", example: "internal" },
+                    googleGroups: { type: "array", items: { type: "string", format: "email" } },
+                    mode: { type: "string", enum: ["merge", "replace"], default: "merge" },
+                  },
+                },
+              },
+            },
+          },
+          responses: {
+            200: { description: "트랙 그룹 연결 성공" },
+          },
+        },
+      },
+      "/api/iap/products": {
+        get: {
+          tags: ["System"],
+          operationId: "listIapProducts",
+          summary: "인앱결제(IAP) 활성 상품 목록 조회 (메모리 캐시)",
+          description:
+            "서버 기동 시점에 DB(`iap_products`) 및 Google Play 콘솔에서 적재된 인메모리 캐시에서 활성 상품 목록을 지연 없이 반환합니다. (`/api/payments/products`, `/api/store/products` 별칭 동일 지원)",
+          parameters: [
+            { name: "type", in: "query", required: false, schema: { type: "string", enum: ["inapp", "subscription"] } },
+            { name: "lang", in: "query", required: false, schema: { type: "string", example: "ko-KR" } },
+          ],
+          responses: {
+            200: { description: "활성 상품 목록 조회 성공 (source: memory)" },
+          },
+        },
+      },
+      "/api/iap/products/{sku}": {
+        get: {
+          tags: ["System"],
+          operationId: "getIapProductBySku",
+          summary: "인앱결제(IAP) 단건 상품 상세 조회 (메모리 캐시)",
+          description: "메모리 캐시에서 SKU에 해당하는 활성 상품 정보를 반환합니다.",
+          parameters: [
+            { name: "sku", in: "path", required: true, schema: { type: "string", example: "remove_ads_forever" } },
+            { name: "lang", in: "query", required: false, schema: { type: "string", example: "ko-KR" } },
+          ],
+          responses: {
+            200: { description: "상품 상세 조회 성공" },
+            404: { description: "상품 없음", content: { "application/json": { schema: { $ref: "#/components/schemas/ErrorResponse" } } } },
+          },
+        },
+      },
+      "/api/admin/iap/status": {
+        get: {
+          tags: ["Admin"],
+          operationId: "adminGetIapStatus",
+          summary: "[관리자] Google Play 인앱결제 연동 및 캐시 상태 조회",
+          security: [{ BearerAuth: [] }],
+          responses: {
+            200: { description: "연동/DB/메모리 캐시 상태 조회 성공" },
+            401: { description: "관리자 인증 실패" },
+          },
+        },
+      },
+      "/api/admin/iap/products": {
+        get: {
+          tags: ["Admin"],
+          operationId: "adminListIapProducts",
+          summary: "[관리자] 인앱결제 전체 상품 조회 (비활성 포함)",
+          security: [{ BearerAuth: [] }],
+          parameters: [
+            { name: "source", in: "query", required: false, schema: { type: "string", enum: ["memory", "db"], default: "memory" } },
+            { name: "includeInactive", in: "query", required: false, schema: { type: "boolean", default: true } },
+            { name: "includeRaw", in: "query", required: false, schema: { type: "boolean", default: false } },
+            { name: "type", in: "query", required: false, schema: { type: "string", enum: ["inapp", "subscription"] } },
+          ],
+          responses: {
+            200: { description: "관리자 상품 목록 조회 성공" },
+          },
+        },
+      },
+      "/api/admin/iap/sync": {
+        post: {
+          tags: ["Admin"],
+          operationId: "adminSyncIapProducts",
+          summary: "[관리자] Google Play 콘솔 상품정보 동기화 (Google → DB + 메모리 + KV)",
+          description:
+            "Google Play Developer API(`inappproducts`, `subscriptions`)에서 최신 상품 정보를 받아 D1 `iap_products`, KV 미러, 현재 인스턴스 메모리 캐시를 즉시 갱신합니다.",
+          security: [{ BearerAuth: [] }],
+          requestBody: {
+            required: false,
+            content: {
+              "application/json": {
+                schema: {
+                  type: "object",
+                  properties: {
+                    packageName: { type: "string", example: "com.example.auctionquiz" },
+                    markMissingInactive: { type: "boolean", default: true },
+                    includeRaw: { type: "boolean", default: false },
+                  },
+                },
+              },
+            },
+          },
+          responses: {
+            200: { description: "동기화 성공" },
+            400: { description: "설정 누락 또는 잘못된 패키지명" },
+            502: { description: "Google Play API 오류" },
+          },
+        },
+      },
+      "/api/admin/iap/cache/reload": {
+        post: {
+          tags: ["Admin"],
+          operationId: "adminReloadIapCacheFromDb",
+          summary: "[관리자] DB(iap_products)에서 메모리 캐시 재로드",
+          description: "Google API를 호출하지 않고 현재 DB에 저장된 상품 목록을 메모리 캐시로 다시 적재합니다.",
+          security: [{ BearerAuth: [] }],
+          responses: {
+            200: { description: "재로드 성공" },
           },
         },
       },

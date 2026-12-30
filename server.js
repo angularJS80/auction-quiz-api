@@ -3,6 +3,7 @@ import { DatabaseSync } from 'node:sqlite';
 import fs from 'node:fs';
 import path from 'node:path';
 import worker from './src/index.js';
+import { initializeIapProductsCache } from './src/iap.js';
 
 function loadLocalEnvFile(filename) {
   const filePath = path.resolve(process.cwd(), filename);
@@ -106,6 +107,15 @@ const env = {
   FIREBASE_PROJECT_ID: process.env.FIREBASE_PROJECT_ID || localEnv.FIREBASE_PROJECT_ID || "",
   FIREBASE_CLIENT_EMAIL: process.env.FIREBASE_CLIENT_EMAIL || localEnv.FIREBASE_CLIENT_EMAIL || "",
   FIREBASE_PRIVATE_KEY: process.env.FIREBASE_PRIVATE_KEY || localEnv.FIREBASE_PRIVATE_KEY || "",
+  GOOGLE_SERVICE_ACCOUNT_JSON: process.env.GOOGLE_SERVICE_ACCOUNT_JSON || localEnv.GOOGLE_SERVICE_ACCOUNT_JSON || "",
+  GOOGLE_PLAY_SERVICE_ACCOUNT_JSON: process.env.GOOGLE_PLAY_SERVICE_ACCOUNT_JSON || localEnv.GOOGLE_PLAY_SERVICE_ACCOUNT_JSON || "",
+  GOOGLE_PROJECT_ID: process.env.GOOGLE_PROJECT_ID || localEnv.GOOGLE_PROJECT_ID || "",
+  GOOGLE_CLIENT_EMAIL: process.env.GOOGLE_CLIENT_EMAIL || localEnv.GOOGLE_CLIENT_EMAIL || "",
+  GOOGLE_PRIVATE_KEY: process.env.GOOGLE_PRIVATE_KEY || localEnv.GOOGLE_PRIVATE_KEY || "",
+  GOOGLE_PLAY_PACKAGE_NAME: process.env.GOOGLE_PLAY_PACKAGE_NAME || localEnv.GOOGLE_PLAY_PACKAGE_NAME || "",
+  GOOGLE_PLAY_TRACK: process.env.GOOGLE_PLAY_TRACK || localEnv.GOOGLE_PLAY_TRACK || "internal",
+  GOOGLE_PLAY_TESTER_GROUP_EMAIL: process.env.GOOGLE_PLAY_TESTER_GROUP_EMAIL || localEnv.GOOGLE_PLAY_TESTER_GROUP_EMAIL || "",
+  GOOGLE_WORKSPACE_ADMIN_EMAIL: process.env.GOOGLE_WORKSPACE_ADMIN_EMAIL || localEnv.GOOGLE_WORKSPACE_ADMIN_EMAIL || "",
   FRONTEND_APP_URL: process.env.FRONTEND_APP_URL || localEnv.FRONTEND_APP_URL || "https://auction-quiz.unbone80.workers.dev",
   FCM_REMINDER_KST_HOUR: process.env.FCM_REMINDER_KST_HOUR || localEnv.FCM_REMINDER_KST_HOUR || "19",
   IS_START_SYNC_TO_KV: process.env.IS_START_SYNC_TO_KV || localEnv.IS_START_SYNC_TO_KV || "false",
@@ -161,6 +171,13 @@ app.use(async (req, res) => {
 
 app.listen(PORT, '0.0.0.0', () => {
   console.log(`Auction Quiz API dev server running on http://0.0.0.0:${PORT}`);
+  initializeIapProductsCache(env)
+    .then((items) => {
+      console.log(`[IAP] Startup cache initialized (${Array.isArray(items) ? items.length : 0} products)`);
+    })
+    .catch((err) => {
+      console.warn("[IAP] Startup cache init warning:", err?.message || err);
+    });
 });
 
 // Run scheduled check every 60s in local dev so auto-generation config works locally too

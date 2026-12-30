@@ -118,6 +118,8 @@ import {
   upsertGlossaryTermToDb,
   upsertUserNotificationSettingsAndTokenInDb,
   validateGlossaryTermInput,
+  upsertPlayTesterRegistrationInDb,
+  listPlayTesterRegistrationsFromDb,
 } from "./db.js";
 import {
   buildCommentReplyPushPayload,
@@ -125,6 +127,27 @@ import {
   isFcmConfigured,
   sendFcmNotificationToTokens,
 } from "./fcm.js";
+import {
+  addMemberToGoogleGroup,
+  getPlayTestersConfigStatus,
+  getPlayTrackTesterGroups,
+  listGoogleGroupMembers,
+  normalizeTesterEmail,
+  removeMemberFromGoogleGroup,
+  updatePlayTrackTesterGroups,
+} from "./playTesters.js";
+import {
+  formatAdminIapProduct,
+  formatPublicIapProduct,
+  getIapConfigStatus,
+  getIapLastSyncedAt,
+  getIapMemoryCache,
+  initializeIapProductsCache,
+  isIapMemoryCacheLoaded,
+  reloadIapMemoryCacheFromDb,
+  syncIapProductsFromGoogle,
+} from "./iap.js";
+import { listIapProductsFromDb } from "./db.js";
 
 const CORS_HEADERS = {
   "Access-Control-Allow-Origin": "*",
@@ -3745,6 +3768,22 @@ export default {
       await maybeRunStartupKvSync(env);
     }
 
+    if (
+      env.DB &&
+      url.pathname.startsWith("/api/") &&
+      url.pathname !== "/api/openapi.json" &&
+      !isIapMemoryCacheLoaded()
+    ) {
+      const warmupTask = initializeIapProductsCache(env).catch((err) => {
+        console.warn("[IAP] cold-start warmup warning:", err?.message || err);
+      });
+      if (url.pathname.startsWith("/api/iap/") || url.pathname.startsWith("/api/payments/") || url.pathname.startsWith("/api/store/")) {
+        await warmupTask;
+      } else if (ctx && typeof ctx.waitUntil === "function") {
+        ctx.waitUntil(warmupTask);
+      }
+    }
+
     if ((url.pathname === "/" || url.pathname === "/docs") && request.method === "GET") {
       const spec = getOpenApiSpec(url.origin);
       return htmlResponse(renderDocsHtml(spec));
@@ -3759,6 +3798,88 @@ export default {
 
     if (url.pathname === "/health" && request.method === "GET") {
       return jsonResponse({ ok: true, service: "auction-quiz-api" });
+    }
+
+    if (
+      (url.pathname === "/api/iap/products" ||
+        url.pathname === "/api/payments/products" ||
+        url.pathname === "/api/store/products") &&
+      request.method === "GET"
+    ) {
+      try {
+        if (!isIapMemoryCacheLoaded()) {
+          await initializeIapProductsCache(env);
+        }
+        const rawType = String(url.searchParams.get("type") || "").trim().toLowerCase();
+        const productType = rawType === "inapp" || rawType === "subscription" ? rawType : null;
+        const lang = url.searchParams.get("lang") || null;
+
+        const cachedItems = getIapMemoryCache({ activeOnly: true, productType }) || [];
+        const products = cachedItems.map((item) => formatPublicIapProduct(item, { lang })).filter(Boolean);
+
+        return jsonResponse(
+          {
+            ok: true,
+            source: "memory",
+            syncedAt: getIapLastSyncedAt(),
+            count: products.length,
+            products,
+          },
+          200,
+          { "Cache-Control": "public, max-age=30" }
+        );
+      } catch (err) {
+        return jsonResponse(
+          {
+            ok: false,
+            error: "인앱결제 상품 목록을 조회하는 중 오류가 발생했습니다.",
+            detail: err instanceof Error ? err.message : String(err),
+          },
+          500
+        );
+      }
+    }
+
+    const iapDetailMatch = url.pathname.match(/^\/api\/(?:iap|payments|store)\/products\/([^/]+)$/);
+    if (iapDetailMatch && request.method === "GET") {
+      try {
+        if (!isIapMemoryCacheLoaded()) {
+          await initializeIapProductsCache(env);
+        }
+        const sku = decodeURIComponent(iapDetailMatch[1]).trim();
+        const lang = url.searchParams.get("lang") || null;
+        const cachedItems = getIapMemoryCache({ activeOnly: true }) || [];
+        const found = cachedItems.find((item) => item.sku === sku);
+        if (!found) {
+          return jsonResponse(
+            {
+              ok: false,
+              error: `상품(${sku})을 찾을 수 없습니다.`,
+              code: "IAP_PRODUCT_NOT_FOUND",
+            },
+            404
+          );
+        }
+        return jsonResponse(
+          {
+            ok: true,
+            source: "memory",
+            syncedAt: getIapLastSyncedAt(),
+            product: formatPublicIapProduct(found, { lang }),
+          },
+          200,
+          { "Cache-Control": "public, max-age=30" }
+        );
+      } catch (err) {
+        return jsonResponse(
+          {
+            ok: false,
+            error: "인앱결제 상품 상세 정보를 조회하는 중 오류가 발생했습니다.",
+            detail: err instanceof Error ? err.message : String(err),
+          },
+          500
+        );
+      }
     }
 
     if (
@@ -9245,6 +9366,421 @@ export default {
             ...(status === 500 ? { detail: err instanceof Error ? err.message : String(err) } : {}),
           },
           status
+        );
+      }
+    }
+
+    if (url.pathname === "/api/admin/play-testers/status" && request.method === "GET") {
+      try {
+        const status = getPlayTestersConfigStatus(env);
+        return jsonResponse({
+          ok: true,
+          ...status,
+        });
+      } catch (err) {
+        return jsonResponse(
+          {
+            ok: false,
+            error: "Play 테스터 연동 상태를 확인하는 중 오류가 발생했습니다.",
+            detail: err instanceof Error ? err.message : String(err),
+          },
+          500
+        );
+      }
+    }
+
+    if (url.pathname === "/api/admin/play-testers" && request.method === "GET") {
+      try {
+        const groupEmailRaw = url.searchParams.get("groupEmail") || url.searchParams.get("group_email") || "";
+        const targetGroup = groupEmailRaw ? normalizeTesterEmail(groupEmailRaw) : null;
+        if (groupEmailRaw && !targetGroup) {
+          return jsonResponse({ ok: false, error: "유효한 groupEmail 형식이 아닙니다." }, 400);
+        }
+        const statusFilter = (url.searchParams.get("status") ?? "").trim() || null;
+        const limit = Math.min(200, Math.max(1, parseInt(url.searchParams.get("limit") || "100", 10) || 100));
+        const offset = Math.max(0, parseInt(url.searchParams.get("offset") || "0", 10) || 0);
+        const includeLive = ["true", "1", "yes"].includes(
+          String(url.searchParams.get("live") ?? "").trim().toLowerCase()
+        );
+
+        const dbResult = await listPlayTesterRegistrationsFromDb(env.DB, {
+          groupEmail: targetGroup,
+          status: statusFilter,
+          limit,
+          offset,
+        });
+
+        let liveGroup = null;
+        let liveError = null;
+        if (includeLive) {
+          try {
+            liveGroup = await listGoogleGroupMembers(env, {
+              groupEmail: targetGroup || undefined,
+            });
+          } catch (err) {
+            liveError = err instanceof Error ? err.message : String(err);
+          }
+        }
+
+        return jsonResponse({
+          ok: true,
+          config: getPlayTestersConfigStatus(env),
+          ...dbResult,
+          ...(includeLive ? { liveGroup, ...(liveError ? { liveError } : {}) } : {}),
+        });
+      } catch (err) {
+        const status =
+          err && typeof err === "object" && typeof err.status === "number" ? err.status : 500;
+        return jsonResponse(
+          {
+            ok: false,
+            error: status !== 500 ? err.message : "Play 테스터 목록을 조회하는 중 오류가 발생했습니다.",
+            ...(status === 500 ? { detail: err instanceof Error ? err.message : String(err) } : {}),
+          },
+          status
+        );
+      }
+    }
+
+    if (url.pathname === "/api/admin/play-testers" && request.method === "POST") {
+      try {
+        const body = await request.json().catch(() => null);
+        if (!body || typeof body !== "object" || Array.isArray(body)) {
+          return jsonResponse({ ok: false, error: "JSON 객체 형식의 요청 본문이 필요합니다." }, 400);
+        }
+
+        const rawList = Array.isArray(body.emails)
+          ? body.emails
+          : body.email
+            ? [body.email]
+            : [];
+        if (rawList.length === 0) {
+          return jsonResponse(
+            { ok: false, error: "등록할 테스터 이메일(email 또는 emails 배열)을 입력해 주세요." },
+            400
+          );
+        }
+        if (rawList.length > 50) {
+          return jsonResponse(
+            { ok: false, error: "한 번에 최대 50개의 이메일만 등록할 수 있습니다." },
+            400
+          );
+        }
+
+        const normalizedEmails = [];
+        for (const item of rawList) {
+          const email = normalizeTesterEmail(item);
+          if (!email) {
+            return jsonResponse(
+              { ok: false, error: `유효하지 않은 이메일 형식입니다: ${String(item ?? "")}` },
+              400
+            );
+          }
+          if (!normalizedEmails.includes(email)) {
+            normalizedEmails.push(email);
+          }
+        }
+
+        const rawGroup = body.groupEmail ?? body.group_email ?? null;
+        if (rawGroup !== null && rawGroup !== undefined && String(rawGroup).trim() !== "" && !normalizeTesterEmail(rawGroup)) {
+          return jsonResponse({ ok: false, error: "유효한 groupEmail 형식이 아닙니다." }, 400);
+        }
+
+        const requestedBy = adminAuth?.sub || adminAuth?.userKey || "admin";
+        const role = String(body.role ?? "MEMBER").trim().toUpperCase();
+        const adminEmail = body.adminEmail ?? body.admin_email ?? null;
+
+        const results = [];
+        for (const email of normalizedEmails) {
+          const addRes = await addMemberToGoogleGroup(env, {
+            email,
+            groupEmail: rawGroup ? String(rawGroup).trim() : null,
+            role,
+            adminEmail,
+          });
+          await upsertPlayTesterRegistrationInDb(env.DB, {
+            email: addRes.email,
+            groupEmail: addRes.groupEmail,
+            role: addRes.role || role,
+            status: addRes.ok ? addRes.status : "failed",
+            provider: addRes.provider || "admin_sdk",
+            errorMessage: addRes.ok ? null : addRes.error,
+            requestedBy,
+          }).catch(() => null);
+          results.push(addRes);
+        }
+
+        const successCount = results.filter((r) => r.ok).length;
+        const failedResults = results.filter((r) => !r.ok);
+        const failedCount = failedResults.length;
+
+        const httpStatus =
+          failedCount === 0
+            ? 200
+            : successCount > 0
+              ? 207
+              : failedResults[0]?.httpStatus >= 400 && failedResults[0]?.httpStatus < 500
+                ? failedResults[0].httpStatus
+                : 502;
+
+        return jsonResponse(
+          {
+            ok: failedCount === 0,
+            totalCount: results.length,
+            successCount,
+            failedCount,
+            ...(failedCount > 0 ? { error: failedResults[0]?.error } : {}),
+            results,
+          },
+          httpStatus
+        );
+      } catch (err) {
+        const status =
+          err && typeof err === "object" && typeof err.status === "number" ? err.status : 500;
+        return jsonResponse(
+          {
+            ok: false,
+            error: status !== 500 ? err.message : "Play 테스터 이메일 추가 중 오류가 발생했습니다.",
+            ...(status === 500 ? { detail: err instanceof Error ? err.message : String(err) } : {}),
+          },
+          status
+        );
+      }
+    }
+
+    if (url.pathname === "/api/admin/play-testers" && request.method === "DELETE") {
+      try {
+        const body = await request.json().catch(() => null);
+        const rawEmail = body?.email ?? url.searchParams.get("email") ?? "";
+        const cleanEmail = normalizeTesterEmail(rawEmail);
+        if (!cleanEmail) {
+          return jsonResponse({ ok: false, error: "삭제할 유효한 테스터 이메일(email)이 필요합니다." }, 400);
+        }
+
+        const rawGroup = body?.groupEmail ?? body?.group_email ?? url.searchParams.get("groupEmail") ?? null;
+        if (rawGroup !== null && rawGroup !== undefined && String(rawGroup).trim() !== "" && !normalizeTesterEmail(rawGroup)) {
+          return jsonResponse({ ok: false, error: "유효한 groupEmail 형식이 아닙니다." }, 400);
+        }
+
+        const requestedBy = adminAuth?.sub || adminAuth?.userKey || "admin";
+        const removeRes = await removeMemberFromGoogleGroup(env, {
+          email: cleanEmail,
+          groupEmail: rawGroup ? String(rawGroup).trim() : null,
+          adminEmail: body?.adminEmail ?? body?.admin_email ?? null,
+        });
+
+        await upsertPlayTesterRegistrationInDb(env.DB, {
+          email: removeRes.email,
+          groupEmail: removeRes.groupEmail,
+          status: removeRes.ok ? "removed" : "remove_failed",
+          errorMessage: removeRes.ok ? null : removeRes.error,
+          requestedBy,
+        }).catch(() => null);
+
+        if (!removeRes.ok) {
+          const status =
+            removeRes.httpStatus >= 400 && removeRes.httpStatus < 500 ? removeRes.httpStatus : 502;
+          return jsonResponse(removeRes, status);
+        }
+
+        return jsonResponse(removeRes);
+      } catch (err) {
+        const status =
+          err && typeof err === "object" && typeof err.status === "number" ? err.status : 500;
+        return jsonResponse(
+          {
+            ok: false,
+            error: status !== 500 ? err.message : "Play 테스터 제거 중 오류가 발생했습니다.",
+            ...(status === 500 ? { detail: err instanceof Error ? err.message : String(err) } : {}),
+          },
+          status
+        );
+      }
+    }
+
+    if (url.pathname === "/api/admin/play-testers/track-groups" && request.method === "GET") {
+      try {
+        const packageName = url.searchParams.get("packageName") || url.searchParams.get("package_name") || null;
+        const track = url.searchParams.get("track") || null;
+        const result = await getPlayTrackTesterGroups(env, { packageName, track });
+        return jsonResponse({ ok: true, ...result });
+      } catch (err) {
+        const status =
+          err && typeof err === "object" && typeof err.status === "number" ? err.status : 500;
+        return jsonResponse(
+          {
+            ok: false,
+            error: status !== 500 ? err.message : "Play Console 트랙 그룹을 조회하는 중 오류가 발생했습니다.",
+            ...(status === 500 ? { detail: err instanceof Error ? err.message : String(err) } : {}),
+          },
+          status
+        );
+      }
+    }
+
+    if (
+      url.pathname === "/api/admin/play-testers/track-groups" &&
+      (request.method === "PUT" || request.method === "PATCH")
+    ) {
+      try {
+        const body = await request.json().catch(() => null);
+        if (!body || typeof body !== "object" || Array.isArray(body)) {
+          return jsonResponse({ ok: false, error: "JSON 객체 형식의 요청 본문이 필요합니다." }, 400);
+        }
+        const result = await updatePlayTrackTesterGroups(env, {
+          packageName: body.packageName ?? body.package_name ?? null,
+          track: body.track ?? null,
+          googleGroups: body.googleGroups ?? body.google_groups ?? body.groupEmail ?? body.group_email,
+          mode: body.mode === "replace" ? "replace" : "merge",
+        });
+        return jsonResponse({ ok: true, ...result });
+      } catch (err) {
+        const status =
+          err && typeof err === "object" && typeof err.status === "number" ? err.status : 500;
+        return jsonResponse(
+          {
+            ok: false,
+            error: status !== 500 ? err.message : "Play Console 트랙 그룹을 업데이트하는 중 오류가 발생했습니다.",
+            ...(status === 500 ? { detail: err instanceof Error ? err.message : String(err) } : {}),
+          },
+          status
+        );
+      }
+    }
+
+    if (url.pathname === "/api/admin/iap/status" && request.method === "GET") {
+      try {
+        const status = await getIapConfigStatus(env);
+        return jsonResponse({
+          ok: true,
+          ...status,
+        });
+      } catch (err) {
+        return jsonResponse(
+          {
+            ok: false,
+            error: "인앱결제 연동 상태를 확인하는 중 오류가 발생했습니다.",
+            detail: err instanceof Error ? err.message : String(err),
+          },
+          500
+        );
+      }
+    }
+
+    if (url.pathname === "/api/admin/iap/products" && request.method === "GET") {
+      try {
+        const sourceParam = String(url.searchParams.get("source") || "memory").trim().toLowerCase();
+        const includeInactive = url.searchParams.get("includeInactive") !== "false";
+        const includeRaw = url.searchParams.get("includeRaw") === "true";
+        const rawType = String(url.searchParams.get("type") || "").trim().toLowerCase();
+        const productType = rawType === "inapp" || rawType === "subscription" ? rawType : null;
+
+        let items = [];
+        let actualSource = sourceParam === "db" ? "db" : "memory";
+        if (actualSource === "db") {
+          items = await listIapProductsFromDb(env.DB, {
+            activeOnly: !includeInactive,
+            productType,
+          });
+        } else {
+          if (!isIapMemoryCacheLoaded()) {
+            await initializeIapProductsCache(env);
+          }
+          items = getIapMemoryCache({ activeOnly: !includeInactive, productType }) || [];
+        }
+
+        const products = items
+          .map((item) => formatAdminIapProduct(item, { includeRaw }))
+          .filter(Boolean);
+
+        return jsonResponse(
+          {
+            ok: true,
+            source: actualSource,
+            syncedAt: getIapLastSyncedAt(),
+            count: products.length,
+            products,
+          },
+          200,
+          { "Cache-Control": "no-store" }
+        );
+      } catch (err) {
+        return jsonResponse(
+          {
+            ok: false,
+            error: "인앱결제 상품 목록(관리자)을 조회하는 중 오류가 발생했습니다.",
+            detail: err instanceof Error ? err.message : String(err),
+          },
+          500
+        );
+      }
+    }
+
+    if (url.pathname === "/api/admin/iap/sync" && request.method === "POST") {
+      try {
+        const body = await request.json().catch(() => ({}));
+        const safeBody = body && typeof body === "object" && !Array.isArray(body) ? body : {};
+        const packageName = safeBody.packageName ?? safeBody.package_name ?? null;
+        const markMissingInactive = safeBody.markMissingInactive !== false;
+        const includeRaw = safeBody.includeRaw === true;
+
+        const result = await syncIapProductsFromGoogle(env, {
+          packageName,
+          syncedBy: adminAuth?.sub || "admin",
+          markMissingInactive,
+        });
+
+        return jsonResponse(
+          {
+            ok: true,
+            packageName: result.packageName,
+            syncedCount: result.syncedCount,
+            savedToDbCount: result.savedToDbCount,
+            inactivatedCount: result.inactivatedCount,
+            warnings: result.warnings,
+            syncedAt: result.syncedAt,
+            products: result.products
+              .map((item) => formatAdminIapProduct(item, { includeRaw }))
+              .filter(Boolean),
+          },
+          200,
+          { "Cache-Control": "no-store" }
+        );
+      } catch (err) {
+        const status =
+          err && typeof err === "object" && typeof err.status === "number" ? err.status : 500;
+        return jsonResponse(
+          {
+            ok: false,
+            error: status !== 500 ? err.message : "Google Play 인앱결제 상품 동기화 중 오류가 발생했습니다.",
+            ...(status === 500 ? { detail: err instanceof Error ? err.message : String(err) } : {}),
+          },
+          status
+        );
+      }
+    }
+
+    if (url.pathname === "/api/admin/iap/cache/reload" && request.method === "POST") {
+      try {
+        const result = await reloadIapMemoryCacheFromDb(env);
+        return jsonResponse(
+          {
+            ok: true,
+            source: "db",
+            reloadedCount: result.count,
+            syncedAt: result.syncedAt,
+          },
+          200,
+          { "Cache-Control": "no-store" }
+        );
+      } catch (err) {
+        return jsonResponse(
+          {
+            ok: false,
+            error: "DB에서 인앱결제 메모리 캐시를 재로드하는 중 오류가 발생했습니다.",
+            detail: err instanceof Error ? err.message : String(err),
+          },
+          500
         );
       }
     }
