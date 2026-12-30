@@ -10132,6 +10132,28 @@ export async function upsertIapProductsInDb(
     const isInappActive =
       item.productType !== "subscription" &&
       (item.status === "inactive" ? "inactive" : "active") === "active";
+    if (isInappActive) {
+      const rawOptions = Array.isArray(item.rawDetails?.purchaseOptions)
+        ? item.rawDetails.purchaseOptions
+        : [];
+      for (const opt of rawOptions) {
+        const optId = String(opt?.purchaseOptionId || "").trim();
+        const optState = String(opt?.state || "ACTIVE").toUpperCase();
+        if (!optId || optState !== "ACTIVE") continue;
+        const optTrailing = extractOptionTrailingCount(optId);
+        if (optTrailing !== null && optTrailing <= 1000000) {
+          statements.push(
+            db
+              .prepare(
+                `INSERT OR IGNORE INTO iap_product_rules (
+                   sku, quota_key, grant_type, grant_count, unlimited_days, is_active, description, updated_at
+                 ) VALUES (?1, 'default', 'count', ?2, 0, 1, ?3, datetime('now'))`
+              )
+              .bind(optId, optTrailing, `옵션 ID 접미사(-${optTrailing}) 자동 등록 규칙`)
+          );
+        }
+      }
+    }
     const trailingCount = isInappActive ? extractSkuTrailingCount(sku) : null;
     if (trailingCount !== null && trailingCount <= 1000000) {
       statements.push(
@@ -10378,40 +10400,118 @@ export function extractSkuTrailingCount(sku) {
   return Number.isSafeInteger(n) && n > 0 ? n : null;
 }
 
-export async function resolveEffectiveIapProductRuleFromDb(db, sku) {
-  const cleanSku = String(sku ?? "").trim();
-  if (!cleanSku) return null;
+export function extractOptionTrailingCount(optionId) {
+  const match = String(optionId ?? "").trim().match(/-(\d+)$/);
+  if (!match) return null;
+  const n = Number(match[1]);
+  return Number.isSafeInteger(n) && n > 0 ? n : null;
+}
 
-  const dbRule = await getIapProductRuleFromDb(db, cleanSku);
-  if (dbRule) {
-    if (!dbRule.isActive) {
+export async function resolveEffectiveIapProductRuleFromDb(
+  db,
+  sku,
+  { optionId = null, offerId = null, productType = null } = {}
+) {
+  const cleanSku = String(sku ?? "").trim();
+  const cleanOptionId = String(optionId ?? "").trim();
+  const cleanOfferId = String(offerId ?? "").trim();
+  const isSubscription = String(productType ?? "").trim().toLowerCase() === "subscription";
+
+  if (!cleanSku && !cleanOptionId) return null;
+
+  // 1. When purchased product has an option (purchaseOptionId / basePlanId), look up SKU rule by optionId first
+  if (cleanOptionId) {
+    const optionCandidates = [];
+    if (cleanSku && cleanOfferId) {
+      optionCandidates.push(`${cleanSku}:${cleanOptionId}:${cleanOfferId}`);
+    }
+    if (cleanOfferId) {
+      optionCandidates.push(`${cleanOptionId}:${cleanOfferId}`);
+    }
+    if (cleanSku) {
+      optionCandidates.push(`${cleanSku}:${cleanOptionId}`);
+    }
+    optionCandidates.push(cleanOptionId);
+
+    for (const candidateKey of optionCandidates) {
+      const dbOptRule = await getIapProductRuleFromDb(db, candidateKey);
+      if (dbOptRule) {
+        return {
+          ...dbOptRule,
+          ruleSource: "db_option_rule",
+          matchedKey: candidateKey,
+          matchedBy: "optionId",
+          blockedByInactiveRule: !dbOptRule.isActive,
+        };
+      }
+    }
+
+    if (!isSubscription) {
+      const optTrailingCount = extractOptionTrailingCount(cleanOptionId);
+      if (optTrailingCount !== null && optTrailingCount <= 1000000) {
+        return {
+          sku: cleanOptionId,
+          quotaKey: "default",
+          grantType: "count",
+          grantCount: optTrailingCount,
+          unlimitedDays: 0,
+          isActive: true,
+          description: `옵션 ID 접미사(-${optTrailingCount}) 자동 규칙`,
+          updatedAt: null,
+          ruleSource: "option_sku_suffix",
+          matchedKey: cleanOptionId,
+          matchedBy: "optionId",
+          blockedByInactiveRule: false,
+        };
+      }
+    }
+
+    if (cleanOfferId) {
+      const dbOfferRule = await getIapProductRuleFromDb(db, cleanOfferId);
+      if (dbOfferRule) {
+        return {
+          ...dbOfferRule,
+          ruleSource: "db_offer_rule",
+          matchedKey: cleanOfferId,
+          matchedBy: "offerId",
+          blockedByInactiveRule: !dbOfferRule.isActive,
+        };
+      }
+    }
+  }
+
+  // 2. When there is no option (or optionId has no specific rule), look up by product ID (`sku`)
+  if (cleanSku) {
+    const dbRule = await getIapProductRuleFromDb(db, cleanSku);
+    if (dbRule) {
       return {
         ...dbRule,
         ruleSource: "db_rule",
-        blockedByInactiveRule: true,
+        matchedKey: cleanSku,
+        matchedBy: "productId",
+        blockedByInactiveRule: !dbRule.isActive,
       };
     }
-    return {
-      ...dbRule,
-      ruleSource: "db_rule",
-      blockedByInactiveRule: false,
-    };
-  }
 
-  const trailingCount = extractSkuTrailingCount(cleanSku);
-  if (trailingCount !== null && trailingCount <= 1000000) {
-    return {
-      sku: cleanSku,
-      quotaKey: "default",
-      grantType: "count",
-      grantCount: trailingCount,
-      unlimitedDays: 0,
-      isActive: true,
-      description: `SKU 접미사(_${trailingCount}) 자동 규칙`,
-      updatedAt: null,
-      ruleSource: "sku_suffix",
-      blockedByInactiveRule: false,
-    };
+    if (!isSubscription) {
+      const trailingCount = extractSkuTrailingCount(cleanSku);
+      if (trailingCount !== null && trailingCount <= 1000000) {
+        return {
+          sku: cleanSku,
+          quotaKey: "default",
+          grantType: "count",
+          grantCount: trailingCount,
+          unlimitedDays: 0,
+          isActive: true,
+          description: `SKU 접미사(_${trailingCount}) 자동 규칙`,
+          updatedAt: null,
+          ruleSource: "sku_suffix",
+          matchedKey: cleanSku,
+          matchedBy: "productId",
+          blockedByInactiveRule: false,
+        };
+      }
+    }
   }
 
   return null;
@@ -10419,10 +10519,10 @@ export async function resolveEffectiveIapProductRuleFromDb(db, sku) {
 
 /**
  * Resolves the minimum initial count for a quotaKey by utilizing configured SKU rules:
- * 1) Active `iap_product_rules` (`grant_type = 'count'`): prefers rules whose SKU ends with `_<number>`
- *    (using `grant_count` configured on the SKU rule, or trailing number), or the minimum `grant_count`
- *    among active `count` rules if none end with `_<number>`.
- * 2) Active `iap_products` (`product_type = 'inapp'`) whose SKU ends with `_<number>`.
+ * 1) Active `iap_product_rules` (`grant_type = 'count'`): prefers rules whose SKU/optionId ends with `_<number>` or `-<number>`
+ *    (using `grant_count` configured on the rule, or trailing number), or the minimum `grant_count`
+ *    among active `count` rules if none match the suffix pattern.
+ * 2) Active `iap_products` (`product_type = 'inapp'`) checking active `purchaseOptions` ending with `-<number>` or product SKU ending with `_<number>`.
  * 3) Fallback to DEFAULT_INITIAL_QUOTA_COUNT (1) if none match.
  */
 export async function resolveMinInitialQuotaCountFromDb(db, quotaKey = null) {
@@ -10432,7 +10532,7 @@ export async function resolveMinInitialQuotaCountFromDb(db, quotaKey = null) {
   let anyRuleMin = null;
   let anyRuleSku = null;
 
-  // 1. Check active count rules configured on SKUs (using grant_count from iap_product_rules)
+  // 1. Check active count rules configured on SKUs/options (using grant_count from iap_product_rules)
   try {
     const ruleStmt = cleanKey
       ? db
@@ -10449,7 +10549,7 @@ export async function resolveMinInitialQuotaCountFromDb(db, quotaKey = null) {
     for (const row of ruleRes?.results || []) {
       const sku = String(row?.sku || "").trim();
       const configuredCount = Math.floor(Number(row?.grant_count ?? 0));
-      const trailing = extractSkuTrailingCount(sku);
+      const trailing = extractSkuTrailingCount(sku) ?? extractOptionTrailingCount(sku);
       const effectiveCount =
         Number.isFinite(configuredCount) && configuredCount > 0 ? configuredCount : trailing;
 
@@ -10483,17 +10583,29 @@ export async function resolveMinInitialQuotaCountFromDb(db, quotaKey = null) {
     };
   }
 
-  // 2. Fallback to active one-time products in iap_products whose SKU ends with `_<number>`
+  // 2. Fallback to active one-time products in iap_products (`purchaseOptions` `-<number>` or SKU `_<number>`)
   let prodMin = null;
   let prodSku = null;
   try {
     const prodRes = await db
       .prepare(
-        `SELECT sku FROM iap_products
+        `SELECT sku, raw_json FROM iap_products
          WHERE status = 'active' AND product_type = 'inapp'`
       )
       .all();
     for (const row of prodRes?.results || []) {
+      const rawDetails = safeParseJsonObject(row?.raw_json, {});
+      const rawOptions = Array.isArray(rawDetails?.purchaseOptions) ? rawDetails.purchaseOptions : [];
+      for (const opt of rawOptions) {
+        const optId = String(opt?.purchaseOptionId || "").trim();
+        const optState = String(opt?.state || "ACTIVE").toUpperCase();
+        if (!optId || optState !== "ACTIVE") continue;
+        const optTrailing = extractOptionTrailingCount(optId);
+        if (optTrailing !== null && (prodMin === null || optTrailing < prodMin)) {
+          prodMin = optTrailing;
+          prodSku = optId;
+        }
+      }
       const trailing = extractSkuTrailingCount(row?.sku);
       if (trailing !== null && (prodMin === null || trailing < prodMin)) {
         prodMin = trailing;

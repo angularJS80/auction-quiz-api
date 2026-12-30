@@ -16,6 +16,7 @@ import {
 } from "./playTesters.js";
 import {
   countIapProductsInDb,
+  extractOptionTrailingCount,
   extractSkuTrailingCount,
   getIapLastSyncedAtFromDb,
   listIapProductRulesFromDb,
@@ -199,7 +200,27 @@ export function buildPublicUsageLimitFromRule(rule) {
     isUnlimited,
     label,
     ruleSource: rule.ruleSource || "db_rule",
+    ...(rule.matchedKey ? { matchedKey: rule.matchedKey } : {}),
+    ...(rule.matchedBy ? { matchedBy: rule.matchedBy } : {}),
   };
+}
+
+function attachOptionRules(options, idField, optionGrantRules, fallbackRule, { publicOnly = true } = {}) {
+  const optRules = optionGrantRules && typeof optionGrantRules === "object" ? optionGrantRules : {};
+  return options.map((opt) => {
+    const optId = String(opt?.[idField] || "").trim();
+    const resolvedRule = (optId && optRules[optId] !== undefined ? optRules[optId] : fallbackRule) || null;
+    const usageLimit = buildPublicUsageLimitFromRule(resolvedRule);
+    return {
+      ...opt,
+      grantRule: publicOnly
+        ? usageLimit
+          ? { ...usageLimit }
+          : null
+        : resolvedRule,
+      usageLimit,
+    };
+  });
 }
 
 export function formatPublicIapProduct(item, { lang = null } = {}) {
@@ -208,8 +229,22 @@ export function formatPublicIapProduct(item, { lang = null } = {}) {
   const requestedLang = lang ? String(lang).trim() : "";
   const localized = requestedLang ? listings[requestedLang] : null;
   const rawDetails = item.rawDetails && typeof item.rawDetails === "object" ? item.rawDetails : {};
-  const purchaseOptions = extractPurchaseOptions(rawDetails, { activeOnly: true });
-  const basePlans = extractBasePlans(rawDetails, { activeOnly: true });
+  const rawPurchaseOptions = extractPurchaseOptions(rawDetails, { activeOnly: true });
+  const rawBasePlans = extractBasePlans(rawDetails, { activeOnly: true });
+  const purchaseOptions = attachOptionRules(
+    rawPurchaseOptions,
+    "purchaseOptionId",
+    item.optionGrantRules,
+    item.grantRule,
+    { publicOnly: true }
+  );
+  const basePlans = attachOptionRules(
+    rawBasePlans,
+    "basePlanId",
+    item.optionGrantRules,
+    item.grantRule,
+    { publicOnly: true }
+  );
   const usageLimit = buildPublicUsageLimitFromRule(item.grantRule);
 
   return {
@@ -226,18 +261,7 @@ export function formatPublicIapProduct(item, { lang = null } = {}) {
     purchaseOptions,
     defaultPurchaseOptionId: purchaseOptions[0]?.purchaseOptionId || null,
     ...(item.productType === "subscription" || basePlans.length > 0 ? { basePlans } : {}),
-    grantRule: usageLimit
-      ? {
-          quotaKey: usageLimit.quotaKey,
-          grantType: usageLimit.grantType,
-          grantCount: usageLimit.grantCount,
-          limitCount: usageLimit.limitCount,
-          unlimitedDays: usageLimit.unlimitedDays,
-          isUnlimited: usageLimit.isUnlimited,
-          label: usageLimit.label,
-          ruleSource: usageLimit.ruleSource,
-        }
-      : null,
+    grantRule: usageLimit ? { ...usageLimit } : null,
     usageLimit,
     syncedAt: item.syncedAt || iapLastSyncedAt || null,
   };
@@ -246,8 +270,22 @@ export function formatPublicIapProduct(item, { lang = null } = {}) {
 export function formatAdminIapProduct(item, { includeRaw = false } = {}) {
   if (!item || typeof item !== "object") return null;
   const rawDetails = item.rawDetails && typeof item.rawDetails === "object" ? item.rawDetails : {};
-  const purchaseOptions = extractPurchaseOptions(rawDetails, { activeOnly: false });
-  const basePlans = extractBasePlans(rawDetails, { activeOnly: false });
+  const rawPurchaseOptions = extractPurchaseOptions(rawDetails, { activeOnly: false });
+  const rawBasePlans = extractBasePlans(rawDetails, { activeOnly: false });
+  const purchaseOptions = attachOptionRules(
+    rawPurchaseOptions,
+    "purchaseOptionId",
+    item.optionGrantRules,
+    item.grantRule,
+    { publicOnly: false }
+  );
+  const basePlans = attachOptionRules(
+    rawBasePlans,
+    "basePlanId",
+    item.optionGrantRules,
+    item.grantRule,
+    { publicOnly: false }
+  );
 
   const base = {
     sku: item.sku,
@@ -592,6 +630,74 @@ export async function fetchGooglePlayInAppProducts(env, { packageName = null } =
   };
 }
 
+function resolveRuleFromMap(ruleMap, productSku, productType, optionId = null) {
+  const cleanSku = String(productSku || "").trim();
+  const cleanOpt = String(optionId || "").trim();
+
+  if (cleanOpt) {
+    const candidates = cleanSku ? [`${cleanSku}:${cleanOpt}`, cleanOpt] : [cleanOpt];
+    for (const key of candidates) {
+      const found = ruleMap.get(key);
+      if (found) {
+        return {
+          ...found,
+          ruleSource: "db_option_rule",
+          matchedKey: key,
+          matchedBy: "optionId",
+        };
+      }
+    }
+    if (productType !== "subscription") {
+      const optTrailing = extractOptionTrailingCount(cleanOpt);
+      if (optTrailing !== null && optTrailing <= 1000000) {
+        return {
+          sku: cleanOpt,
+          quotaKey: "default",
+          grantType: "count",
+          grantCount: optTrailing,
+          unlimitedDays: 0,
+          isActive: true,
+          description: `옵션 ID 접미사(-${optTrailing}) 자동 규칙`,
+          ruleSource: "option_sku_suffix",
+          matchedKey: cleanOpt,
+          matchedBy: "optionId",
+        };
+      }
+    }
+  }
+
+  if (cleanSku) {
+    const found = ruleMap.get(cleanSku);
+    if (found) {
+      return {
+        ...found,
+        ruleSource: "db_rule",
+        matchedKey: cleanSku,
+        matchedBy: "productId",
+      };
+    }
+    if (productType !== "subscription") {
+      const trailing = extractSkuTrailingCount(cleanSku);
+      if (trailing !== null && trailing <= 1000000) {
+        return {
+          sku: cleanSku,
+          quotaKey: "default",
+          grantType: "count",
+          grantCount: trailing,
+          unlimitedDays: 0,
+          isActive: true,
+          description: `SKU 접미사(_${trailing}) 자동 규칙`,
+          ruleSource: "sku_suffix",
+          matchedKey: cleanSku,
+          matchedBy: "productId",
+        };
+      }
+    }
+  }
+
+  return null;
+}
+
 async function enrichIapProductsWithRules(db, products) {
   const list = Array.isArray(products) ? products : [];
   const ruleMap = new Map();
@@ -610,27 +716,40 @@ async function enrichIapProductsWithRules(db, products) {
 
   return list.map((item) => {
     if (!item || typeof item !== "object") return item;
-    const dbRule = ruleMap.get(item.sku);
-    if (dbRule) {
-      return { ...item, grantRule: dbRule };
+    const productLevelRule = resolveRuleFromMap(ruleMap, item.sku, item.productType, null);
+    const rawDetails = item.rawDetails && typeof item.rawDetails === "object" ? item.rawDetails : {};
+    const optionGrantRules = {};
+    let defaultActiveOptionRule = null;
+
+    const rawPurchaseOptions = Array.isArray(rawDetails.purchaseOptions) ? rawDetails.purchaseOptions : [];
+    for (const opt of rawPurchaseOptions) {
+      const optId = String(opt?.purchaseOptionId || "").trim();
+      if (!optId) continue;
+      const optRule = resolveRuleFromMap(ruleMap, item.sku, item.productType, optId);
+      optionGrantRules[optId] = optRule;
+      const isOptActive = !opt?.state || String(opt.state).toUpperCase() === "ACTIVE";
+      if (!defaultActiveOptionRule && isOptActive && optRule && optRule.isActive !== false) {
+        defaultActiveOptionRule = optRule;
+      }
     }
-    const trailing = item.productType !== "subscription" ? extractSkuTrailingCount(item.sku) : null;
-    if (trailing !== null && trailing <= 1000000) {
-      return {
-        ...item,
-        grantRule: {
-          sku: item.sku,
-          quotaKey: "default",
-          grantType: "count",
-          grantCount: trailing,
-          unlimitedDays: 0,
-          isActive: true,
-          description: `SKU 접미사(_${trailing}) 자동 규칙`,
-          ruleSource: "sku_suffix",
-        },
-      };
+
+    const rawBasePlans = Array.isArray(rawDetails.basePlans) ? rawDetails.basePlans : [];
+    for (const plan of rawBasePlans) {
+      const planId = String(plan?.basePlanId || "").trim();
+      if (!planId) continue;
+      const planRule = resolveRuleFromMap(ruleMap, item.sku, item.productType, planId);
+      optionGrantRules[planId] = planRule;
+      const isPlanActive = !plan?.state || String(plan.state).toUpperCase() === "ACTIVE";
+      if (!defaultActiveOptionRule && isPlanActive && planRule && planRule.isActive !== false) {
+        defaultActiveOptionRule = planRule;
+      }
     }
-    return { ...item, grantRule: null };
+
+    return {
+      ...item,
+      grantRule: productLevelRule || defaultActiveOptionRule || null,
+      optionGrantRules,
+    };
   });
 }
 

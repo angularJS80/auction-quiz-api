@@ -4,9 +4,27 @@
  * so both `/openapi.json` and `/docs` stay in sync for frontend developers.
  */
 
-export const API_VERSION = "1.79.0";
+export const API_VERSION = "1.81.0";
 
 export const API_CHANGELOG = [
+  {
+    version: "1.81.0",
+    date: "2026-12-30",
+    summary: "구매 옵션 ID 접미사 규칙을 -숫자(`-<number>`) 형식으로 분리 적용 (상품 ID는 `_숫자`, 옵션 ID는 `-숫자`)",
+    changes: [
+      "일회성(inapp) 상품의 구매 옵션(purchaseOptionId) 접미사 자동 규칙 파싱을 `_숫자`에서 `-숫자`(`extractOptionTrailingCount`)로 변경하여 Google Play Console 옵션 ID 규격(`opt-5`, `quiz-10` 등)에 맞추고, 상품 ID(`sku`)는 기존 `_숫자`(`extractSkuTrailingCount`) 유지",
+      "상품 동기화(`upsertIapProductsInDb`), 규칙 해석(`resolveEffectiveIapProductRuleFromDb` / `iap.js`), 초기 최소 횟수 계산(`resolveMinInitialQuotaCountFromDb`) 모두 옵션 `-숫자`와 상품 `_숫자`를 구분해 처리하며, 구독(`subscription`) basePlanId에는 `-숫자` 자동 횟수 규칙을 적용하지 않도록 `productType` 전달",
+    ],
+  },
+  {
+    version: "1.80.0",
+    date: "2026-12-30",
+    summary: "구매 상품 옵션 유무에 따른 SKU 규칙 조회 우선순위 적용 (옵션 있음 → 옵션 ID 기준, 옵션 없음 → 상품 ID 기준)",
+    changes: [
+      "POST /api/iap/quota/grant 및 POST /api/iap/verify: Google Play 검증 결과에 구매 옵션(purchaseOptionId 또는 basePlanId)이 존재하면 옵션 ID(`상품ID:옵션ID` → `옵션ID` → 옵션 `-숫자` 접미사)로 지급 규칙을 우선 조회하고, 옵션이 없거나 옵션 전용 규칙이 없는 단일 상품은 상품 ID(`sku`)로 규칙을 조회 (`rule.matchedBy`, `rule.matchedKey` 반환)",
+      "GET /api/iap/products, GET /api/iap/products/{sku}, GET /api/iap/rules, GET /api/iap/quota: 상품 내 `purchaseOptions[]` 및 `basePlans[]` 각 항목마다 해당 옵션에 매칭된 `usageLimit` / `grantRule`을 함께 내려주며, 동기화 시 `-숫자` 접미사를 가진 활성 `purchaseOptionId`도 자동 규칙 등록",
+    ],
+  },
   {
     version: "1.79.0",
     date: "2026-12-30",
@@ -4142,9 +4160,9 @@ export function getOpenApiSpec(serverOrigin = "") {
         post: {
           tags: ["System"],
           operationId: "grantUserUsageQuota",
-          summary: "결제 완료 후 상품 규칙에 따른 이용 횟수 지급",
+          summary: "결제 완료 후 상품·옵션 규칙에 따른 이용 횟수 지급",
           description:
-            "Google Play 결제 토큰을 서버에서 검증(`productsv2` / `subscriptionsv2` / legacy `products`)한 뒤, `iap_product_rules` 규칙(`db_rule`) 또는 미등록 일회성 `_숫자` SKU 규칙(`sku_suffix`)에 따라 이용 횟수를 증가시키거나 무제한 권한을 부여하고 검증된 결제 상세(`purchaseDetails`: `purchaseOptionId`, `basePlanId`, `offerId`, `selectedOption`)도 함께 반환합니다. 동일 `purchaseToken`은 중복 지급되지 않으며, 별칭 `/api/payments/complete`, `/api/usage/grant`도 동일하게 동작합니다.",
+            "Google Play 결제 토큰을 서버에서 검증(`productsv2` / `subscriptionsv2` / legacy `products`)한 뒤, 구매 상품에 옵션(`purchaseOptionId` 또는 `basePlanId`)이 있는 경우 옵션 ID(`상품ID:옵션ID` → `옵션ID` → 옵션 `-숫자`)로 규칙을 우선 찾고, 옵션이 없는 경우 상품 ID(`sku`)로 규칙을 찾아 이용 횟수 또는 무제한 권한을 지급합니다. 동일 `purchaseToken`은 중복 지급되지 않으며, 별칭 `/api/payments/complete`, `/api/usage/grant`도 동일하게 동작합니다.",
           security: [{ BearerAuth: [] }],
           requestBody: {
             required: true,

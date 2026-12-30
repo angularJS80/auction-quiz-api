@@ -3948,34 +3948,87 @@ export default {
         const allCached = getIapMemoryCache({ activeOnly: false }) || [];
         const cachedBySku = new Map(allCached.map((item) => [item.sku, item]));
         const ruleMap = new Map();
+        const seenMatchedKeys = new Set();
 
         for (const item of allCached) {
           if (item.status !== "active") continue;
           const pub = formatPublicIapProduct(item, { lang });
-          if (!pub?.usageLimit) continue;
-          ruleMap.set(pub.sku, {
-            sku: pub.sku,
-            productType: pub.productType,
-            title: pub.title,
-            formattedPrice: pub.formattedPrice,
-            priceMicros: pub.priceMicros,
-            currency: pub.currency,
-            productSynced: true,
-            ...pub.usageLimit,
-          });
+          if (!pub) continue;
+
+          const activeOptions = Array.isArray(pub.purchaseOptions) ? pub.purchaseOptions : [];
+          const activePlans = Array.isArray(pub.basePlans) ? pub.basePlans : [];
+
+          for (const opt of activeOptions) {
+            if (!opt?.purchaseOptionId || !opt.usageLimit) continue;
+            const entryKey = `${pub.sku}:${opt.purchaseOptionId}`;
+            if (opt.usageLimit.matchedKey) seenMatchedKeys.add(opt.usageLimit.matchedKey);
+            ruleMap.set(entryKey, {
+              sku: opt.purchaseOptionId,
+              parentSku: pub.sku,
+              optionId: opt.purchaseOptionId,
+              optionType: "purchaseOption",
+              productType: pub.productType,
+              title: pub.title,
+              formattedPrice: opt.formattedPrice || pub.formattedPrice,
+              priceMicros: opt.priceMicros ?? pub.priceMicros,
+              currency: opt.currency || pub.currency,
+              productSynced: true,
+              ...opt.usageLimit,
+            });
+          }
+
+          for (const plan of activePlans) {
+            if (!plan?.basePlanId || !plan.usageLimit) continue;
+            const entryKey = `${pub.sku}:${plan.basePlanId}`;
+            if (plan.usageLimit.matchedKey) seenMatchedKeys.add(plan.usageLimit.matchedKey);
+            ruleMap.set(entryKey, {
+              sku: plan.basePlanId,
+              parentSku: pub.sku,
+              optionId: plan.basePlanId,
+              basePlanId: plan.basePlanId,
+              optionType: "basePlan",
+              productType: pub.productType,
+              title: pub.title,
+              formattedPrice: plan.formattedPrice || pub.formattedPrice,
+              priceMicros: plan.priceMicros ?? pub.priceMicros,
+              currency: plan.currency || pub.currency,
+              productSynced: true,
+              ...plan.usageLimit,
+            });
+          }
+
+          if (pub.usageLimit && ((activeOptions.length === 0 && activePlans.length === 0) || pub.usageLimit.matchedBy === "productId")) {
+            if (pub.usageLimit.matchedKey) seenMatchedKeys.add(pub.usageLimit.matchedKey);
+            ruleMap.set(pub.sku, {
+              sku: pub.sku,
+              parentSku: null,
+              optionId: null,
+              optionType: "product",
+              productType: pub.productType,
+              title: pub.title,
+              formattedPrice: pub.formattedPrice,
+              priceMicros: pub.priceMicros,
+              currency: pub.currency,
+              productSynced: true,
+              ...pub.usageLimit,
+            });
+          }
         }
 
         if (env.DB) {
           const dbRules = await listIapProductRulesFromDb(env.DB).catch(() => []);
           for (const r of dbRules) {
             if (!r?.sku || !r.isActive) continue;
-            if (ruleMap.has(r.sku)) continue;
+            if (ruleMap.has(r.sku) || seenMatchedKeys.has(r.sku)) continue;
             const cachedItem = cachedBySku.get(r.sku);
             if (cachedItem && cachedItem.status !== "active") continue;
             const usageLimit = buildPublicUsageLimitFromRule({ ...r, ruleSource: "db_rule" });
             if (!usageLimit) continue;
             ruleMap.set(r.sku, {
               sku: r.sku,
+              parentSku: null,
+              optionId: null,
+              optionType: "rule",
               productType: cachedItem?.productType || null,
               title: cachedItem?.title || r.sku,
               formattedPrice: cachedItem?.formattedPrice || null,
@@ -4233,14 +4286,39 @@ export default {
           return jsonResponse({ ok: false, error: "결제 정보에서 상품 ID(sku)를 확인할 수 없습니다. sku를 함께 전달해 주세요." }, 400);
         }
 
-        // Look up server-authoritative rule (DB rule first, fallback to _<number> SKU suffix; never trust client-supplied values)
-        const rule = await resolveEffectiveIapProductRuleFromDb(env.DB, sku);
+        const devOptionId =
+          String(
+            body.purchaseOptionId ??
+              body.purchase_option_id ??
+              body.basePlanId ??
+              body.base_plan_id ??
+              body.optionId ??
+              body.option_id ??
+              ""
+          ).trim() || null;
+        const resolvedOptionId = verifiedPurchase
+          ? verifiedPurchase.purchaseOptionId || verifiedPurchase.basePlanId || null
+          : allowUnverifiedDev
+            ? devOptionId
+            : null;
+        const resolvedOfferId = verifiedPurchase?.offerId || null;
+
+        // Look up server-authoritative rule: optionId first if purchased item has an option, else productId (`sku`)
+        const rule = await resolveEffectiveIapProductRuleFromDb(env.DB, sku, {
+          optionId: resolvedOptionId,
+          offerId: resolvedOfferId,
+          productType,
+        });
         if (!rule || rule.blockedByInactiveRule || !rule.isActive) {
+          const targetDesc = resolvedOptionId
+            ? `옵션(${resolvedOptionId}) 및 상품(${sku})`
+            : `상품(${sku})`;
+          const suggestedRuleSku = resolvedOptionId || sku;
           return jsonResponse(
             {
               ok: false,
               code: "RULE_NOT_CONFIGURED",
-              error: `상품(${sku})에 대한 이용 횟수 지급 규칙이 등록되어 있지 않거나 비활성 상태입니다. 관리자가 PUT /api/admin/iap/rules/${encodeURIComponent(sku)} 로 규칙을 등록해 주세요.`,
+              error: `${targetDesc}에 대한 이용 횟수 지급 규칙이 등록되어 있지 않거나 비활성 상태입니다. 관리자가 PUT /api/admin/iap/rules/${encodeURIComponent(suggestedRuleSku)} 로 규칙을 등록해 주세요.`,
             },
             400
           );
@@ -4275,13 +4353,16 @@ export default {
           orderId: verifiedOrderId,
           idempotencyKey,
           verificationStatus,
-          reason: `iap_purchase:${sku}`,
+          reason: `iap_purchase:${rule.matchedKey || sku}`,
           expiresAtOverride,
           meta: {
             grantType: rule.grantType,
             grantCount: rule.grantCount,
             unlimitedDays: rule.unlimitedDays,
             ruleSource: rule.ruleSource,
+            matchedKey: rule.matchedKey || sku,
+            matchedBy: rule.matchedBy || "productId",
+            ...(resolvedOptionId ? { optionId: resolvedOptionId } : {}),
             ...(verifiedPurchase
               ? {
                   apiSource: verifiedPurchase.apiSource,
@@ -4301,6 +4382,7 @@ export default {
             alreadyProcessed: granted.alreadyProcessed,
             verificationStatus,
             sku,
+            optionId: resolvedOptionId,
             productType,
             rule: {
               quotaKey: rule.quotaKey,
@@ -4308,6 +4390,8 @@ export default {
               grantCount: rule.grantCount,
               unlimitedDays: rule.unlimitedDays,
               ruleSource: rule.ruleSource,
+              matchedKey: rule.matchedKey || sku,
+              matchedBy: rule.matchedBy || "productId",
             },
             purchaseDetails: verifiedPurchase
               ? {
@@ -4427,9 +4511,14 @@ export default {
           }
         }
 
+        const verifiedOptionId = verified.purchaseOptionId || verified.basePlanId || null;
         const rule =
-          resolvedSku && env.DB
-            ? await resolveEffectiveIapProductRuleFromDb(env.DB, resolvedSku).catch(() => null)
+          (resolvedSku || verifiedOptionId) && env.DB
+            ? await resolveEffectiveIapProductRuleFromDb(env.DB, resolvedSku, {
+                optionId: verifiedOptionId,
+                offerId: verified.offerId || null,
+                productType: verified.productType,
+              }).catch(() => null)
             : null;
         const usageLimit = buildPublicUsageLimitFromRule(rule);
 
