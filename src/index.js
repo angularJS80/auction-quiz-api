@@ -4175,9 +4175,62 @@ export default {
           return jsonResponse({ ok: false, error: "JSON 객체 형식의 요청 본문이 필요합니다." }, 400);
         }
 
-        const sku = String(body.sku ?? body.productId ?? body.product_id ?? "").trim();
-        if (!sku || sku.length > 150) {
+        let sku = String(body.sku ?? body.productId ?? body.product_id ?? "").trim();
+        if (sku.length > 150) {
           return jsonResponse({ ok: false, error: "유효한 상품 ID(sku 또는 productId)가 필요합니다." }, 400);
+        }
+
+        const purchaseToken = String(body.purchaseToken ?? body.purchase_token ?? "").trim() || null;
+        const allowUnverifiedDev = String(env.ALLOW_UNVERIFIED_IAP_GRANT || "").toLowerCase() === "true";
+
+        if (!purchaseToken && !allowUnverifiedDev) {
+          return jsonResponse(
+            {
+              ok: false,
+              code: "PURCHASE_TOKEN_REQUIRED",
+              error: "결제 검증을 위해 purchaseToken이 필요합니다.",
+            },
+            400
+          );
+        }
+        if (!sku && allowUnverifiedDev) {
+          return jsonResponse({ ok: false, error: "유효한 상품 ID(sku 또는 productId)가 필요합니다." }, 400);
+        }
+
+        if (!isIapMemoryCacheLoaded()) {
+          await initializeIapProductsCache(env);
+        }
+        const cachedItems = getIapMemoryCache({ activeOnly: false }) || [];
+        let cachedProduct = sku ? cachedItems.find((p) => p.sku === sku) || null : null;
+        const rawProductType = String(body.productType ?? body.product_type ?? "").trim().toLowerCase();
+        let productType =
+          rawProductType === "subscription" || rawProductType === "inapp"
+            ? rawProductType
+            : cachedProduct?.productType || (sku ? "inapp" : "auto");
+
+        let verificationStatus = "unverified_dev";
+        let verifiedOrderId = body.orderId ?? body.order_id ?? null;
+        let expiresAtOverride = null;
+        let verifiedPurchase = null;
+
+        if (!allowUnverifiedDev) {
+          verifiedPurchase = await verifyGooglePlayPurchase(env, {
+            sku: sku || null,
+            productType,
+            purchaseToken,
+          });
+          verificationStatus = "verified";
+          sku = sku || String(verifiedPurchase.sku || "").trim();
+          productType = verifiedPurchase.productType || (productType === "subscription" ? "subscription" : "inapp");
+          verifiedOrderId = verifiedPurchase.orderId || verifiedOrderId;
+          expiresAtOverride = verifiedPurchase.expiryTime || null;
+          if (!cachedProduct && sku) {
+            cachedProduct = cachedItems.find((p) => p.sku === sku) || null;
+          }
+        }
+
+        if (!sku) {
+          return jsonResponse({ ok: false, error: "결제 정보에서 상품 ID(sku)를 확인할 수 없습니다. sku를 함께 전달해 주세요." }, 400);
         }
 
         // Look up server-authoritative rule (DB rule first, fallback to _<number> SKU suffix; never trust client-supplied values)
@@ -4193,43 +4246,18 @@ export default {
           );
         }
 
-        if (!isIapMemoryCacheLoaded()) {
-          await initializeIapProductsCache(env);
-        }
-        const cachedProduct = (getIapMemoryCache({ activeOnly: false }) || []).find((p) => p.sku === sku) || null;
-        const productType =
-          String(body.productType ?? body.product_type ?? cachedProduct?.productType ?? "inapp").toLowerCase() ===
-          "subscription"
-            ? "subscription"
-            : "inapp";
-
-        const purchaseToken = String(body.purchaseToken ?? body.purchase_token ?? "").trim() || null;
-        const allowUnverifiedDev = String(env.ALLOW_UNVERIFIED_IAP_GRANT || "").toLowerCase() === "true";
-
-        if (!purchaseToken && !allowUnverifiedDev) {
-          return jsonResponse(
-            {
-              ok: false,
-              code: "PURCHASE_TOKEN_REQUIRED",
-              error: "결제 검증을 위해 purchaseToken이 필요합니다.",
-            },
-            400
-          );
-        }
-
-        let verificationStatus = "unverified_dev";
-        let verifiedOrderId = body.orderId ?? body.order_id ?? null;
-        let expiresAtOverride = null;
-
-        if (!allowUnverifiedDev) {
-          const verified = await verifyGooglePlayPurchase(env, {
-            sku,
-            productType,
-            purchaseToken,
-          });
-          verificationStatus = "verified";
-          verifiedOrderId = verified.orderId || verifiedOrderId;
-          expiresAtOverride = verified.expiryTime || null;
+        let selectedOption = null;
+        if (verifiedPurchase && cachedProduct) {
+          const pubProd = formatPublicIapProduct(cachedProduct);
+          if (verifiedPurchase.purchaseOptionId && Array.isArray(pubProd?.purchaseOptions)) {
+            selectedOption =
+              pubProd.purchaseOptions.find(
+                (opt) => opt.purchaseOptionId === verifiedPurchase.purchaseOptionId
+              ) || null;
+          } else if (verifiedPurchase.basePlanId && Array.isArray(pubProd?.basePlans)) {
+            selectedOption =
+              pubProd.basePlans.find((plan) => plan.basePlanId === verifiedPurchase.basePlanId) || null;
+          }
         }
 
         const idempotencyKey =
@@ -4254,6 +4282,16 @@ export default {
             grantCount: rule.grantCount,
             unlimitedDays: rule.unlimitedDays,
             ruleSource: rule.ruleSource,
+            ...(verifiedPurchase
+              ? {
+                  apiSource: verifiedPurchase.apiSource,
+                  purchaseOptionId: verifiedPurchase.purchaseOptionId,
+                  basePlanId: verifiedPurchase.basePlanId,
+                  offerId: verifiedPurchase.offerId,
+                  offerTags: verifiedPurchase.offerTags,
+                  quantity: verifiedPurchase.quantity,
+                }
+              : {}),
           },
         });
 
@@ -4271,6 +4309,27 @@ export default {
               unlimitedDays: rule.unlimitedDays,
               ruleSource: rule.ruleSource,
             },
+            purchaseDetails: verifiedPurchase
+              ? {
+                  apiSource: verifiedPurchase.apiSource,
+                  orderId: verifiedPurchase.orderId,
+                  purchaseOptionId: verifiedPurchase.purchaseOptionId,
+                  basePlanId: verifiedPurchase.basePlanId,
+                  offerId: verifiedPurchase.offerId,
+                  offerTags: verifiedPurchase.offerTags,
+                  quantity: verifiedPurchase.quantity,
+                  purchaseState: verifiedPurchase.purchaseState,
+                  subscriptionState: verifiedPurchase.subscriptionState || null,
+                  expiryTime: verifiedPurchase.expiryTime || null,
+                  autoRenewEnabled: verifiedPurchase.autoRenewEnabled ?? null,
+                  acknowledgementState: verifiedPurchase.acknowledgementState,
+                  consumptionState: verifiedPurchase.consumptionState,
+                  regionCode: verifiedPurchase.regionCode,
+                  testPurchase: verifiedPurchase.testPurchase,
+                  selectedOption,
+                  lineItems: verifiedPurchase.lineItems,
+                }
+              : null,
             quota: granted.quota,
             log: granted.log,
           },
@@ -4285,6 +4344,146 @@ export default {
             ok: false,
             ...(err && typeof err === "object" && err.code ? { code: err.code } : {}),
             error: status !== 500 ? err.message : "결제 이용 횟수 지급 처리 중 오류가 발생했습니다.",
+            ...(status === 500 ? { detail: err instanceof Error ? err.message : String(err) } : {}),
+          },
+          status
+        );
+      }
+    }
+
+    if (
+      (url.pathname === "/api/iap/verify" ||
+        url.pathname === "/api/iap/purchase/verify" ||
+        url.pathname === "/api/payments/verify" ||
+        url.pathname === "/api/usage/verify") &&
+      request.method === "POST"
+    ) {
+      try {
+        const auth = await resolveRequestAuth(request, env);
+        if (!auth.authenticated || !auth.sub) {
+          return jsonResponse(
+            {
+              ok: false,
+              error: auth.error || "결제 조회 및 검증에는 로그인이 필요합니다. Authorization: Bearer <Supabase JWT> 헤더를 전달해 주세요.",
+            },
+            401
+          );
+        }
+
+        const body = await request.json().catch(() => null);
+        if (!body || typeof body !== "object" || Array.isArray(body)) {
+          return jsonResponse({ ok: false, error: "JSON 객체 형식의 요청 본문이 필요합니다." }, 400);
+        }
+
+        const purchaseToken = String(body.purchaseToken ?? body.purchase_token ?? "").trim();
+        if (!purchaseToken) {
+          return jsonResponse(
+            {
+              ok: false,
+              code: "PURCHASE_TOKEN_REQUIRED",
+              error: "Google Play 조회를 위해 purchaseToken이 필요합니다.",
+            },
+            400
+          );
+        }
+
+        const requestedSku = String(body.sku ?? body.productId ?? body.product_id ?? "").trim() || null;
+        if (!isIapMemoryCacheLoaded()) {
+          await initializeIapProductsCache(env).catch(() => null);
+        }
+        const cachedItems = getIapMemoryCache({ activeOnly: false }) || [];
+        const cachedByInputSku = requestedSku ? cachedItems.find((p) => p.sku === requestedSku) || null : null;
+
+        const rawType = String(body.productType ?? body.product_type ?? "").trim().toLowerCase();
+        const productType =
+          rawType === "inapp" || rawType === "subscription"
+            ? rawType
+            : cachedByInputSku?.productType || "auto";
+        const requireCompleted = body.strict !== false;
+
+        const verified = await verifyGooglePlayPurchase(env, {
+          sku: requestedSku,
+          productType,
+          purchaseToken,
+          requireCompleted,
+        });
+
+        const resolvedSku = verified.sku || requestedSku;
+        const matchedProductRaw = resolvedSku
+          ? cachedItems.find((p) => p.sku === resolvedSku) || null
+          : null;
+        const matchedProduct = matchedProductRaw ? formatPublicIapProduct(matchedProductRaw) : null;
+
+        let selectedOption = null;
+        if (matchedProduct) {
+          if (verified.purchaseOptionId && Array.isArray(matchedProduct.purchaseOptions)) {
+            selectedOption =
+              matchedProduct.purchaseOptions.find(
+                (opt) => opt.purchaseOptionId === verified.purchaseOptionId
+              ) || null;
+          } else if (verified.basePlanId && Array.isArray(matchedProduct.basePlans)) {
+            selectedOption =
+              matchedProduct.basePlans.find((plan) => plan.basePlanId === verified.basePlanId) || null;
+          }
+        }
+
+        const rule =
+          resolvedSku && env.DB
+            ? await resolveEffectiveIapProductRuleFromDb(env.DB, resolvedSku).catch(() => null)
+            : null;
+        const usageLimit = buildPublicUsageLimitFromRule(rule);
+
+        return jsonResponse(
+          {
+            ok: true,
+            verified: verified.verified,
+            isCompleted: verified.isCompleted,
+            apiSource: verified.apiSource,
+            productType: verified.productType,
+            sku: resolvedSku,
+            orderId: verified.orderId,
+            purchaseOptionId: verified.purchaseOptionId,
+            basePlanId: verified.basePlanId,
+            offerId: verified.offerId,
+            offerTags: verified.offerTags,
+            quantity: verified.quantity,
+            purchaseState: verified.purchaseState,
+            subscriptionState: verified.subscriptionState || null,
+            expiryTime: verified.expiryTime || null,
+            startTime: verified.startTime || null,
+            autoRenewEnabled: verified.autoRenewEnabled ?? null,
+            isPrepaid: verified.isPrepaid ?? false,
+            acknowledgementState: verified.acknowledgementState,
+            consumptionState: verified.consumptionState,
+            purchaseCompletionTime: verified.purchaseCompletionTime || null,
+            purchaseTimeMillis: verified.purchaseTimeMillis || null,
+            regionCode: verified.regionCode,
+            testPurchase: verified.testPurchase,
+            lineItems: verified.lineItems,
+            selectedOption,
+            product: matchedProduct
+              ? {
+                  sku: matchedProduct.sku,
+                  productType: matchedProduct.productType,
+                  title: matchedProduct.title,
+                  formattedPrice: matchedProduct.formattedPrice,
+                  usageLimit: matchedProduct.usageLimit,
+                }
+              : null,
+            grantRule: usageLimit,
+            usageLimit,
+          },
+          200,
+          { "Cache-Control": "no-store" }
+        );
+      } catch (err) {
+        const status =
+          err && typeof err === "object" && typeof err.status === "number" ? err.status : 500;
+        return jsonResponse(
+          {
+            ok: false,
+            ...(err && typeof err === "object" && err.code ? { code: err.code } : {}),
+            error: status !== 500 ? err.message : "Google Play 결제 정보 조회 중 오류가 발생했습니다.",
             ...(status === 500 ? { detail: err instanceof Error ? err.message : String(err) } : {}),
           },
           status

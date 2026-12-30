@@ -841,19 +841,200 @@ export async function getIapConfigStatus(env) {
   };
 }
 
+async function callGooglePlayVerifyEndpoint(url, headers) {
+  const res = await fetch(url, { method: "GET", headers });
+  const rawText = await res.text();
+  let json = null;
+  try {
+    json = rawText ? JSON.parse(rawText) : null;
+  } catch {
+    json = null;
+  }
+  return { ok: res.ok, status: res.status, rawText, json };
+}
+
+function parseSubscriptionV2VerifyResult(json, cleanSku, { requireCompleted = true } = {}) {
+  const state = String(json?.subscriptionState || "").toUpperCase();
+  const isActive =
+    state === "SUBSCRIPTION_STATE_ACTIVE" || state === "SUBSCRIPTION_STATE_IN_GRACE_PERIOD";
+  if (requireCompleted && !isActive) {
+    const err = new Error(`구독이 활성 상태가 아닙니다. (state: ${state || "UNKNOWN"})`);
+    err.status = 402;
+    err.code = "SUBSCRIPTION_NOT_ACTIVE";
+    throw err;
+  }
+
+  const rawLineItems = Array.isArray(json?.lineItems) ? json.lineItems : [];
+  const lineItems = rawLineItems.map((item) => ({
+    productId: item?.productId ? String(item.productId) : null,
+    expiryTime: item?.expiryTime ? String(item.expiryTime) : null,
+    basePlanId: item?.offerDetails?.basePlanId ? String(item.offerDetails.basePlanId) : null,
+    offerId: item?.offerDetails?.offerId ? String(item.offerDetails.offerId) : null,
+    offerTags: Array.isArray(item?.offerDetails?.offerTags)
+      ? item.offerDetails.offerTags.map((t) => String(t)).filter(Boolean)
+      : [],
+    autoRenewEnabled:
+      typeof item?.autoRenewingPlan?.autoRenewEnabled === "boolean"
+        ? item.autoRenewingPlan.autoRenewEnabled
+        : null,
+    isPrepaid: Boolean(item?.prepaidPlan),
+    prepaidAllowExtendAfterTime: item?.prepaidPlan?.allowExtendAfterTime || null,
+  }));
+
+  const matchedItem = cleanSku
+    ? lineItems.find((item) => item.productId === cleanSku)
+    : lineItems[0] || null;
+  if (cleanSku && lineItems.length > 0 && !matchedItem) {
+    const err = new Error("결제 토큰의 구독 상품이 요청한 SKU와 일치하지 않습니다.");
+    err.status = 400;
+    err.code = "SKU_MISMATCH";
+    throw err;
+  }
+
+  return {
+    verified: isActive,
+    isCompleted: isActive,
+    apiSource: "subscriptionsv2",
+    productType: "subscription",
+    sku: matchedItem?.productId || cleanSku || null,
+    orderId: json?.latestOrderId ? String(json.latestOrderId) : null,
+    subscriptionState: state,
+    purchaseState: state,
+    basePlanId: matchedItem?.basePlanId || null,
+    offerId: matchedItem?.offerId || null,
+    offerTags: matchedItem?.offerTags || [],
+    purchaseOptionId: null,
+    quantity: 1,
+    autoRenewEnabled: matchedItem?.autoRenewEnabled ?? null,
+    isPrepaid: matchedItem?.isPrepaid ?? false,
+    startTime: json?.startTime || null,
+    expiryTime: matchedItem?.expiryTime || null,
+    acknowledgementState: json?.acknowledgementState || null,
+    consumptionState: null,
+    regionCode: json?.regionCode || null,
+    testPurchase: Boolean(json?.testPurchaseContext),
+    lineItems,
+  };
+}
+
+function parseProductV2VerifyResult(json, cleanSku, { requireCompleted = true } = {}) {
+  const state = String(json?.purchaseStateContext?.purchaseState || "").toUpperCase();
+  const isCompleted = state === "PURCHASED";
+  if (requireCompleted && !isCompleted) {
+    const err = new Error(`결제가 완료된 상태가 아닙니다. (purchaseState: ${state || "UNKNOWN"})`);
+    err.status = 402;
+    err.code = "PURCHASE_NOT_COMPLETED";
+    throw err;
+  }
+
+  const rawLineItems = Array.isArray(json?.productLineItem) ? json.productLineItem : [];
+  const lineItems = rawLineItems.map((item) => ({
+    productId: item?.productId ? String(item.productId) : null,
+    quantity: item?.quantity !== undefined ? Math.max(1, Number(item.quantity) || 1) : 1,
+    purchaseOptionId: item?.productOfferDetails?.purchaseOptionId
+      ? String(item.productOfferDetails.purchaseOptionId)
+      : null,
+    offerId: item?.productOfferDetails?.offerId ? String(item.productOfferDetails.offerId) : null,
+    offerTags: Array.isArray(item?.productOfferDetails?.offerTags)
+      ? item.productOfferDetails.offerTags.map((t) => String(t)).filter(Boolean)
+      : [],
+  }));
+
+  const matchedItem = cleanSku
+    ? lineItems.find((item) => item.productId === cleanSku)
+    : lineItems[0] || null;
+  if (cleanSku && lineItems.length > 0 && !matchedItem) {
+    const err = new Error("결제 토큰의 상품이 요청한 SKU와 일치하지 않습니다.");
+    err.status = 400;
+    err.code = "SKU_MISMATCH";
+    throw err;
+  }
+
+  return {
+    verified: isCompleted,
+    isCompleted,
+    apiSource: "productsv2",
+    productType: "inapp",
+    sku: matchedItem?.productId || cleanSku || null,
+    orderId: json?.orderId ? String(json.orderId) : null,
+    purchaseState: state || "UNKNOWN",
+    purchaseOptionId: matchedItem?.purchaseOptionId || null,
+    offerId: matchedItem?.offerId || null,
+    offerTags: matchedItem?.offerTags || [],
+    basePlanId: null,
+    quantity: matchedItem?.quantity ?? Math.max(1, Number(json?.quantity ?? 1) || 1),
+    consumptionState: json?.consumptionState ?? null,
+    acknowledgementState: json?.acknowledgementState ?? null,
+    purchaseCompletionTime: json?.purchaseCompletionTime || null,
+    regionCode: json?.regionCode || null,
+    testPurchase: Boolean(json?.testPurchaseContext),
+    lineItems,
+  };
+}
+
+function parseLegacyProductVerifyResult(json, cleanSku, { requireCompleted = true } = {}) {
+  const purchaseState = Number(json?.purchaseState);
+  const isCompleted = purchaseState === 0;
+  if (requireCompleted && !isCompleted) {
+    const err = new Error(
+      `결제가 완료된 상태가 아닙니다. (purchaseState: ${Number.isNaN(purchaseState) ? "UNKNOWN" : purchaseState})`
+    );
+    err.status = 402;
+    err.code = "PURCHASE_NOT_COMPLETED";
+    throw err;
+  }
+
+  return {
+    verified: isCompleted,
+    isCompleted,
+    apiSource: "products_legacy",
+    productType: "inapp",
+    sku: json?.productId ? String(json.productId) : cleanSku,
+    orderId: json?.orderId ? String(json.orderId) : null,
+    purchaseState,
+    purchaseOptionId: null,
+    offerId: null,
+    offerTags: [],
+    basePlanId: null,
+    quantity: Math.max(1, Number(json?.quantity ?? 1) || 1),
+    consumptionState: json?.consumptionState ?? null,
+    acknowledgementState: json?.acknowledgementState ?? null,
+    purchaseTimeMillis: json?.purchaseTimeMillis ?? null,
+    regionCode: json?.regionCode || null,
+    testPurchase: json?.purchaseType === 0,
+    lineItems: [
+      {
+        productId: json?.productId ? String(json.productId) : cleanSku,
+        quantity: Math.max(1, Number(json?.quantity ?? 1) || 1),
+        purchaseOptionId: null,
+        offerId: null,
+        offerTags: [],
+      },
+    ],
+  };
+}
+
 /**
  * Verifies a Google Play purchase token via Android Publisher v3 API.
- * - For `inapp` products: checks purchases.products.get (purchaseState === 0)
- * - For `subscription` products: checks purchases.subscriptionsv2.get (ACTIVE or IN_GRACE_PERIOD)
+ * - For `inapp` products: tries `purchases.productsv2.get` (returns `purchaseOptionId`, `offerId`, `quantity`)
+ *   and falls back to legacy `purchases.products.get` when `sku` is provided.
+ * - For `subscription` products: checks `purchases.subscriptionsv2.get` (returns `basePlanId`, `offerId`, `offerTags`, `expiryTime`).
+ * - When `productType === "auto"`: checks `productsv2`, then `subscriptionsv2`, then legacy `products`.
  */
 export async function verifyGooglePlayPurchase(
   env,
-  { sku, productType = "inapp", purchaseToken, packageName = null }
+  {
+    sku = null,
+    productType = "inapp",
+    purchaseToken,
+    packageName = null,
+    requireCompleted = true,
+  }
 ) {
   const cleanSku = String(sku ?? "").trim();
   const cleanToken = String(purchaseToken ?? "").trim();
-  if (!cleanSku || cleanSku.length > 150) {
-    const err = new Error("유효한 상품 SKU가 필요합니다.");
+  if (cleanSku.length > 150) {
+    const err = new Error("유효한 상품 SKU가 필요합니다. (150자 이하)");
     err.status = 400;
     throw err;
   }
@@ -862,6 +1043,10 @@ export async function verifyGooglePlayPurchase(
     err.status = 400;
     throw err;
   }
+
+  const normalizedType = String(productType || "inapp").trim().toLowerCase();
+  const effectiveType =
+    normalizedType === "subscription" || normalizedType === "auto" ? normalizedType : "inapp";
 
   const serviceAccount = parseGoogleServiceAccount(env);
   if (!serviceAccount) {
@@ -886,77 +1071,68 @@ export async function verifyGooglePlayPurchase(
     Authorization: `Bearer ${accessToken}`,
     Accept: "application/json",
   };
+  const encodedPkg = encodeURIComponent(cleanPackageName);
+  const encodedTok = encodeURIComponent(cleanToken);
 
-  const isSubscription = String(productType || "").toLowerCase() === "subscription";
-  const verifyUrl = isSubscription
-    ? `${GOOGLE_PLAY_API_BASE}/${encodeURIComponent(cleanPackageName)}/purchases/subscriptionsv2/tokens/${encodeURIComponent(cleanToken)}`
-    : `${GOOGLE_PLAY_API_BASE}/${encodeURIComponent(cleanPackageName)}/purchases/products/${encodeURIComponent(cleanSku)}/tokens/${encodeURIComponent(cleanToken)}`;
+  const subV2Url = `${GOOGLE_PLAY_API_BASE}/${encodedPkg}/purchases/subscriptionsv2/tokens/${encodedTok}`;
+  const prodV2Url = `${GOOGLE_PLAY_API_BASE}/${encodedPkg}/purchases/productsv2/tokens/${encodedTok}`;
+  const legacyProdUrl = cleanSku
+    ? `${GOOGLE_PLAY_API_BASE}/${encodedPkg}/purchases/products/${encodeURIComponent(cleanSku)}/tokens/${encodedTok}`
+    : null;
 
-  const res = await fetch(verifyUrl, { method: "GET", headers });
-  const rawText = await res.text();
-  let json = null;
-  try {
-    json = rawText ? JSON.parse(rawText) : null;
-  } catch {
-    json = null;
-  }
-
-  if (!res.ok) {
-    const msg = json?.error?.message || rawText.slice(0, 200) || `HTTP ${res.status}`;
-    const err = new Error(`Google Play 결제 검증 실패 (${res.status}): ${msg}`);
-    err.status = res.status === 404 || res.status === 400 ? 400 : 502;
+  const buildVerifyError = (res) => {
+    const msg = res?.json?.error?.message || String(res?.rawText || "").slice(0, 200) || `HTTP ${res?.status}`;
+    const err = new Error(`Google Play 결제 검증 실패 (${res?.status}): ${msg}`);
+    err.status = res?.status === 404 || res?.status === 400 ? 400 : 502;
     err.code = "GOOGLE_PURCHASE_VERIFY_FAILED";
-    throw err;
-  }
-
-  if (isSubscription) {
-    const state = String(json?.subscriptionState || "").toUpperCase();
-    const isActive =
-      state === "SUBSCRIPTION_STATE_ACTIVE" || state === "SUBSCRIPTION_STATE_IN_GRACE_PERIOD";
-    if (!isActive) {
-      const err = new Error(`구독이 활성 상태가 아닙니다. (state: ${state || "UNKNOWN"})`);
-      err.status = 402;
-      err.code = "SUBSCRIPTION_NOT_ACTIVE";
-      throw err;
-    }
-    const lineItems = Array.isArray(json?.lineItems) ? json.lineItems : [];
-    const matchedItem = lineItems.find((item) => String(item?.productId || "") === cleanSku);
-    if (lineItems.length > 0 && !matchedItem) {
-      const err = new Error("결제 토큰의 구독 상품이 요청한 SKU와 일치하지 않습니다.");
-      err.status = 400;
-      err.code = "SKU_MISMATCH";
-      throw err;
-    }
-    return {
-      verified: true,
-      productType: "subscription",
-      sku: cleanSku,
-      orderId: json?.latestOrderId ? String(json.latestOrderId) : null,
-      subscriptionState: state,
-      expiryTime: matchedItem?.expiryTime || lineItems[0]?.expiryTime || null,
-      acknowledgementState: json?.acknowledgementState || null,
-    };
-  }
-
-  const purchaseState = Number(json?.purchaseState);
-  if (purchaseState !== 0) {
-    const err = new Error(
-      `결제가 완료된 상태가 아닙니다. (purchaseState: ${Number.isNaN(purchaseState) ? "UNKNOWN" : purchaseState})`
-    );
-    err.status = 402;
-    err.code = "PURCHASE_NOT_COMPLETED";
-    throw err;
-  }
-
-  return {
-    verified: true,
-    productType: "inapp",
-    sku: cleanSku,
-    orderId: json?.orderId ? String(json.orderId) : null,
-    purchaseState,
-    consumptionState: json?.consumptionState ?? null,
-    acknowledgementState: json?.acknowledgementState ?? null,
-    purchaseTimeMillis: json?.purchaseTimeMillis ?? null,
+    return err;
   };
+
+  if (effectiveType === "subscription") {
+    const subRes = await callGooglePlayVerifyEndpoint(subV2Url, headers);
+    if (!subRes.ok) {
+      throw buildVerifyError(subRes);
+    }
+    return parseSubscriptionV2VerifyResult(subRes.json, cleanSku, { requireCompleted });
+  }
+
+  if (effectiveType === "inapp") {
+    const prodV2Res = await callGooglePlayVerifyEndpoint(prodV2Url, headers);
+    if (prodV2Res.ok) {
+      return parseProductV2VerifyResult(prodV2Res.json, cleanSku, { requireCompleted });
+    }
+    if ((prodV2Res.status === 404 || prodV2Res.status === 400) && legacyProdUrl) {
+      const legacyRes = await callGooglePlayVerifyEndpoint(legacyProdUrl, headers);
+      if (legacyRes.ok) {
+        return parseLegacyProductVerifyResult(legacyRes.json, cleanSku, { requireCompleted });
+      }
+      throw buildVerifyError(legacyRes);
+    }
+    throw buildVerifyError(prodV2Res);
+  }
+
+  // effectiveType === "auto": try productsv2 -> subscriptionsv2 -> legacy products (if sku provided)
+  const prodV2Res = await callGooglePlayVerifyEndpoint(prodV2Url, headers);
+  if (prodV2Res.ok) {
+    return parseProductV2VerifyResult(prodV2Res.json, cleanSku, { requireCompleted });
+  }
+  if (prodV2Res.status !== 404 && prodV2Res.status !== 400) {
+    throw buildVerifyError(prodV2Res);
+  }
+
+  const subRes = await callGooglePlayVerifyEndpoint(subV2Url, headers);
+  if (subRes.ok) {
+    return parseSubscriptionV2VerifyResult(subRes.json, cleanSku, { requireCompleted });
+  }
+
+  if (legacyProdUrl && (subRes.status === 404 || subRes.status === 400)) {
+    const legacyRes = await callGooglePlayVerifyEndpoint(legacyProdUrl, headers);
+    if (legacyRes.ok) {
+      return parseLegacyProductVerifyResult(legacyRes.json, cleanSku, { requireCompleted });
+    }
+    throw buildVerifyError(legacyRes);
+  }
+
+  throw buildVerifyError(subRes);
 }
 

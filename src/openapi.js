@@ -4,9 +4,18 @@
  * so both `/openapi.json` and `/docs` stay in sync for frontend developers.
  */
 
-export const API_VERSION = "1.78.0";
+export const API_VERSION = "1.79.0";
 
 export const API_CHANGELOG = [
+  {
+    version: "1.79.0",
+    date: "2026-12-30",
+    summary: "Google Play purchaseToken 서버 검증·옵션 조회 API(POST /api/iap/verify) 추가 및 결제 상세(purchaseOptionId, basePlanId, offerId) 반환",
+    changes: [
+      "POST /api/iap/verify (별칭: /api/iap/purchase/verify, /api/payments/verify, /api/usage/verify) 신규 추가: 프론트엔드가 전달한 purchaseToken(선택: sku/productId, productType)으로 Google Play Developer API(productsv2 / subscriptionsv2 / products)를 조회해 실제 결제된 purchaseOptionId, basePlanId, offerId, offerTags, quantity, orderId, 만료일, 선택된 옵션(selectedOption), 적용 규칙(usageLimit)을 반환",
+      "POST /api/iap/quota/grant (별칭: /api/payments/complete, /api/usage/grant): 일회성 상품 검증 시 purchases.productsv2.get 우선 조회(미지원 시 legacy products 폴백) 및 구독 subscriptionsv2 offerDetails 추출로 purchaseDetails(purchaseOptionId, basePlanId, offerId, selectedOption 등)를 함께 반환하고 sku 생략 시 purchaseToken으로부터 자동 식별",
+    ],
+  },
   {
     version: "1.78.0",
     date: "2026-12-30",
@@ -4095,13 +4104,13 @@ export function getOpenApiSpec(serverOrigin = "") {
           },
         },
       },
-      "/api/iap/quota/grant": {
+      "/api/iap/verify": {
         post: {
           tags: ["System"],
-          operationId: "grantUserUsageQuota",
-          summary: "결제 완료 후 상품 규칙에 따른 이용 횟수 지급",
+          operationId: "verifyGooglePlayPurchaseToken",
+          summary: "Google Play purchaseToken 서버 검증 및 실제 결제 옵션(basePlanId, offerId, purchaseOptionId) 조회",
           description:
-            "Google Play 결제 토큰을 서버에서 검증한 뒤, 관리자가 등록한 `iap_product_rules` 규칙(`db_rule`) 또는 미등록 일회성 `_숫자` SKU 규칙(`sku_suffix`)에 따라 이용 횟수를 증가시키거나 무제한 권한을 부여합니다. 동일 `purchaseToken`은 중복 지급되지 않으며, 별칭 `/api/payments/complete`, `/api/usage/grant`도 동일하게 동작합니다.",
+            "프론트엔드/앱에서 받은 `purchaseToken`만으로(또는 `sku`/`productType` 함께) Google Play Developer API(`purchases.productsv2.get`, `purchases.subscriptionsv2.get`, legacy `purchases.products.get`)를 조회하여 실제 결제된 `purchaseOptionId`, `basePlanId`, `offerId`, `offerTags`, `quantity`, `orderId`, `expiryTime`, 캐시된 `selectedOption`, 적용 규칙(`usageLimit`)을 반환합니다. (`/api/iap/purchase/verify`, `/api/payments/verify`, `/api/usage/verify` 별칭 지원)",
           security: [{ BearerAuth: [] }],
           requestBody: {
             required: true,
@@ -4109,11 +4118,45 @@ export function getOpenApiSpec(serverOrigin = "") {
               "application/json": {
                 schema: {
                   type: "object",
-                  required: ["sku"],
+                  required: ["purchaseToken"],
                   properties: {
-                    sku: { type: "string", example: "quiz_pack_10" },
+                    purchaseToken: { type: "string" },
+                    sku: { type: "string", description: "선택(미전달 시 Play Store 응답에서 자동 확인)" },
                     productId: { type: "string", description: "sku 별칭" },
-                    productType: { type: "string", enum: ["inapp", "subscription"], default: "inapp" },
+                    productType: { type: "string", enum: ["auto", "inapp", "subscription"], default: "auto" },
+                    strict: { type: "boolean", default: true, description: "false면 미완료/만료 상태도 402 대신 조회 결과 반환" },
+                  },
+                },
+              },
+            },
+          },
+          responses: {
+            200: { description: "결제 정보 및 선택 옵션 조회 성공" },
+            400: { description: "토큰 누락 또는 Google Play 검증/SKU 불일치" },
+            401: { description: "로그인 필요" },
+            402: { description: "결제/구독이 완료/활성 상태가 아님" },
+          },
+        },
+      },
+      "/api/iap/quota/grant": {
+        post: {
+          tags: ["System"],
+          operationId: "grantUserUsageQuota",
+          summary: "결제 완료 후 상품 규칙에 따른 이용 횟수 지급",
+          description:
+            "Google Play 결제 토큰을 서버에서 검증(`productsv2` / `subscriptionsv2` / legacy `products`)한 뒤, `iap_product_rules` 규칙(`db_rule`) 또는 미등록 일회성 `_숫자` SKU 규칙(`sku_suffix`)에 따라 이용 횟수를 증가시키거나 무제한 권한을 부여하고 검증된 결제 상세(`purchaseDetails`: `purchaseOptionId`, `basePlanId`, `offerId`, `selectedOption`)도 함께 반환합니다. 동일 `purchaseToken`은 중복 지급되지 않으며, 별칭 `/api/payments/complete`, `/api/usage/grant`도 동일하게 동작합니다.",
+          security: [{ BearerAuth: [] }],
+          requestBody: {
+            required: true,
+            content: {
+              "application/json": {
+                schema: {
+                  type: "object",
+                  required: ["purchaseToken"],
+                  properties: {
+                    sku: { type: "string", example: "quiz_pack_10", description: "선택(미전달 시 purchaseToken 검증 결과에서 자동 확인)" },
+                    productId: { type: "string", description: "sku 별칭" },
+                    productType: { type: "string", enum: ["inapp", "subscription", "auto"], default: "inapp" },
                     purchaseToken: { type: "string" },
                     orderId: { type: "string" },
                     idempotencyKey: { type: "string" },
