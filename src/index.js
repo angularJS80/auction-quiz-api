@@ -137,6 +137,7 @@ import {
   updatePlayTrackTesterGroups,
 } from "./playTesters.js";
 import {
+  buildPublicUsageLimitFromRule,
   formatAdminIapProduct,
   formatPublicIapProduct,
   getIapConfigStatus,
@@ -157,6 +158,7 @@ import {
   listIapProductsFromDb,
   normalizeQuotaKey,
   resolveEffectiveIapProductRuleFromDb,
+  resolveMinInitialQuotaCountFromDb,
   upsertIapProductRuleInDb,
 } from "./db.js";
 
@@ -3788,7 +3790,12 @@ export default {
       const warmupTask = initializeIapProductsCache(env).catch((err) => {
         console.warn("[IAP] cold-start warmup warning:", err?.message || err);
       });
-      if (url.pathname.startsWith("/api/iap/") || url.pathname.startsWith("/api/payments/") || url.pathname.startsWith("/api/store/")) {
+      if (
+        url.pathname.startsWith("/api/iap/") ||
+        url.pathname.startsWith("/api/payments/") ||
+        url.pathname.startsWith("/api/store/") ||
+        url.pathname.startsWith("/api/usage/")
+      ) {
         await warmupTask;
       } else if (ctx && typeof ctx.waitUntil === "function") {
         ctx.waitUntil(warmupTask);
@@ -3814,7 +3821,8 @@ export default {
     if (
       (url.pathname === "/api/iap/products" ||
         url.pathname === "/api/payments/products" ||
-        url.pathname === "/api/store/products") &&
+        url.pathname === "/api/store/products" ||
+        url.pathname === "/api/usage/products") &&
       request.method === "GET"
     ) {
       try {
@@ -3824,9 +3832,26 @@ export default {
         const rawType = String(url.searchParams.get("type") || "").trim().toLowerCase();
         const productType = rawType === "inapp" || rawType === "subscription" ? rawType : null;
         const lang = url.searchParams.get("lang") || null;
+        const rawQuotaKey = url.searchParams.get("quotaKey") ?? url.searchParams.get("quota_key") ?? "";
+        const quotaKey = rawQuotaKey ? normalizeQuotaKey(rawQuotaKey) : null;
+        if (rawQuotaKey && !quotaKey) {
+          return jsonResponse(
+            { ok: false, error: "quotaKey 형식이 올바르지 않습니다. (영문/숫자/._:- 1~64자)" },
+            400
+          );
+        }
 
         const cachedItems = getIapMemoryCache({ activeOnly: true, productType }) || [];
-        const products = cachedItems.map((item) => formatPublicIapProduct(item, { lang })).filter(Boolean);
+        let products = cachedItems.map((item) => formatPublicIapProduct(item, { lang })).filter(Boolean);
+        if (quotaKey) {
+          products = products.filter(
+            (p) => (p.usageLimit?.quotaKey || p.grantRule?.quotaKey) === quotaKey
+          );
+        }
+
+        const initialQuotaInfo = env.DB
+          ? await resolveMinInitialQuotaCountFromDb(env.DB, quotaKey || "default").catch(() => null)
+          : null;
 
         return jsonResponse(
           {
@@ -3834,6 +3859,15 @@ export default {
             source: "memory",
             syncedAt: getIapLastSyncedAt(),
             count: products.length,
+            defaultInitialQuota: initialQuotaInfo
+              ? {
+                  quotaKey: quotaKey || "default",
+                  count: initialQuotaInfo.count,
+                  limitCount: initialQuotaInfo.count,
+                  matchedSku: initialQuotaInfo.matchedSku,
+                  source: initialQuotaInfo.source,
+                }
+              : null,
             products,
           },
           200,
@@ -3851,7 +3885,7 @@ export default {
       }
     }
 
-    const iapDetailMatch = url.pathname.match(/^\/api\/(?:iap|payments|store)\/products\/([^/]+)$/);
+    const iapDetailMatch = url.pathname.match(/^\/api\/(?:iap|payments|store|usage)\/products\/([^/]+)$/);
     if (iapDetailMatch && request.method === "GET") {
       try {
         if (!isIapMemoryCacheLoaded()) {
@@ -3894,6 +3928,107 @@ export default {
     }
 
     if (
+      (url.pathname === "/api/iap/rules" || url.pathname === "/api/usage/rules") &&
+      request.method === "GET"
+    ) {
+      try {
+        if (!isIapMemoryCacheLoaded()) {
+          await initializeIapProductsCache(env);
+        }
+        const rawQuotaKey = url.searchParams.get("quotaKey") ?? url.searchParams.get("quota_key") ?? "";
+        const quotaKey = rawQuotaKey ? normalizeQuotaKey(rawQuotaKey) : null;
+        if (rawQuotaKey && !quotaKey) {
+          return jsonResponse(
+            { ok: false, error: "quotaKey 형식이 올바르지 않습니다. (영문/숫자/._:- 1~64자)" },
+            400
+          );
+        }
+        const lang = url.searchParams.get("lang") || null;
+
+        const allCached = getIapMemoryCache({ activeOnly: false }) || [];
+        const cachedBySku = new Map(allCached.map((item) => [item.sku, item]));
+        const ruleMap = new Map();
+
+        for (const item of allCached) {
+          if (item.status !== "active") continue;
+          const pub = formatPublicIapProduct(item, { lang });
+          if (!pub?.usageLimit) continue;
+          ruleMap.set(pub.sku, {
+            sku: pub.sku,
+            productType: pub.productType,
+            title: pub.title,
+            formattedPrice: pub.formattedPrice,
+            priceMicros: pub.priceMicros,
+            currency: pub.currency,
+            productSynced: true,
+            ...pub.usageLimit,
+          });
+        }
+
+        if (env.DB) {
+          const dbRules = await listIapProductRulesFromDb(env.DB).catch(() => []);
+          for (const r of dbRules) {
+            if (!r?.sku || !r.isActive) continue;
+            if (ruleMap.has(r.sku)) continue;
+            const cachedItem = cachedBySku.get(r.sku);
+            if (cachedItem && cachedItem.status !== "active") continue;
+            const usageLimit = buildPublicUsageLimitFromRule({ ...r, ruleSource: "db_rule" });
+            if (!usageLimit) continue;
+            ruleMap.set(r.sku, {
+              sku: r.sku,
+              productType: cachedItem?.productType || null,
+              title: cachedItem?.title || r.sku,
+              formattedPrice: cachedItem?.formattedPrice || null,
+              priceMicros: cachedItem?.priceMicros ?? null,
+              currency: cachedItem?.currency || null,
+              productSynced: Boolean(cachedItem),
+              ...usageLimit,
+            });
+          }
+        }
+
+        let rules = Array.from(ruleMap.values());
+        if (quotaKey) {
+          rules = rules.filter((r) => r.quotaKey === quotaKey);
+        }
+        rules.sort((a, b) => a.sku.localeCompare(b.sku));
+
+        const initialQuotaInfo = env.DB
+          ? await resolveMinInitialQuotaCountFromDb(env.DB, quotaKey || "default").catch(() => null)
+          : null;
+
+        return jsonResponse(
+          {
+            ok: true,
+            syncedAt: getIapLastSyncedAt(),
+            count: rules.length,
+            defaultInitialQuota: initialQuotaInfo
+              ? {
+                  quotaKey: quotaKey || "default",
+                  count: initialQuotaInfo.count,
+                  limitCount: initialQuotaInfo.count,
+                  matchedSku: initialQuotaInfo.matchedSku,
+                  source: initialQuotaInfo.source,
+                }
+              : null,
+            rules,
+          },
+          200,
+          { "Cache-Control": "public, max-age=30" }
+        );
+      } catch (err) {
+        return jsonResponse(
+          {
+            ok: false,
+            error: "이용상품 규칙 목록을 조회하는 중 오류가 발생했습니다.",
+            detail: err instanceof Error ? err.message : String(err),
+          },
+          500
+        );
+      }
+    }
+
+    if (
       (url.pathname === "/api/iap/quota" || url.pathname === "/api/usage/quota") &&
       request.method === "GET"
     ) {
@@ -3922,6 +4057,8 @@ export default {
         }
 
         const includeLogs = url.searchParams.get("includeLogs") === "true";
+        const includeProducts = url.searchParams.get("includeProducts") !== "false";
+        const lang = url.searchParams.get("lang") || null;
         const logLimit = Math.min(100, Math.max(1, parseInt(url.searchParams.get("limit") || "20", 10) || 20));
         const result = await getUserUsageQuotaFromDb(env.DB, auth.sub, {
           quotaKey,
@@ -3929,12 +4066,72 @@ export default {
           logLimit,
         });
 
+        let publicProducts = [];
+        if (includeProducts) {
+          if (!isIapMemoryCacheLoaded()) {
+            await initializeIapProductsCache(env).catch(() => null);
+          }
+          const cachedItems = getIapMemoryCache({ activeOnly: true }) || [];
+          publicProducts = cachedItems.map((item) => formatPublicIapProduct(item, { lang })).filter(Boolean);
+        }
+
+        const initialCache = new Map();
+        const getInitialInfo = async (key) => {
+          const k = key || "default";
+          if (!initialCache.has(k)) {
+            const info = await resolveMinInitialQuotaCountFromDb(env.DB, k).catch(() => null);
+            initialCache.set(k, info);
+          }
+          return initialCache.get(k);
+        };
+
+        const enrichedQuotas = await Promise.all(
+          result.quotas.map(async (q) => {
+            const initInfo = await getInitialInfo(q.quotaKey);
+            const matchingProducts = includeProducts
+              ? publicProducts
+                  .filter((p) => (p.usageLimit?.quotaKey || p.grantRule?.quotaKey) === q.quotaKey)
+                  .map((p) => ({
+                    sku: p.sku,
+                    productType: p.productType,
+                    title: p.title,
+                    formattedPrice: p.formattedPrice,
+                    grantRule: p.grantRule,
+                    usageLimit: p.usageLimit,
+                  }))
+              : [];
+            return {
+              ...q,
+              initialLimitCount: initInfo ? initInfo.count : null,
+              limitCount: q.isUnlimited ? null : q.totalGrantedCount,
+              ...(includeProducts ? { availableProducts: matchingProducts } : {}),
+            };
+          })
+        );
+
+        const defaultInitialInfo = await getInitialInfo(quotaKey || "default");
+        const filteredProducts = quotaKey
+          ? publicProducts.filter(
+              (p) => (p.usageLimit?.quotaKey || p.grantRule?.quotaKey) === quotaKey
+            )
+          : publicProducts;
+
         return jsonResponse(
           {
             ok: true,
             userKey: auth.sub,
-            ...(quotaKey ? { quota: result.quotas[0] || null } : {}),
-            quotas: result.quotas,
+            ...(quotaKey ? { quota: enrichedQuotas[0] || null } : {}),
+            quotas: enrichedQuotas,
+            defaultInitialQuota: defaultInitialInfo
+              ? {
+                  quotaKey: quotaKey || "default",
+                  count: defaultInitialInfo.count,
+                  limitCount: defaultInitialInfo.count,
+                  matchedSku: defaultInitialInfo.matchedSku,
+                  source: defaultInitialInfo.source,
+                }
+              : null,
+            ...(includeProducts ? { products: filteredProducts } : {}),
             ...(includeLogs ? { logs: result.logs } : {}),
           },
           200,

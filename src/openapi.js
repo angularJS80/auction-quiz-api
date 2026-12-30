@@ -4,9 +4,19 @@
  * so both `/openapi.json` and `/docs` stay in sync for frontend developers.
  */
 
-export const API_VERSION = "1.77.0";
+export const API_VERSION = "1.78.0";
 
 export const API_CHANGELOG = [
+  {
+    version: "1.78.0",
+    date: "2026-12-30",
+    summary: "일반 사용자용 이용상품 및 제한 횟수·초기 기본 한도 조회 기능 확장",
+    changes: [
+      "GET /api/iap/products (별칭: /api/payments/products, /api/store/products, /api/usage/products) 및 /api/iap/products/{sku}: 각 상품에 사용자 친화적인 usageLimit(limitCount, grantCount, unlimitedDays, isUnlimited, label, quotaKey, grantType) 및 grantRule을 포함하고, 목록 응답에 defaultInitialQuota 및 ?quotaKey 필터 추가",
+      "GET /api/iap/rules (별칭: /api/usage/rules) 신규 추가: 일반 사용자도 인증 없이 활성 이용상품별 제한 횟수/무제한 기간 규칙 및 초기 기본 한도(defaultInitialQuota)를 조회 가능",
+      "GET /api/iap/quota (별칭: /api/usage/quota): 사용자 잔여 횟수 응답의 quotas[]에 initialLimitCount, limitCount, availableProducts[]를 추가하고 최상위 products[] 및 defaultInitialQuota를 함께 반환 (?includeProducts=false로 생략 가능)",
+    ],
+  },
   {
     version: "1.77.0",
     date: "2026-12-30",
@@ -3948,15 +3958,16 @@ export function getOpenApiSpec(serverOrigin = "") {
         get: {
           tags: ["System"],
           operationId: "listIapProducts",
-          summary: "인앱결제(IAP) 활성 상품 목록 조회 (메모리 캐시)",
+          summary: "인앱결제(IAP) 활성 상품 및 제한 횟수 목록 조회 (메모리 캐시)",
           description:
-            "서버 기동 시점에 DB(`iap_products`) 및 Google Play 콘솔에서 적재된 인메모리 캐시에서 활성 상품 목록과 각 상품에 적용되는 지급 규칙(`grantRule`)을 지연 없이 반환합니다. (`/api/payments/products`, `/api/store/products` 별칭 동일 지원)",
+            "서버 기동 시점에 DB(`iap_products`) 및 Google Play 콘솔에서 적재된 인메모리 캐시에서 활성 이용상품 목록과 각 상품의 제한 횟수(`usageLimit`, `grantRule`), 초기 무료 한도(`defaultInitialQuota`)를 지연 없이 반환합니다. (`/api/payments/products`, `/api/store/products`, `/api/usage/products` 별칭 동일 지원)",
           parameters: [
             { name: "type", in: "query", required: false, schema: { type: "string", enum: ["inapp", "subscription"] } },
+            { name: "quotaKey", in: "query", required: false, schema: { type: "string", example: "default" } },
             { name: "lang", in: "query", required: false, schema: { type: "string", example: "ko-KR" } },
           ],
           responses: {
-            200: { description: "활성 상품 목록 조회 성공 (source: memory)" },
+            200: { description: "활성 상품 목록 및 제한 횟수 조회 성공 (source: memory)" },
           },
         },
       },
@@ -3964,8 +3975,8 @@ export function getOpenApiSpec(serverOrigin = "") {
         get: {
           tags: ["System"],
           operationId: "getIapProductBySku",
-          summary: "인앱결제(IAP) 단건 상품 상세 조회 (메모리 캐시)",
-          description: "메모리 캐시에서 SKU에 해당하는 활성 상품 정보를 반환합니다.",
+          summary: "인앱결제(IAP) 단건 상품 상세 및 제한 횟수 조회 (메모리 캐시)",
+          description: "메모리 캐시에서 SKU에 해당하는 활성 상품 정보와 이용 제한 횟수(`usageLimit`, `grantRule`)를 반환합니다.",
           parameters: [
             { name: "sku", in: "path", required: true, schema: { type: "string", example: "remove_ads_forever" } },
             { name: "lang", in: "query", required: false, schema: { type: "string", example: "ko-KR" } },
@@ -3973,6 +3984,22 @@ export function getOpenApiSpec(serverOrigin = "") {
           responses: {
             200: { description: "상품 상세 조회 성공" },
             404: { description: "상품 없음", content: { "application/json": { schema: { $ref: "#/components/schemas/ErrorResponse" } } } },
+          },
+        },
+      },
+      "/api/iap/rules": {
+        get: {
+          tags: ["System"],
+          operationId: "listPublicIapRules",
+          summary: "사용자용 활성 이용상품 및 제한 횟수 규칙 목록 조회",
+          description:
+            "일반 사용자가 활성화된 이용상품별 제공 횟수(`limitCount`/`grantCount`), 무제한 기간(`unlimitedDays`, `isUnlimited`), 표시 라벨(`label`) 및 신규 기본 제공 횟수(`defaultInitialQuota`)를 조회합니다. (`/api/usage/rules` 별칭 지원)",
+          parameters: [
+            { name: "quotaKey", in: "query", required: false, schema: { type: "string", example: "default" } },
+            { name: "lang", in: "query", required: false, schema: { type: "string", example: "ko-KR" } },
+          ],
+          responses: {
+            200: { description: "활성 이용상품 규칙 목록 조회 성공" },
           },
         },
       },
@@ -4051,11 +4078,15 @@ export function getOpenApiSpec(serverOrigin = "") {
         get: {
           tags: ["System"],
           operationId: "getUserUsageQuota",
-          summary: "내 이용 횟수 및 무제한 권한 조회",
+          summary: "내 이용 횟수·무제한 권한 및 구매 가능 상품 제한 횟수 조회",
+          description:
+            "로그인 사용자의 잔여/누적 이용 횟수(`quotas[]`)와 함께 각 영역의 초기 무료 횟수(`initialLimitCount`), 구매 가능한 이용상품 목록(`products[]`, `availableProducts[]`) 및 상품별 제한 횟수(`usageLimit`)를 반환합니다. (`/api/usage/quota` 별칭 지원)",
           security: [{ BearerAuth: [] }],
           parameters: [
             { name: "quotaKey", in: "query", required: false, schema: { type: "string", example: "default" } },
+            { name: "includeProducts", in: "query", required: false, schema: { type: "boolean", default: true } },
             { name: "includeLogs", in: "query", required: false, schema: { type: "boolean", default: false } },
+            { name: "lang", in: "query", required: false, schema: { type: "string", example: "ko-KR" } },
             { name: "limit", in: "query", required: false, schema: { type: "integer", default: 20 } },
           ],
           responses: {

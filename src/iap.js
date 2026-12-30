@@ -175,6 +175,33 @@ export function extractBasePlans(rawItem, { activeOnly = false } = {}) {
   return plans;
 }
 
+export function buildPublicUsageLimitFromRule(rule) {
+  if (!rule || typeof rule !== "object" || rule.isActive === false) return null;
+  const quotaKey = String(rule.quotaKey || "default");
+  const grantType = String(rule.grantType || "count");
+  const grantCount = grantType === "count" ? Math.max(0, Number(rule.grantCount ?? 0)) : 0;
+  const unlimitedDays = grantType === "unlimited_days" ? Math.max(0, Number(rule.unlimitedDays ?? 0)) : 0;
+  const isUnlimited = grantType === "unlimited_days" || grantType === "unlimited_forever";
+  let label = "";
+  if (grantType === "unlimited_forever") {
+    label = "평생 무제한";
+  } else if (grantType === "unlimited_days") {
+    label = `${unlimitedDays}일 무제한`;
+  } else {
+    label = `${grantCount}회 이용`;
+  }
+  return {
+    quotaKey,
+    grantType,
+    limitCount: grantType === "count" ? grantCount : null,
+    grantCount,
+    unlimitedDays,
+    isUnlimited,
+    label,
+    ruleSource: rule.ruleSource || "db_rule",
+  };
+}
+
 export function formatPublicIapProduct(item, { lang = null } = {}) {
   if (!item || typeof item !== "object") return null;
   const listings = item.listings && typeof item.listings === "object" ? item.listings : {};
@@ -183,6 +210,7 @@ export function formatPublicIapProduct(item, { lang = null } = {}) {
   const rawDetails = item.rawDetails && typeof item.rawDetails === "object" ? item.rawDetails : {};
   const purchaseOptions = extractPurchaseOptions(rawDetails, { activeOnly: true });
   const basePlans = extractBasePlans(rawDetails, { activeOnly: true });
+  const usageLimit = buildPublicUsageLimitFromRule(item.grantRule);
 
   return {
     sku: item.sku,
@@ -198,16 +226,19 @@ export function formatPublicIapProduct(item, { lang = null } = {}) {
     purchaseOptions,
     defaultPurchaseOptionId: purchaseOptions[0]?.purchaseOptionId || null,
     ...(item.productType === "subscription" || basePlans.length > 0 ? { basePlans } : {}),
-    grantRule:
-      item.grantRule && item.grantRule.isActive !== false
-        ? {
-            quotaKey: item.grantRule.quotaKey,
-            grantType: item.grantRule.grantType,
-            grantCount: Number(item.grantRule.grantCount ?? 0),
-            unlimitedDays: Number(item.grantRule.unlimitedDays ?? 0),
-            ruleSource: item.grantRule.ruleSource || "db_rule",
-          }
-        : null,
+    grantRule: usageLimit
+      ? {
+          quotaKey: usageLimit.quotaKey,
+          grantType: usageLimit.grantType,
+          grantCount: usageLimit.grantCount,
+          limitCount: usageLimit.limitCount,
+          unlimitedDays: usageLimit.unlimitedDays,
+          isUnlimited: usageLimit.isUnlimited,
+          label: usageLimit.label,
+          ruleSource: usageLimit.ruleSource,
+        }
+      : null,
+    usageLimit,
     syncedAt: item.syncedAt || iapLastSyncedAt || null,
   };
 }
@@ -234,6 +265,7 @@ export function formatAdminIapProduct(item, { includeRaw = false } = {}) {
     defaultPurchaseOptionId: purchaseOptions.find((o) => o.state === "ACTIVE")?.purchaseOptionId || purchaseOptions[0]?.purchaseOptionId || null,
     ...(item.productType === "subscription" || basePlans.length > 0 ? { basePlans } : {}),
     grantRule: item.grantRule || null,
+    usageLimit: buildPublicUsageLimitFromRule(item.grantRule),
     syncedAt: item.syncedAt || iapLastSyncedAt || null,
     updatedAt: item.updatedAt || null,
   };
