@@ -453,6 +453,37 @@ export const USER_USAGE_QUOTA_LOGS_USER_CREATED_INDEX_SQL = `
 CREATE INDEX IF NOT EXISTS idx_usage_quota_logs_user_created
 ON user_usage_quota_logs (user_key, created_at DESC, id DESC)`;
 
+export const IAP_PENDING_PURCHASES_TABLE_SQL = `
+CREATE TABLE IF NOT EXISTS iap_pending_purchases (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  user_key TEXT NOT NULL,
+  purchase_token TEXT NOT NULL UNIQUE,
+  sku TEXT,
+  product_type TEXT,
+  order_id TEXT,
+  option_id TEXT,
+  purchase_option_id TEXT,
+  base_plan_id TEXT,
+  offer_id TEXT,
+  quantity INTEGER NOT NULL DEFAULT 1,
+  purchase_state TEXT,
+  consumption_state TEXT,
+  acknowledgement_state TEXT,
+  is_completed INTEGER NOT NULL DEFAULT 0,
+  status TEXT NOT NULL DEFAULT 'pending_grant',
+  source TEXT NOT NULL DEFAULT 'unconsumed_scan',
+  last_error_code TEXT,
+  last_error TEXT,
+  meta_json TEXT NOT NULL DEFAULT '{}',
+  last_seen_at TEXT NOT NULL DEFAULT (datetime('now')),
+  created_at TEXT NOT NULL DEFAULT (datetime('now')),
+  updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+)`;
+
+export const IAP_PENDING_PURCHASES_USER_INDEX_SQL = `
+CREATE INDEX IF NOT EXISTS idx_iap_pending_purchases_user_updated
+ON iap_pending_purchases (user_key, updated_at DESC, id DESC)`;
+
 export const USER_FCM_TOKENS_TABLE_SQL = `
 CREATE TABLE IF NOT EXISTS user_fcm_tokens (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -1320,6 +1351,8 @@ export async function ensureQuestionsSchema(db, options = {}) {
         db.prepare(USER_USAGE_QUOTA_LOGS_PURCHASE_TOKEN_INDEX_SQL),
         db.prepare(USER_USAGE_QUOTA_LOGS_IDEMPOTENCY_INDEX_SQL),
         db.prepare(USER_USAGE_QUOTA_LOGS_USER_CREATED_INDEX_SQL),
+        db.prepare(IAP_PENDING_PURCHASES_TABLE_SQL),
+        db.prepare(IAP_PENDING_PURCHASES_USER_INDEX_SQL),
         db.prepare(USER_FCM_TOKENS_TABLE_SQL),
         db.prepare(USER_FCM_TOKENS_USER_INDEX_SQL),
         db.prepare(FCM_REMINDER_LOGS_TABLE_SQL),
@@ -10882,6 +10915,7 @@ export async function grantUserUsageQuotaInDb(
         quotaKey: cleanKey,
         skipInitialGrant: true,
       });
+      await deletePendingIapPurchaseByTokenInDb(db, cleanToken).catch(() => null);
       return {
         alreadyProcessed: true,
         quota: quotas[0],
@@ -11046,6 +11080,10 @@ export async function grantUserUsageQuotaInDb(
   const finalLog = insertedLogId
     ? await db.prepare("SELECT * FROM user_usage_quota_logs WHERE id = ?1 LIMIT 1").bind(insertedLogId).first()
     : null;
+
+  if (cleanToken) {
+    await deletePendingIapPurchaseByTokenInDb(db, cleanToken).catch(() => null);
+  }
 
   return {
     alreadyProcessed: false,
@@ -11361,6 +11399,9 @@ function formatPurchaseLogForUnconsumed(row, { includePurchaseToken = false } = 
 
   return {
     id: Number(row.id ?? 0),
+    recordType: "quota_log",
+    alreadyGranted: true,
+    needsGrant: false,
     userKey: String(row.user_key || ""),
     quotaKey: String(row.quota_key || "default"),
     sku: row.sku || null,
@@ -11399,6 +11440,328 @@ function formatPurchaseLogForUnconsumed(row, { includePurchaseToken = false } = 
   };
 }
 
+function formatPendingPurchaseForAdmin(row, { includePurchaseToken = false } = {}) {
+  if (!row) return null;
+  const meta = safeParseJsonObject(row.meta_json, {});
+  const consumption = normalizeConsumptionState(row.consumption_state ?? meta?.consumptionState);
+  const acknowledgement = normalizeAcknowledgementState(
+    row.acknowledgement_state ?? meta?.acknowledgementState
+  );
+  const rawToken = row.purchase_token ? String(row.purchase_token) : null;
+  const purchaseOptionId = row.purchase_option_id || meta?.purchaseOptionId || null;
+  const basePlanId = row.base_plan_id || meta?.basePlanId || null;
+  const optionId = row.option_id || purchaseOptionId || basePlanId || null;
+  const pendingId = Number(row.id ?? 0);
+  const isCompleted = Boolean(Number(row.is_completed ?? 0));
+  const statusVal = String(row.status || "pending_grant");
+
+  return {
+    id: -pendingId,
+    pendingId,
+    recordType: "pending_grant",
+    alreadyGranted: false,
+    needsGrant: isCompleted && !consumption.isConsumed,
+    userKey: String(row.user_key || ""),
+    quotaKey: meta?.quotaKey ? String(meta.quotaKey) : "default",
+    sku: row.sku || null,
+    optionId,
+    purchaseOptionId,
+    basePlanId,
+    offerId: row.offer_id || meta?.offerId || null,
+    productType: row.product_type || null,
+    orderId: row.order_id || null,
+    ...(includePurchaseToken ? { purchaseToken: rawToken } : {}),
+    purchaseTokenMasked: maskPurchaseToken(rawToken),
+    grantedCount: 0,
+    grantType: null,
+    unlimitedDays: 0,
+    quantity: Math.max(1, Number(row.quantity ?? 1) || 1),
+    isCompleted,
+    purchaseState: row.purchase_state ?? meta?.purchaseState ?? null,
+    consumptionState: consumption.raw,
+    consumptionStatus: consumption.status,
+    isConsumed: consumption.isConsumed,
+    acknowledgementState: acknowledgement.raw,
+    acknowledgementStatus: acknowledgement.status,
+    isAcknowledged: acknowledgement.isAcknowledged,
+    verificationStatus: statusVal,
+    pendingStatus: statusVal,
+    source: row.source || "unconsumed_scan",
+    ruleSource: meta?.ruleSource || null,
+    matchedKey: meta?.matchedKey || row.sku || null,
+    matchedBy: meta?.matchedBy || null,
+    playCheckedAt: meta?.playCheckedAt || row.last_seen_at || row.updated_at || null,
+    playFinalizeStatus: statusVal === "grant_failed" ? "grant_failed" : "pending_grant",
+    playFinalizeError: row.last_error || null,
+    playFinalizeFailedAt: statusVal === "grant_failed" ? row.updated_at || null : null,
+    playFinalizeRetryCount: Math.max(0, Number(meta?.retryCount ?? 0)),
+    lastErrorCode: row.last_error_code || null,
+    lastError: row.last_error || null,
+    needsRetry: true,
+    acknowledgedAt: null,
+    consumedAt: null,
+    lastSeenAt: row.last_seen_at || null,
+    createdAt: row.created_at || null,
+    updatedAt: row.updated_at || null,
+  };
+}
+
+export async function deletePendingIapPurchaseByTokenInDb(db, purchaseToken) {
+  await ensureQuestionsSchema(db);
+  const cleanToken = String(purchaseToken ?? "").trim();
+  if (!cleanToken) return 0;
+  const res = await db
+    .prepare("DELETE FROM iap_pending_purchases WHERE purchase_token = ?1")
+    .bind(cleanToken)
+    .run();
+  return Number(res?.meta?.changes ?? 0);
+}
+
+export async function upsertPendingIapPurchaseInDb(
+  db,
+  {
+    userKey,
+    purchaseToken,
+    sku = null,
+    productType = null,
+    orderId = null,
+    optionId = null,
+    purchaseOptionId = null,
+    basePlanId = null,
+    offerId = null,
+    quantity = 1,
+    purchaseState = null,
+    consumptionState = null,
+    acknowledgementState = null,
+    isCompleted = false,
+    status = "pending_grant",
+    source = "unconsumed_scan",
+    lastErrorCode = null,
+    lastError = null,
+    meta = {},
+  } = {}
+) {
+  await ensureQuestionsSchema(db);
+  const cleanUser = String(userKey ?? "").trim();
+  const cleanToken = String(purchaseToken ?? "").trim();
+  if (!cleanUser || !cleanToken) return null;
+
+  const alreadyGrantedRow = await db
+    .prepare("SELECT id FROM user_usage_quota_logs WHERE purchase_token = ?1 AND action = 'grant' LIMIT 1")
+    .bind(cleanToken)
+    .first();
+  if (alreadyGrantedRow) {
+    await deletePendingIapPurchaseByTokenInDb(db, cleanToken).catch(() => null);
+    return null;
+  }
+
+  const existing = await db
+    .prepare("SELECT * FROM iap_pending_purchases WHERE purchase_token = ?1 LIMIT 1")
+    .bind(cleanToken)
+    .first();
+  const prevMeta = safeParseJsonObject(existing?.meta_json, {});
+  const nextMeta = {
+    ...prevMeta,
+    ...(meta && typeof meta === "object" ? meta : {}),
+    playCheckedAt: new Date().toISOString(),
+  };
+
+  const cleanStatus = status === "grant_failed" ? "grant_failed" : "pending_grant";
+  const cleanSource = source === "grant_failed" ? "grant_failed" : "unconsumed_scan";
+
+  await db
+    .prepare(
+      `INSERT INTO iap_pending_purchases (
+         user_key, purchase_token, sku, product_type, order_id, option_id,
+         purchase_option_id, base_plan_id, offer_id, quantity,
+         purchase_state, consumption_state, acknowledgement_state, is_completed,
+         status, source, last_error_code, last_error, meta_json,
+         last_seen_at, created_at, updated_at
+       ) VALUES (
+         ?1, ?2, ?3, ?4, ?5, ?6,
+         ?7, ?8, ?9, ?10,
+         ?11, ?12, ?13, ?14,
+         ?15, ?16, ?17, ?18, ?19,
+         datetime('now'), datetime('now'), datetime('now')
+       )
+       ON CONFLICT(purchase_token) DO UPDATE SET
+         user_key = excluded.user_key,
+         sku = COALESCE(excluded.sku, iap_pending_purchases.sku),
+         product_type = COALESCE(excluded.product_type, iap_pending_purchases.product_type),
+         order_id = COALESCE(excluded.order_id, iap_pending_purchases.order_id),
+         option_id = COALESCE(excluded.option_id, iap_pending_purchases.option_id),
+         purchase_option_id = COALESCE(excluded.purchase_option_id, iap_pending_purchases.purchase_option_id),
+         base_plan_id = COALESCE(excluded.base_plan_id, iap_pending_purchases.base_plan_id),
+         offer_id = COALESCE(excluded.offer_id, iap_pending_purchases.offer_id),
+         quantity = excluded.quantity,
+         purchase_state = COALESCE(excluded.purchase_state, iap_pending_purchases.purchase_state),
+         consumption_state = COALESCE(excluded.consumption_state, iap_pending_purchases.consumption_state),
+         acknowledgement_state = COALESCE(excluded.acknowledgement_state, iap_pending_purchases.acknowledgement_state),
+         is_completed = MAX(iap_pending_purchases.is_completed, excluded.is_completed),
+         status = excluded.status,
+         source = excluded.source,
+         last_error_code = excluded.last_error_code,
+         last_error = excluded.last_error,
+         meta_json = excluded.meta_json,
+         last_seen_at = datetime('now'),
+         updated_at = datetime('now')`
+    )
+    .bind(
+      cleanUser,
+      cleanToken,
+      sku ? String(sku).trim() : null,
+      productType ? String(productType).trim().toLowerCase() : null,
+      orderId ? String(orderId).trim() : null,
+      optionId ? String(optionId).trim() : null,
+      purchaseOptionId ? String(purchaseOptionId).trim() : null,
+      basePlanId ? String(basePlanId).trim() : null,
+      offerId ? String(offerId).trim() : null,
+      Math.max(1, Math.floor(Number(quantity) || 1)),
+      purchaseState !== null && purchaseState !== undefined ? String(purchaseState) : null,
+      consumptionState !== null && consumptionState !== undefined ? String(consumptionState) : null,
+      acknowledgementState !== null && acknowledgementState !== undefined
+        ? String(acknowledgementState)
+        : null,
+      isCompleted ? 1 : 0,
+      cleanStatus,
+      cleanSource,
+      lastErrorCode ? String(lastErrorCode).slice(0, 120) : null,
+      lastError ? String(lastError).slice(0, 500) : null,
+      JSON.stringify(nextMeta)
+    )
+    .run();
+
+  const saved = await db
+    .prepare("SELECT * FROM iap_pending_purchases WHERE purchase_token = ?1 LIMIT 1")
+    .bind(cleanToken)
+    .first();
+  return formatPendingPurchaseForAdmin(saved, { includePurchaseToken: false });
+}
+
+export async function updatePendingIapPurchaseInDb(db, pendingId, patch = {}) {
+  await ensureQuestionsSchema(db);
+  const cleanId = Math.abs(Math.floor(Number(pendingId)));
+  if (!Number.isFinite(cleanId) || cleanId <= 0) return null;
+
+  const existing = await db
+    .prepare("SELECT * FROM iap_pending_purchases WHERE id = ?1 LIMIT 1")
+    .bind(cleanId)
+    .first();
+  if (!existing) return null;
+
+  const currentMeta = safeParseJsonObject(existing.meta_json, {});
+  const nextMeta = {
+    ...currentMeta,
+    ...(patch?.meta && typeof patch.meta === "object" ? patch.meta : {}),
+    ...(patch?.playCheckedAt ? { playCheckedAt: patch.playCheckedAt } : {}),
+  };
+
+  await db
+    .prepare(
+      `UPDATE iap_pending_purchases
+       SET sku = COALESCE(?2, sku),
+           order_id = COALESCE(?3, order_id),
+           purchase_state = COALESCE(?4, purchase_state),
+           consumption_state = COALESCE(?5, consumption_state),
+           acknowledgement_state = COALESCE(?6, acknowledgement_state),
+           is_completed = COALESCE(?7, is_completed),
+           last_error_code = ?8,
+           last_error = ?9,
+           meta_json = ?10,
+           updated_at = datetime('now')
+       WHERE id = ?1`
+    )
+    .bind(
+      cleanId,
+      patch.sku !== undefined ? patch.sku : null,
+      patch.orderId !== undefined ? patch.orderId : null,
+      patch.purchaseState !== undefined ? (patch.purchaseState === null ? null : String(patch.purchaseState)) : null,
+      patch.consumptionState !== undefined
+        ? patch.consumptionState === null
+          ? null
+          : String(patch.consumptionState)
+        : null,
+      patch.acknowledgementState !== undefined
+        ? patch.acknowledgementState === null
+          ? null
+          : String(patch.acknowledgementState)
+        : null,
+      patch.isCompleted !== undefined ? (patch.isCompleted ? 1 : 0) : null,
+      patch.lastErrorCode !== undefined ? patch.lastErrorCode : existing.last_error_code,
+      patch.lastError !== undefined ? patch.lastError : existing.last_error,
+      JSON.stringify(nextMeta)
+    )
+    .run();
+
+  const updated = await db
+    .prepare("SELECT * FROM iap_pending_purchases WHERE id = ?1 LIMIT 1")
+    .bind(cleanId)
+    .first();
+  return formatPendingPurchaseForAdmin(updated, { includePurchaseToken: false });
+}
+
+export async function getPendingIapPurchasesByIdsFromDb(db, pendingIds = []) {
+  await ensureQuestionsSchema(db);
+  const cleanIds = Array.from(
+    new Set(
+      (Array.isArray(pendingIds) ? pendingIds : [])
+        .map((id) => Math.abs(Math.floor(Number(id))))
+        .filter((n) => Number.isFinite(n) && n > 0)
+    )
+  ).slice(0, 100);
+  if (cleanIds.length === 0) return [];
+  const ph = cleanIds.map((_, i) => `?${i + 1}`).join(", ");
+  const res = await db
+    .prepare(`SELECT * FROM iap_pending_purchases WHERE id IN (${ph}) ORDER BY id DESC`)
+    .bind(...cleanIds)
+    .all();
+  return res?.results || [];
+}
+
+async function queryPendingPurchasesRows(
+  db,
+  { cleanUser = null, cleanQuotaKey = null, filterType = "all", limit = 200 } = {}
+) {
+  const conditions = [
+    "NOT EXISTS (SELECT 1 FROM user_usage_quota_logs l WHERE l.purchase_token = iap_pending_purchases.purchase_token AND l.action = 'grant')",
+  ];
+  const binds = [];
+
+  if (cleanUser) {
+    binds.push(cleanUser);
+    conditions.push(`user_key = ?${binds.length}`);
+  }
+  if (filterType !== "all") {
+    binds.push(filterType);
+    conditions.push(`(product_type = ?${binds.length} OR product_type IS NULL)`);
+  }
+
+  binds.push(limit);
+  const sql = `SELECT * FROM iap_pending_purchases
+    WHERE ${conditions.join(" AND ")}
+    ORDER BY updated_at DESC, id DESC
+    LIMIT ?${binds.length}`;
+
+  const res = await db.prepare(sql).bind(...binds).all();
+  const rows = res?.results || [];
+  if (!cleanQuotaKey) return rows;
+  return rows.filter((row) => {
+    const meta = safeParseJsonObject(row?.meta_json, {});
+    const qk = meta?.quotaKey ? normalizeQuotaKey(meta.quotaKey) : "default";
+    return qk === cleanQuotaKey;
+  });
+}
+
+function getPurchaseTimestampMs(row, recordType) {
+  const raw =
+    recordType === "pending_grant"
+      ? row?.updated_at || row?.last_seen_at || row?.created_at
+      : row?.created_at;
+  if (!raw) return 0;
+  const parsed = Date.parse(String(raw).includes("T") ? String(raw) : `${String(raw).replace(" ", "T")}Z`);
+  return Number.isNaN(parsed) ? 0 : parsed;
+}
+
 export async function listUnconsumedPurchasesFromDb(
   db,
   {
@@ -11406,6 +11769,7 @@ export async function listUnconsumedPurchasesFromDb(
     quotaKey = null,
     productType = "inapp",
     includeConsumed = false,
+    includePendingGrant = true,
     includePurchaseToken = false,
     limit = 50,
   } = {}
@@ -11443,16 +11807,25 @@ export async function listUnconsumedPurchasesFromDb(
     LIMIT ?${binds.length}`;
 
   const res = await db.prepare(sql).bind(...binds).all();
-  const rawRows = res?.results || [];
+  const rawLogRows = res?.results || [];
+  const rawPendingRows = includePendingGrant
+    ? await queryPendingPurchasesRows(db, {
+        cleanUser,
+        cleanQuotaKey,
+        filterType,
+        limit: Math.min(300, Math.max(safeLimit * 3, 100)),
+      })
+    : [];
 
   let unconsumedCount = 0;
   let consumedCount = 0;
   let unacknowledgedCount = 0;
   let unknownCount = 0;
   let failedCount = 0;
+  let pendingGrantCount = 0;
   const formattedAll = [];
 
-  for (const row of rawRows) {
+  for (const row of rawLogRows) {
     const formatted = formatPurchaseLogForUnconsumed(row, { includePurchaseToken });
     if (!formatted) continue;
     if (formatted.isConsumed) {
@@ -11470,11 +11843,48 @@ export async function listUnconsumedPurchasesFromDb(
       failedCount += 1;
     }
     if (includeConsumed || !formatted.isConsumed) {
-      formattedAll.push({ row, item: formatted });
+      formattedAll.push({
+        row: { ...row, __recordType: "quota_log" },
+        item: formatted,
+        sortTs: getPurchaseTimestampMs(row, "quota_log"),
+      });
     }
   }
 
-  const hasMore = formattedAll.length > safeLimit || (!includeConsumed && rawRows.length >= scanLimit);
+  for (const prow of rawPendingRows) {
+    const formatted = formatPendingPurchaseForAdmin(prow, { includePurchaseToken });
+    if (!formatted) continue;
+    pendingGrantCount += 1;
+    if (formatted.isConsumed) {
+      consumedCount += 1;
+    } else {
+      unconsumedCount += 1;
+      if (formatted.consumptionStatus === "UNKNOWN") {
+        unknownCount += 1;
+      }
+    }
+    if (!formatted.isAcknowledged) {
+      unacknowledgedCount += 1;
+    }
+    if (formatted.needsRetry) {
+      failedCount += 1;
+    }
+    if (includeConsumed || !formatted.isConsumed) {
+      formattedAll.push({
+        row: { ...prow, __recordType: "pending_grant" },
+        item: formatted,
+        sortTs: getPurchaseTimestampMs(prow, "pending_grant"),
+      });
+    }
+  }
+
+  formattedAll.sort((a, b) => {
+    if (b.sortTs !== a.sortTs) return b.sortTs - a.sortTs;
+    return Number(b.item.id ?? 0) - Number(a.item.id ?? 0);
+  });
+
+  const hasMore =
+    formattedAll.length > safeLimit || (!includeConsumed && rawLogRows.length >= scanLimit);
   const sliced = formattedAll.slice(0, safeLimit);
 
   return {
@@ -11482,12 +11892,13 @@ export async function listUnconsumedPurchasesFromDb(
     rawRows: sliced.map((entry) => entry.row),
     hasMore,
     summary: {
-      totalCount: rawRows.length,
+      totalCount: rawLogRows.length + rawPendingRows.length,
       unconsumedCount,
       consumedCount,
       unacknowledgedCount,
       unknownCount,
       failedCount,
+      pendingGrantCount,
       returnedCount: sliced.length,
     },
   };
@@ -11558,6 +11969,7 @@ export async function listAdminPurchaseHistoryFromDb(
     quotaKey = null,
     productType = "all",
     status = "all",
+    includePendingGrant = true,
     includePurchaseToken = false,
     limit = 50,
     offset = 0,
@@ -11592,7 +12004,7 @@ export async function listAdminPurchaseHistoryFromDb(
     conditions.push(`product_type = ?${binds.length}`);
   }
 
-  const scanLimit = normalizedStatus === "all" ? safeLimit + safeOffset + 1 : 500;
+  const scanLimit = normalizedStatus === "all" ? Math.max(safeLimit + safeOffset + 1, 200) : 500;
   binds.push(scanLimit);
 
   const sql = `SELECT * FROM user_usage_quota_logs
@@ -11601,18 +12013,25 @@ export async function listAdminPurchaseHistoryFromDb(
     LIMIT ?${binds.length}`;
 
   const res = await db.prepare(sql).bind(...binds).all();
-  const rawRows = res?.results || [];
+  const rawLogRows = res?.results || [];
+  const rawPendingRows = includePendingGrant
+    ? await queryPendingPurchasesRows(db, {
+        cleanUser,
+        cleanQuotaKey,
+        filterType,
+        limit: 300,
+      })
+    : [];
 
   let unconsumedCount = 0;
   let consumedCount = 0;
   let unacknowledgedCount = 0;
   let unknownCount = 0;
   let failedCount = 0;
+  let pendingGrantCount = 0;
   const matched = [];
 
-  for (const row of rawRows) {
-    const formatted = formatPurchaseLogForUnconsumed(row, { includePurchaseToken });
-    if (!formatted) continue;
+  const pushEntry = (rawRow, formatted, recordType) => {
     if (formatted.isConsumed) consumedCount += 1;
     else {
       unconsumedCount += 1;
@@ -11620,33 +12039,56 @@ export async function listAdminPurchaseHistoryFromDb(
     }
     if (!formatted.isAcknowledged) unacknowledgedCount += 1;
     if (formatted.needsRetry) failedCount += 1;
+    if (recordType === "pending_grant") pendingGrantCount += 1;
 
     let include = true;
     if (normalizedStatus === "unconsumed") include = !formatted.isConsumed;
     else if (normalizedStatus === "consumed") include = formatted.isConsumed;
     else if (normalizedStatus === "unacknowledged") include = !formatted.isAcknowledged;
     else if (normalizedStatus === "failed") include = formatted.needsRetry;
+    else if (normalizedStatus === "pending_grant") include = recordType === "pending_grant";
 
     if (include) {
-      matched.push({ row, item: formatted });
+      matched.push({
+        row: { ...rawRow, __recordType: recordType },
+        item: formatted,
+        sortTs: getPurchaseTimestampMs(rawRow, recordType),
+      });
     }
+  };
+
+  for (const row of rawLogRows) {
+    const formatted = formatPurchaseLogForUnconsumed(row, { includePurchaseToken });
+    if (formatted) pushEntry(row, formatted, "quota_log");
   }
 
+  for (const prow of rawPendingRows) {
+    const formatted = formatPendingPurchaseForAdmin(prow, { includePurchaseToken });
+    if (formatted) pushEntry(prow, formatted, "pending_grant");
+  }
+
+  matched.sort((a, b) => {
+    if (b.sortTs !== a.sortTs) return b.sortTs - a.sortTs;
+    return Number(b.item.id ?? 0) - Number(a.item.id ?? 0);
+  });
+
   const sliced = matched.slice(safeOffset, safeOffset + safeLimit);
-  const hasMore = matched.length > safeOffset + safeLimit || (normalizedStatus !== "all" && rawRows.length >= scanLimit);
+  const hasMore =
+    matched.length > safeOffset + safeLimit || (normalizedStatus !== "all" && rawLogRows.length >= scanLimit);
 
   return {
     purchases: sliced.map((entry) => entry.item),
     rawRows: sliced.map((entry) => entry.row),
     hasMore,
     summary: {
-      totalCount: rawRows.length,
+      totalCount: rawLogRows.length + rawPendingRows.length,
       matchedCount: matched.length,
       unconsumedCount,
       consumedCount,
       unacknowledgedCount,
       unknownCount,
       failedCount,
+      pendingGrantCount,
       returnedCount: sliced.length,
     },
   };
@@ -11656,6 +12098,7 @@ export async function deletePurchaseHistoryLogsFromDb(
   db,
   {
     logIds = [],
+    pendingIds = [],
     purchaseTokens = [],
     orderId = null,
     userKey = null,
@@ -11664,12 +12107,18 @@ export async function deletePurchaseHistoryLogsFromDb(
 ) {
   await ensureQuestionsSchema(db);
 
-  const cleanIds = Array.from(
-    new Set(
-      (Array.isArray(logIds) ? logIds : [])
-        .map((id) => Math.floor(Number(id)))
-        .filter((n) => Number.isFinite(n) && n > 0)
-    )
+  const parsedLogIds = (Array.isArray(logIds) ? logIds : [])
+    .map((id) => Math.floor(Number(id)))
+    .filter((n) => Number.isFinite(n) && n !== 0);
+
+  const cleanIds = Array.from(new Set(parsedLogIds.filter((n) => n > 0))).slice(0, 100);
+  const cleanPendingIds = Array.from(
+    new Set([
+      ...parsedLogIds.filter((n) => n < 0).map((n) => Math.abs(n)),
+      ...(Array.isArray(pendingIds) ? pendingIds : [])
+        .map((id) => Math.abs(Math.floor(Number(id))))
+        .filter((n) => Number.isFinite(n) && n > 0),
+    ])
   ).slice(0, 100);
 
   const cleanTokens = Array.from(
@@ -11683,57 +12132,94 @@ export async function deletePurchaseHistoryLogsFromDb(
   const cleanOrderId = orderId ? String(orderId).trim() : null;
   const cleanUserKey = userKey ? String(userKey).trim() : null;
 
-  if (cleanIds.length === 0 && cleanTokens.length === 0 && !cleanOrderId) {
+  if (cleanIds.length === 0 && cleanPendingIds.length === 0 && cleanTokens.length === 0 && !cleanOrderId) {
     const err = new Error("삭제할 구매 내역의 logId(logIds), purchaseToken(purchaseTokens), 또는 orderId 중 하나 이상이 필요합니다.");
     err.status = 400;
     err.code = "DELETE_TARGET_REQUIRED";
     throw err;
   }
 
-  const targetClauses = [];
-  const binds = [];
+  let rowsToDelete = [];
+  if (cleanIds.length > 0 || cleanTokens.length > 0 || cleanOrderId) {
+    const targetClauses = [];
+    const binds = [];
 
-  if (cleanIds.length > 0) {
-    const ph = cleanIds.map((id) => {
-      binds.push(id);
-      return `?${binds.length}`;
-    });
-    targetClauses.push(`id IN (${ph.join(", ")})`);
+    if (cleanIds.length > 0) {
+      const ph = cleanIds.map((id) => {
+        binds.push(id);
+        return `?${binds.length}`;
+      });
+      targetClauses.push(`id IN (${ph.join(", ")})`);
+    }
+    if (cleanTokens.length > 0) {
+      const ph = cleanTokens.map((tok) => {
+        binds.push(tok);
+        return `?${binds.length}`;
+      });
+      targetClauses.push(`purchase_token IN (${ph.join(", ")})`);
+    }
+    if (cleanOrderId) {
+      binds.push(cleanOrderId);
+      targetClauses.push(`order_id = ?${binds.length}`);
+    }
+
+    const whereParts = [
+      "action = 'grant'",
+      "(purchase_token IS NOT NULL OR verification_status != 'initial_default')",
+      `(${targetClauses.join(" OR ")})`,
+    ];
+
+    if (cleanUserKey) {
+      binds.push(cleanUserKey);
+      whereParts.push(`user_key = ?${binds.length}`);
+    }
+
+    const res = await db
+      .prepare(
+        `SELECT * FROM user_usage_quota_logs
+         WHERE ${whereParts.join(" AND ")}
+         ORDER BY id DESC`
+      )
+      .bind(...binds)
+      .all();
+    rowsToDelete = res?.results || [];
   }
-  if (cleanTokens.length > 0) {
-    const ph = cleanTokens.map((tok) => {
-      binds.push(tok);
-      return `?${binds.length}`;
-    });
-    targetClauses.push(`purchase_token IN (${ph.join(", ")})`);
+
+  let pendingRowsToDelete = [];
+  if (cleanPendingIds.length > 0 || cleanTokens.length > 0 || cleanOrderId) {
+    const pTargets = [];
+    const pBinds = [];
+    if (cleanPendingIds.length > 0) {
+      const ph = cleanPendingIds.map((id) => {
+        pBinds.push(id);
+        return `?${pBinds.length}`;
+      });
+      pTargets.push(`id IN (${ph.join(", ")})`);
+    }
+    if (cleanTokens.length > 0) {
+      const ph = cleanTokens.map((tok) => {
+        pBinds.push(tok);
+        return `?${pBinds.length}`;
+      });
+      pTargets.push(`purchase_token IN (${ph.join(", ")})`);
+    }
+    if (cleanOrderId) {
+      pBinds.push(cleanOrderId);
+      pTargets.push(`order_id = ?${pBinds.length}`);
+    }
+    const pWhere = [`(${pTargets.join(" OR ")})`];
+    if (cleanUserKey) {
+      pBinds.push(cleanUserKey);
+      pWhere.push(`user_key = ?${pBinds.length}`);
+    }
+    const pRes = await db
+      .prepare(`SELECT * FROM iap_pending_purchases WHERE ${pWhere.join(" AND ")} ORDER BY id DESC`)
+      .bind(...pBinds)
+      .all();
+    pendingRowsToDelete = pRes?.results || [];
   }
-  if (cleanOrderId) {
-    binds.push(cleanOrderId);
-    targetClauses.push(`order_id = ?${binds.length}`);
-  }
 
-  const whereParts = [
-    "action = 'grant'",
-    "(purchase_token IS NOT NULL OR verification_status != 'initial_default')",
-    `(${targetClauses.join(" OR ")})`,
-  ];
-
-  if (cleanUserKey) {
-    binds.push(cleanUserKey);
-    whereParts.push(`user_key = ?${binds.length}`);
-  }
-
-  const res = await db
-    .prepare(
-      `SELECT * FROM user_usage_quota_logs
-       WHERE ${whereParts.join(" AND ")}
-       ORDER BY id DESC`
-    )
-    .bind(...binds)
-    .all();
-  const rowsToDelete = res?.results || [];
-
-  if (rowsToDelete.length === 0) {
+  if (rowsToDelete.length === 0 && pendingRowsToDelete.length === 0) {
     return {
       deletedCount: 0,
       deletedIds: [],
@@ -11744,14 +12230,25 @@ export async function deletePurchaseHistoryLogsFromDb(
   }
 
   const deleteIds = rowsToDelete.map((r) => Number(r.id));
-  const delPlaceholders = deleteIds.map((_, idx) => `?${idx + 1}`).join(", ");
-  await db
-    .prepare(`DELETE FROM user_usage_quota_logs WHERE id IN (${delPlaceholders})`)
-    .bind(...deleteIds)
-    .run();
+  if (deleteIds.length > 0) {
+    const delPlaceholders = deleteIds.map((_, idx) => `?${idx + 1}`).join(", ");
+    await db
+      .prepare(`DELETE FROM user_usage_quota_logs WHERE id IN (${delPlaceholders})`)
+      .bind(...deleteIds)
+      .run();
+  }
+
+  const deletePendingIds = pendingRowsToDelete.map((r) => Number(r.id));
+  if (deletePendingIds.length > 0) {
+    const pDelPlaceholders = deletePendingIds.map((_, idx) => `?${idx + 1}`).join(", ");
+    await db
+      .prepare(`DELETE FROM iap_pending_purchases WHERE id IN (${pDelPlaceholders})`)
+      .bind(...deletePendingIds)
+      .run();
+  }
 
   const adjustedQuotas = [];
-  if (adjustQuota) {
+  if (adjustQuota && rowsToDelete.length > 0) {
     const perUserQuota = new Map();
     for (const row of rowsToDelete) {
       const u = String(row.user_key || "").trim();
@@ -11821,11 +12318,15 @@ export async function deletePurchaseHistoryLogsFromDb(
   }
 
   return {
-    deletedCount: rowsToDelete.length,
-    deletedIds: deleteIds,
-    deletedPurchases: rowsToDelete.map((row) =>
-      formatPurchaseLogForUnconsumed(row, { includePurchaseToken: false })
-    ),
+    deletedCount: rowsToDelete.length + pendingRowsToDelete.length,
+    deletedIds: [...deleteIds, ...deletePendingIds.map((pid) => -pid)],
+    deletedPendingIds: deletePendingIds,
+    deletedPurchases: [
+      ...rowsToDelete.map((row) => formatPurchaseLogForUnconsumed(row, { includePurchaseToken: false })),
+      ...pendingRowsToDelete.map((prow) =>
+        formatPendingPurchaseForAdmin(prow, { includePurchaseToken: false })
+      ),
+    ],
     quotaAdjusted: Boolean(adjustQuota),
     adjustedQuotas,
   };

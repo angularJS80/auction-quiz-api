@@ -154,8 +154,10 @@ import {
 import {
   consumeUserUsageQuotaInDb,
   deleteIapProductRuleFromDb,
+  deletePendingIapPurchaseByTokenInDb,
   deletePurchaseHistoryLogsFromDb,
   findGrantedPurchasesByTokensFromDb,
+  getPendingIapPurchasesByIdsFromDb,
   getUserUsageQuotaFromDb,
   grantUserUsageQuotaInDb,
   listAdminPurchaseHistoryFromDb,
@@ -168,8 +170,10 @@ import {
   normalizeQuotaKey,
   resolveEffectiveIapProductRuleFromDb,
   resolveMinInitialQuotaCountFromDb,
+  updatePendingIapPurchaseInDb,
   updatePurchaseLogMetaInDb,
   upsertIapProductRuleInDb,
+  upsertPendingIapPurchaseInDb,
 } from "./db.js";
 
 const CORS_HEADERS = {
@@ -4221,6 +4225,14 @@ export default {
       if (!env.DB) {
         return jsonResponse({ ok: false, error: "D1 바인딩(DB)이 연결되어 있지 않습니다." }, 500);
       }
+      let grantUserKey = null;
+      let grantToken = null;
+      let grantSku = null;
+      let grantProductType = null;
+      let grantOrderId = null;
+      let grantOptionId = null;
+      let grantOfferId = null;
+      let grantVerifiedPurchase = null;
       try {
         const auth = await resolveRequestAuth(request, env);
         if (!auth.authenticated || !auth.sub) {
@@ -4232,6 +4244,7 @@ export default {
             401
           );
         }
+        grantUserKey = auth.sub;
 
         const body = await request.json().catch(() => null);
         if (!body || typeof body !== "object" || Array.isArray(body)) {
@@ -4242,8 +4255,10 @@ export default {
         if (sku.length > 150) {
           return jsonResponse({ ok: false, error: "유효한 상품 ID(sku 또는 productId)가 필요합니다." }, 400);
         }
+        grantSku = sku || null;
 
         const purchaseToken = String(body.purchaseToken ?? body.purchase_token ?? "").trim() || null;
+        grantToken = purchaseToken;
         const allowUnverifiedDev = String(env.ALLOW_UNVERIFIED_IAP_GRANT || "").toLowerCase() === "true";
 
         if (!purchaseToken && !allowUnverifiedDev) {
@@ -4312,6 +4327,12 @@ export default {
             ? devOptionId
             : null;
         const resolvedOfferId = verifiedPurchase?.offerId || null;
+        grantSku = sku || null;
+        grantProductType = productType || null;
+        grantOrderId = verifiedOrderId || null;
+        grantOptionId = resolvedOptionId;
+        grantOfferId = resolvedOfferId;
+        grantVerifiedPurchase = verifiedPurchase;
 
         // Look up server-authoritative rule: optionId first if purchased item has an option, else productId (`sku`)
         const rule = await resolveEffectiveIapProductRuleFromDb(env.DB, sku, {
@@ -4324,11 +4345,35 @@ export default {
             ? `옵션(${resolvedOptionId}) 및 상품(${sku})`
             : `상품(${sku})`;
           const suggestedRuleSku = resolvedOptionId || sku;
+          const ruleErrMsg = `${targetDesc}에 대한 이용 횟수 지급 규칙이 등록되어 있지 않거나 비활성 상태입니다. 관리자가 PUT /api/admin/iap/rules/${encodeURIComponent(suggestedRuleSku)} 로 규칙을 등록해 주세요.`;
+          if (purchaseToken) {
+            await upsertPendingIapPurchaseInDb(env.DB, {
+              userKey: auth.sub,
+              purchaseToken,
+              sku,
+              productType,
+              orderId: verifiedOrderId,
+              optionId: resolvedOptionId,
+              purchaseOptionId: verifiedPurchase?.purchaseOptionId || null,
+              basePlanId: verifiedPurchase?.basePlanId || null,
+              offerId: resolvedOfferId,
+              quantity: verifiedPurchase?.quantity || 1,
+              purchaseState: verifiedPurchase?.purchaseState ?? null,
+              consumptionState: verifiedPurchase?.consumptionState ?? null,
+              acknowledgementState: verifiedPurchase?.acknowledgementState ?? null,
+              isCompleted: Boolean(verifiedPurchase?.isCompleted),
+              status: "grant_failed",
+              source: "grant_failed",
+              lastErrorCode: "RULE_NOT_CONFIGURED",
+              lastError: ruleErrMsg,
+              meta: { suggestedRuleSku },
+            }).catch(() => null);
+          }
           return jsonResponse(
             {
               ok: false,
               code: "RULE_NOT_CONFIGURED",
-              error: `${targetDesc}에 대한 이용 횟수 지급 규칙이 등록되어 있지 않거나 비활성 상태입니다. 관리자가 PUT /api/admin/iap/rules/${encodeURIComponent(suggestedRuleSku)} 로 규칙을 등록해 주세요.`,
+              error: ruleErrMsg,
             },
             400
           );
@@ -4647,6 +4692,31 @@ export default {
       } catch (err) {
         const status =
           err && typeof err === "object" && typeof err.status === "number" ? err.status : 500;
+        const errCode =
+          err && typeof err === "object" && err.code ? String(err.code) : `HTTP_${status}`;
+        const errMsg = err instanceof Error ? err.message : String(err);
+        if (grantUserKey && grantToken && errCode !== "PURCHASE_TOKEN_ALREADY_USED") {
+          await upsertPendingIapPurchaseInDb(env.DB, {
+            userKey: grantUserKey,
+            purchaseToken: grantToken,
+            sku: grantSku || grantVerifiedPurchase?.sku || null,
+            productType: grantProductType || grantVerifiedPurchase?.productType || null,
+            orderId: grantOrderId || grantVerifiedPurchase?.orderId || null,
+            optionId: grantOptionId,
+            purchaseOptionId: grantVerifiedPurchase?.purchaseOptionId || null,
+            basePlanId: grantVerifiedPurchase?.basePlanId || null,
+            offerId: grantOfferId,
+            quantity: grantVerifiedPurchase?.quantity || 1,
+            purchaseState: grantVerifiedPurchase?.purchaseState ?? null,
+            consumptionState: grantVerifiedPurchase?.consumptionState ?? null,
+            acknowledgementState: grantVerifiedPurchase?.acknowledgementState ?? null,
+            isCompleted: Boolean(grantVerifiedPurchase?.isCompleted),
+            status: "grant_failed",
+            source: "grant_failed",
+            lastErrorCode: errCode,
+            lastError: errMsg,
+          }).catch(() => null);
+        }
         return jsonResponse(
           {
             ok: false,
@@ -4873,17 +4943,29 @@ export default {
               });
               const consumption = normalizeConsumptionState(verified.consumptionState);
               const nowIso = new Date().toISOString();
-              await updatePurchaseLogMetaInDb(env.DB, row.id, {
-                purchaseState: verified.purchaseState ?? null,
-                consumptionState: verified.consumptionState ?? null,
-                acknowledgementState: verified.acknowledgementState ?? null,
-                playCheckedAt: nowIso,
-                ...(consumption.isConsumed ? { consumedAt: nowIso } : {}),
-              });
+              if (row.__recordType === "pending_grant") {
+                await updatePendingIapPurchaseInDb(env.DB, row.id, {
+                  sku: verified.sku || row.sku || null,
+                  orderId: verified.orderId || row.order_id || null,
+                  purchaseState: verified.purchaseState ?? null,
+                  consumptionState: verified.consumptionState ?? null,
+                  acknowledgementState: verified.acknowledgementState ?? null,
+                  isCompleted: Boolean(verified.isCompleted),
+                  playCheckedAt: nowIso,
+                });
+              } else {
+                await updatePurchaseLogMetaInDb(env.DB, row.id, {
+                  purchaseState: verified.purchaseState ?? null,
+                  consumptionState: verified.consumptionState ?? null,
+                  acknowledgementState: verified.acknowledgementState ?? null,
+                  playCheckedAt: nowIso,
+                  ...(consumption.isConsumed ? { consumedAt: nowIso } : {}),
+                });
+              }
               refreshedPlayCount += 1;
             } catch (err) {
               playWarnings.push({
-                logId: Number(row.id ?? 0),
+                logId: row.__recordType === "pending_grant" ? -Number(row.id ?? 0) : Number(row.id ?? 0),
                 sku: row.sku || null,
                 purchaseTokenMasked: maskPurchaseToken(tok),
                 error: err instanceof Error ? err.message : String(err),
@@ -5083,16 +5165,6 @@ export default {
               }).catch(() => null);
             }
 
-            if (consumption.isConsumed) {
-              consumedCount += 1;
-              if (!includeConsumed) continue;
-            } else {
-              unconsumedCount += 1;
-            }
-
-            if (alreadyGranted) alreadyGrantedCount += 1;
-            else notGrantedCount += 1;
-
             const resolvedSku = verified.sku || entry.sku;
             const verifiedOptionId = verified.purchaseOptionId || verified.basePlanId || null;
             let usageLimit = null;
@@ -5104,6 +5176,63 @@ export default {
               }).catch(() => null);
               usageLimit = buildPublicUsageLimitFromRule(rule);
             }
+
+            let pendingRecord = null;
+            const acknowledgement = normalizeAcknowledgementState(verified.acknowledgementState);
+            if (!alreadyGranted) {
+              if (!consumption.isConsumed || !acknowledgement.isAcknowledged) {
+                pendingRecord = await upsertPendingIapPurchaseInDb(env.DB, {
+                  userKey: auth.sub,
+                  purchaseToken: entry.purchaseToken,
+                  sku: resolvedSku,
+                  productType: verified.productType,
+                  orderId: verified.orderId,
+                  optionId: verifiedOptionId,
+                  purchaseOptionId: verified.purchaseOptionId,
+                  basePlanId: verified.basePlanId,
+                  offerId: verified.offerId,
+                  quantity: verified.quantity,
+                  purchaseState: verified.purchaseState,
+                  consumptionState: verified.consumptionState,
+                  acknowledgementState: verified.acknowledgementState,
+                  isCompleted: verified.isCompleted,
+                  status: "pending_grant",
+                  source: "unconsumed_scan",
+                  meta: {
+                    apiSource: verified.apiSource,
+                    offerTags: verified.offerTags,
+                    ...(usageLimit?.quotaKey ? { quotaKey: usageLimit.quotaKey } : {}),
+                  },
+                }).catch(() => null);
+              } else {
+                // Keep existing pending record in sync if it later became consumed/acknowledged on Play
+                await env.DB
+                  .prepare(
+                    `UPDATE iap_pending_purchases
+                     SET consumption_state = ?1,
+                         acknowledgement_state = ?2,
+                         updated_at = datetime('now')
+                     WHERE purchase_token = ?3`
+                  )
+                  .bind(
+                    verified.consumptionState ?? null,
+                    verified.acknowledgementState ?? null,
+                    entry.purchaseToken
+                  )
+                  .run()
+                  .catch(() => null);
+              }
+            }
+
+            if (consumption.isConsumed) {
+              consumedCount += 1;
+              if (!includeConsumed) continue;
+            } else {
+              unconsumedCount += 1;
+            }
+
+            if (alreadyGranted) alreadyGrantedCount += 1;
+            else notGrantedCount += 1;
 
             const matchedRaw = resolvedSku ? cachedItems.find((p) => p.sku === resolvedSku) || null : null;
             const matchedProduct = matchedRaw ? formatPublicIapProduct(matchedRaw) : null;
@@ -5136,6 +5265,7 @@ export default {
               subscriptionState: verified.subscriptionState || null,
               expiryTime: verified.expiryTime || null,
               acknowledgementState: verified.acknowledgementState,
+              isAcknowledged: acknowledgement.isAcknowledged,
               consumptionState: consumption.raw,
               consumptionStatus: consumption.status,
               isConsumed: consumption.isConsumed,
@@ -5144,6 +5274,8 @@ export default {
               grantedToOtherUser,
               grantLogId: grantedToCurrentUser ? Number(existingLog.id) : null,
               grantedAt: grantedToCurrentUser ? existingLog.created_at || null : null,
+              pendingSynced: Boolean(pendingRecord),
+              pendingId: pendingRecord?.pendingId ?? null,
               needsGrant: verified.isCompleted && !consumption.isConsumed && !alreadyGranted,
               selectedOption,
               usageLimit,
@@ -11455,6 +11587,7 @@ export default {
         const productType =
           rawProductType === "subscription" || rawProductType === "all" ? rawProductType : "inapp";
         const includeConsumed = url.searchParams.get("includeConsumed") === "true";
+        const includePendingGrant = url.searchParams.get("includePendingGrant") !== "false";
         const includeToken = url.searchParams.get("includeToken") === "true";
         const refreshPlay = url.searchParams.get("refreshPlay") === "true";
         const limit = Math.min(100, Math.max(1, parseInt(url.searchParams.get("limit") || "50", 10) || 50));
@@ -11464,6 +11597,7 @@ export default {
           quotaKey,
           productType,
           includeConsumed,
+          includePendingGrant,
           includePurchaseToken: true,
           limit,
         });
@@ -11487,21 +11621,33 @@ export default {
               const consumption = normalizeConsumptionState(verified.consumptionState);
               const acknowledgement = normalizeAcknowledgementState(verified.acknowledgementState);
               const nowIso = new Date().toISOString();
-              await updatePurchaseLogMetaInDb(env.DB, row.id, {
-                purchaseState: verified.purchaseState ?? null,
-                consumptionState: verified.consumptionState ?? null,
-                acknowledgementState: verified.acknowledgementState ?? null,
-                playCheckedAt: nowIso,
-                ...(consumption.isConsumed ? { consumedAt: nowIso } : {}),
-                ...(acknowledgement.isAcknowledged ? { acknowledgedAt: nowIso } : {}),
-                ...(consumption.isConsumed && acknowledgement.isAcknowledged
-                  ? { playFinalizeStatus: "already_done", playFinalizeError: null }
-                  : {}),
-              });
+              if (row.__recordType === "pending_grant") {
+                await updatePendingIapPurchaseInDb(env.DB, row.id, {
+                  sku: verified.sku || row.sku || null,
+                  orderId: verified.orderId || row.order_id || null,
+                  purchaseState: verified.purchaseState ?? null,
+                  consumptionState: verified.consumptionState ?? null,
+                  acknowledgementState: verified.acknowledgementState ?? null,
+                  isCompleted: Boolean(verified.isCompleted),
+                  playCheckedAt: nowIso,
+                });
+              } else {
+                await updatePurchaseLogMetaInDb(env.DB, row.id, {
+                  purchaseState: verified.purchaseState ?? null,
+                  consumptionState: verified.consumptionState ?? null,
+                  acknowledgementState: verified.acknowledgementState ?? null,
+                  playCheckedAt: nowIso,
+                  ...(consumption.isConsumed ? { consumedAt: nowIso } : {}),
+                  ...(acknowledgement.isAcknowledged ? { acknowledgedAt: nowIso } : {}),
+                  ...(consumption.isConsumed && acknowledgement.isAcknowledged
+                    ? { playFinalizeStatus: "already_done", playFinalizeError: null }
+                    : {}),
+                });
+              }
               refreshedPlayCount += 1;
             } catch (err) {
               playWarnings.push({
-                logId: Number(row.id ?? 0),
+                logId: row.__recordType === "pending_grant" ? -Number(row.id ?? 0) : Number(row.id ?? 0),
                 sku: row.sku || null,
                 purchaseTokenMasked: maskPurchaseToken(tok),
                 error: err instanceof Error ? err.message : String(err),
@@ -11514,6 +11660,7 @@ export default {
             quotaKey,
             productType,
             includeConsumed,
+            includePendingGrant,
             includePurchaseToken: true,
             limit,
           });
@@ -11528,7 +11675,7 @@ export default {
         return jsonResponse(
           {
             ok: true,
-            filter: { userKey, quotaKey, productType, includeConsumed, includeToken, refreshPlay, limit },
+            filter: { userKey, quotaKey, productType, includeConsumed, includePendingGrant, includeToken, refreshPlay, limit },
             refreshedPlayCount,
             ...(refreshPlay && playWarnings.length > 0 ? { playWarnings } : {}),
             hasMore: finalList.hasMore,
@@ -11560,27 +11707,44 @@ export default {
         const dryRun = safeBody.dryRun === true;
         const userKey = String(safeBody.userKey ?? safeBody.user_key ?? "").trim() || null;
         const limit = Math.min(50, Math.max(1, Math.floor(Number(safeBody.limit) || 20)));
-        const logIds = Array.isArray(safeBody.logIds)
-          ? Array.from(new Set(safeBody.logIds.map((id) => Math.floor(Number(id))).filter((n) => Number.isFinite(n) && n > 0))).slice(0, 50)
+        const grantPending = safeBody.grantPending === true || safeBody.grant_pending === true;
+        const rawIds = Array.isArray(safeBody.logIds)
+          ? safeBody.logIds.map((id) => Math.floor(Number(id))).filter((n) => Number.isFinite(n) && n !== 0)
           : [];
+        const logIds = Array.from(new Set(rawIds.filter((n) => n > 0))).slice(0, 50);
+        const pendingIds = Array.from(
+          new Set([
+            ...rawIds.filter((n) => n < 0).map((n) => Math.abs(n)),
+            ...(Array.isArray(safeBody.pendingIds)
+              ? safeBody.pendingIds.map((id) => Math.abs(Math.floor(Number(id)))).filter((n) => Number.isFinite(n) && n > 0)
+              : []),
+          ])
+        ).slice(0, 50);
 
         let targetRows = [];
-        if (logIds.length > 0) {
-          const placeholders = logIds.map((_, idx) => `?${idx + 1}`).join(", ");
-          const res = await env.DB
-            .prepare(
-              `SELECT * FROM user_usage_quota_logs
-               WHERE id IN (${placeholders}) AND action = 'grant' AND purchase_token IS NOT NULL
-               ORDER BY id DESC`
-            )
-            .bind(...logIds)
-            .all();
-          targetRows = res?.results || [];
+        if (logIds.length > 0 || pendingIds.length > 0) {
+          if (logIds.length > 0) {
+            const placeholders = logIds.map((_, idx) => `?${idx + 1}`).join(", ");
+            const res = await env.DB
+              .prepare(
+                `SELECT * FROM user_usage_quota_logs
+                 WHERE id IN (${placeholders}) AND action = 'grant' AND purchase_token IS NOT NULL
+                 ORDER BY id DESC`
+              )
+              .bind(...logIds)
+              .all();
+            targetRows.push(...(res?.results || []).map((r) => ({ ...r, __recordType: "quota_log" })));
+          }
+          if (pendingIds.length > 0) {
+            const pRows = await getPendingIapPurchasesByIdsFromDb(env.DB, pendingIds);
+            targetRows.push(...pRows.map((r) => ({ ...r, __recordType: "pending_grant" })));
+          }
         } else {
           const listed = await listUnconsumedPurchasesFromDb(env.DB, {
             userKey,
             productType: "inapp",
             includeConsumed: mode === "acknowledge" || mode === "both",
+            includePendingGrant: grantPending,
             includePurchaseToken: true,
             limit,
           });
@@ -11593,10 +11757,12 @@ export default {
         let skippedCount = 0;
         let failedCount = 0;
 
-        for (const row of targetRows) {
+        for (const rawRow of targetRows) {
+          let row = rawRow;
+          const isPending = row?.__recordType === "pending_grant";
           const tok = row?.purchase_token ? String(row.purchase_token).trim() : "";
           const sku = row?.sku ? String(row.sku).trim() : "";
-          const logId = Number(row?.id ?? 0);
+          let logId = isPending ? -Number(row?.id ?? 0) : Number(row?.id ?? 0);
           if (!tok || !sku) {
             skippedCount += 1;
             results.push({
@@ -11608,6 +11774,104 @@ export default {
               reason: !tok ? "missing_purchase_token" : "missing_sku",
             });
             continue;
+          }
+
+          if (isPending) {
+            if (!grantPending) {
+              skippedCount += 1;
+              results.push({
+                logId,
+                pendingId: Number(row.id),
+                recordType: "pending_grant",
+                sku,
+                orderId: row?.order_id || null,
+                purchaseTokenMasked: maskPurchaseToken(tok),
+                status: "skipped",
+                reason: "not_granted_yet_use_grantPending",
+              });
+              continue;
+            }
+            if (dryRun) {
+              results.push({
+                logId,
+                pendingId: Number(row.id),
+                recordType: "pending_grant",
+                sku,
+                orderId: row?.order_id || null,
+                purchaseTokenMasked: maskPurchaseToken(tok),
+                status: "would_grant_and_process",
+                mode,
+              });
+              continue;
+            }
+            try {
+              const verifiedForGrant = await verifyGooglePlayPurchase(env, {
+                sku,
+                productType: row.product_type === "subscription" ? "subscription" : "inapp",
+                purchaseToken: tok,
+                requireCompleted: true,
+              });
+              const resolvedSku = verifiedForGrant.sku || sku;
+              const resolvedOpt = verifiedForGrant.purchaseOptionId || verifiedForGrant.basePlanId || null;
+              const rule = await resolveEffectiveIapProductRuleFromDb(env.DB, resolvedSku, {
+                optionId: resolvedOpt,
+                offerId: verifiedForGrant.offerId || null,
+                productType: verifiedForGrant.productType,
+              });
+              if (!rule || rule.blockedByInactiveRule || !rule.isActive) {
+                throw Object.assign(new Error(`상품(${resolvedSku}) 규칙이 등록되어 있지 않습니다.`), {
+                  code: "RULE_NOT_CONFIGURED",
+                });
+              }
+              const granted = await grantUserUsageQuotaInDb(env.DB, {
+                userKey: row.user_key,
+                quotaKey: rule.quotaKey,
+                grantType: rule.grantType,
+                grantCount: rule.grantCount,
+                unlimitedDays: rule.unlimitedDays,
+                sku: resolvedSku,
+                productType: verifiedForGrant.productType,
+                purchaseToken: tok,
+                orderId: verifiedForGrant.orderId || row.order_id || null,
+                verificationStatus: "verified",
+                reason: `admin_pending_grant:${rule.matchedKey || resolvedSku}`,
+                expiresAtOverride: verifiedForGrant.expiryTime || null,
+                meta: {
+                  grantType: rule.grantType,
+                  grantCount: rule.grantCount,
+                  unlimitedDays: rule.unlimitedDays,
+                  ruleSource: rule.ruleSource,
+                  matchedKey: rule.matchedKey || resolvedSku,
+                  matchedBy: rule.matchedBy || "productId",
+                  purchaseState: verifiedForGrant.purchaseState ?? null,
+                  consumptionState: verifiedForGrant.consumptionState ?? null,
+                  acknowledgementState: verifiedForGrant.acknowledgementState ?? null,
+                },
+              });
+              if (granted?.log?.id) {
+                logId = Number(granted.log.id);
+                row = { ...row, id: logId, product_type: verifiedForGrant.productType, __recordType: "quota_log" };
+              }
+            } catch (grantErr) {
+              failedCount += 1;
+              const gMsg = grantErr instanceof Error ? grantErr.message : String(grantErr);
+              await updatePendingIapPurchaseInDb(env.DB, row.id, {
+                lastErrorCode: grantErr?.code || "ADMIN_GRANT_FAILED",
+                lastError: gMsg,
+              }).catch(() => null);
+              results.push({
+                logId,
+                pendingId: Number(row.id),
+                recordType: "pending_grant",
+                sku,
+                orderId: row?.order_id || null,
+                purchaseTokenMasked: maskPurchaseToken(tok),
+                status: "failed",
+                code: grantErr?.code || "ADMIN_GRANT_FAILED",
+                error: gMsg,
+              });
+              continue;
+            }
           }
 
           try {
@@ -11892,9 +12156,10 @@ export default {
           rawProductType === "inapp" || rawProductType === "subscription" ? rawProductType : "all";
         const rawStatus = String(url.searchParams.get("status") ?? "all").trim().toLowerCase();
         const status =
-          ["all", "unconsumed", "consumed", "unacknowledged", "failed"].includes(rawStatus)
+          ["all", "unconsumed", "consumed", "unacknowledged", "failed", "pending_grant"].includes(rawStatus)
             ? rawStatus
             : "all";
+        const includePendingGrant = url.searchParams.get("includePendingGrant") !== "false";
         const includeToken = url.searchParams.get("includeToken") === "true";
         const refreshPlay = url.searchParams.get("refreshPlay") === "true";
         const limit = Math.min(100, Math.max(1, parseInt(url.searchParams.get("limit") || "50", 10) || 50));
@@ -11905,6 +12170,7 @@ export default {
           quotaKey,
           productType,
           status,
+          includePendingGrant,
           includePurchaseToken: true,
           limit,
           offset,
@@ -11929,21 +12195,33 @@ export default {
               const consumption = normalizeConsumptionState(verified.consumptionState);
               const acknowledgement = normalizeAcknowledgementState(verified.acknowledgementState);
               const nowIso = new Date().toISOString();
-              await updatePurchaseLogMetaInDb(env.DB, row.id, {
-                purchaseState: verified.purchaseState ?? null,
-                consumptionState: verified.consumptionState ?? null,
-                acknowledgementState: verified.acknowledgementState ?? null,
-                playCheckedAt: nowIso,
-                ...(consumption.isConsumed ? { consumedAt: nowIso } : {}),
-                ...(acknowledgement.isAcknowledged ? { acknowledgedAt: nowIso } : {}),
-                ...(consumption.isConsumed && acknowledgement.isAcknowledged
-                  ? { playFinalizeStatus: "already_done", playFinalizeError: null }
-                  : {}),
-              });
+              if (row.__recordType === "pending_grant") {
+                await updatePendingIapPurchaseInDb(env.DB, row.id, {
+                  sku: verified.sku || row.sku || null,
+                  orderId: verified.orderId || row.order_id || null,
+                  purchaseState: verified.purchaseState ?? null,
+                  consumptionState: verified.consumptionState ?? null,
+                  acknowledgementState: verified.acknowledgementState ?? null,
+                  isCompleted: Boolean(verified.isCompleted),
+                  playCheckedAt: nowIso,
+                });
+              } else {
+                await updatePurchaseLogMetaInDb(env.DB, row.id, {
+                  purchaseState: verified.purchaseState ?? null,
+                  consumptionState: verified.consumptionState ?? null,
+                  acknowledgementState: verified.acknowledgementState ?? null,
+                  playCheckedAt: nowIso,
+                  ...(consumption.isConsumed ? { consumedAt: nowIso } : {}),
+                  ...(acknowledgement.isAcknowledged ? { acknowledgedAt: nowIso } : {}),
+                  ...(consumption.isConsumed && acknowledgement.isAcknowledged
+                    ? { playFinalizeStatus: "already_done", playFinalizeError: null }
+                    : {}),
+                });
+              }
               refreshedPlayCount += 1;
             } catch (err) {
               playWarnings.push({
-                logId: Number(row.id ?? 0),
+                logId: row.__recordType === "pending_grant" ? -Number(row.id ?? 0) : Number(row.id ?? 0),
                 sku: row.sku || null,
                 purchaseTokenMasked: maskPurchaseToken(tok),
                 error: err instanceof Error ? err.message : String(err),
@@ -11956,6 +12234,7 @@ export default {
             quotaKey,
             productType,
             status,
+            includePendingGrant,
             includePurchaseToken: true,
             limit,
             offset,
@@ -11971,7 +12250,7 @@ export default {
         return jsonResponse(
           {
             ok: true,
-            filter: { userKey, quotaKey, productType, status, includeToken, refreshPlay, limit, offset },
+            filter: { userKey, quotaKey, productType, status, includePendingGrant, includeToken, refreshPlay, limit, offset },
             refreshedPlayCount,
             ...(refreshPlay && playWarnings.length > 0 ? { playWarnings } : {}),
             hasMore: finalList.hasMore,
@@ -12012,6 +12291,11 @@ export default {
           ...(safeBody.id !== undefined ? [safeBody.id] : []),
           ...(queryLogId ? [queryLogId] : []),
         ];
+        const pendingIds = [
+          ...(Array.isArray(safeBody.pendingIds) ? safeBody.pendingIds : []),
+          ...(safeBody.pendingId !== undefined ? [safeBody.pendingId] : []),
+          ...(url.searchParams.get("pendingId") ? [url.searchParams.get("pendingId")] : []),
+        ];
         const purchaseTokens = [
           ...(Array.isArray(safeBody.purchaseTokens) ? safeBody.purchaseTokens : []),
           ...(safeBody.purchaseToken ? [safeBody.purchaseToken] : []),
@@ -12027,6 +12311,7 @@ export default {
 
         const result = await deletePurchaseHistoryLogsFromDb(env.DB, {
           logIds,
+          pendingIds,
           purchaseTokens,
           orderId,
           userKey,
@@ -12068,7 +12353,7 @@ export default {
     }
 
     const adminIapPurchaseByIdMatch = url.pathname.match(
-      /^\/api\/admin\/iap\/purchases(?:\/unconsumed)?\/(\d+)$/
+      /^\/api\/admin\/iap\/purchases(?:\/unconsumed)?\/(-?\d+)$/
     );
     if (adminIapPurchaseByIdMatch && request.method === "DELETE") {
       try {

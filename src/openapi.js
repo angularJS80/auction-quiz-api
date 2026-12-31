@@ -4,9 +4,20 @@
  * so both `/openapi.json` and `/docs` stay in sync for frontend developers.
  */
 
-export const API_VERSION = "1.86.0";
+export const API_VERSION = "1.87.0";
 
 export const API_CHANGELOG = [
+  {
+    version: "1.87.0",
+    date: "2026-12-31",
+    summary: "미지급(alreadyGranted: false) Google Play 결제 건의 서버 자동 동기화 및 관리자 조회/처리 지원",
+    changes: [
+      "POST /api/iap/purchases/unconsumed: Google Play 실시간 검증에서 DB 미지급(`alreadyGranted: false`) 미소비·미확정 결제가 발견되면 `iap_pending_purchases` 테이블에 자동 동기화(`pendingSynced: true`, `pendingId` 반환)",
+      "POST /api/iap/quota/grant: 지급 규칙 미등록(`RULE_NOT_CONFIGURED`)·검증 실패 등으로 지급이 완료되지 못한 경우에도 `grant_failed` 상태로 자동 기록하여 관리자 화면에서 원인(`lastErrorCode`, `lastError`) 확인 가능 (지급 완료 시 자동 제거)",
+      "GET /api/admin/iap/purchases 및 GET /api/admin/iap/purchases/unconsumed: `alreadyGranted: false`, `recordType: 'pending_grant'` 항목(음수 `id`, `pendingId`)을 함께 조회하며 `status=pending_grant` 필터와 `includePendingGrant` 파라미터 지원",
+      "POST /api/admin/iap/purchases/consume 및 DELETE /api/admin/iap/purchases*: `grantPending: true` 옵션으로 미지급 건 일괄 지급+소비/확정 처리 및 음수 `logId`/`pendingIds` 기반 삭제 지원",
+    ],
+  },
   {
     version: "1.86.0",
     date: "2026-12-31",
@@ -4240,15 +4251,16 @@ export function getOpenApiSpec(serverOrigin = "") {
         get: {
           tags: ["System"],
           operationId: "adminListPurchaseHistory",
-          summary: "[관리자] 전체 결제(구매) 내역 조회",
+          summary: "[관리자] 전체 결제(구매) 내역 조회 (미지급 건 포함)",
           description:
-            "전체 또는 특정 사용자(`userKey`)의 인앱 결제/구독 지급 내역(`user_usage_quota_logs`)을 상태 필터(`all | unconsumed | consumed | unacknowledged | failed`)와 함께 조회합니다. `refreshPlay=true`를 주면 최대 20건의 Google Play 상태를 실시간 재확인하여 DB에 반영합니다.",
+            "전체 또는 특정 사용자(`userKey`)의 인앱 결제/구독 지급 내역(`user_usage_quota_logs`)과 `POST /api/iap/purchases/unconsumed` 또는 지급 실패에서 감지된 DB 미지급 결제 건(`recordType: 'pending_grant'`, `alreadyGranted: false`, 음수 `id`)을 함께 조회합니다. 상태 필터(`all | unconsumed | consumed | unacknowledged | failed | pending_grant`)와 `refreshPlay=true`를 지원합니다.",
           security: [{ BearerAuth: [] }],
           parameters: [
             { name: "userKey", in: "query", required: false, schema: { type: "string" } },
             { name: "quotaKey", in: "query", required: false, schema: { type: "string" } },
             { name: "productType", in: "query", required: false, schema: { type: "string", enum: ["inapp", "subscription", "all"], default: "all" } },
-            { name: "status", in: "query", required: false, schema: { type: "string", enum: ["all", "unconsumed", "consumed", "unacknowledged", "failed"], default: "all" } },
+            { name: "status", in: "query", required: false, schema: { type: "string", enum: ["all", "unconsumed", "consumed", "unacknowledged", "failed", "pending_grant"], default: "all" } },
+            { name: "includePendingGrant", in: "query", required: false, schema: { type: "boolean", default: true } },
             { name: "includeToken", in: "query", required: false, schema: { type: "boolean", default: false } },
             { name: "refreshPlay", in: "query", required: false, schema: { type: "boolean", default: false } },
             { name: "limit", in: "query", required: false, schema: { type: "integer", default: 50, minimum: 1, maximum: 100 } },
@@ -4357,14 +4369,15 @@ export function getOpenApiSpec(serverOrigin = "") {
         get: {
           tags: ["System"],
           operationId: "adminListUnconsumedPurchases",
-          summary: "[관리자] 미소비 결제 내역 조회",
-          description: "전체 또는 특정 사용자(`userKey`)의 미소비 결제 내역을 조회합니다. 기본값으로 `purchaseToken`은 마스킹됩니다.",
+          summary: "[관리자] 미소비 결제 내역 조회 (미지급 건 포함)",
+          description: "전체 또는 특정 사용자(`userKey`)의 미소비 결제 내역을 조회합니다. `alreadyGranted: false` 상태의 미지급 동기화 건(`pending_grant`)도 함께 포함되며 기본값으로 `purchaseToken`은 마스킹됩니다.",
           security: [{ BearerAuth: [] }],
           parameters: [
             { name: "userKey", in: "query", required: false, schema: { type: "string" } },
             { name: "quotaKey", in: "query", required: false, schema: { type: "string" } },
             { name: "productType", in: "query", required: false, schema: { type: "string", enum: ["inapp", "subscription", "all"], default: "inapp" } },
             { name: "includeConsumed", in: "query", required: false, schema: { type: "boolean", default: false } },
+            { name: "includePendingGrant", in: "query", required: false, schema: { type: "boolean", default: true } },
             { name: "includeToken", in: "query", required: false, schema: { type: "boolean", default: false } },
             { name: "refreshPlay", in: "query", required: false, schema: { type: "boolean", default: false } },
             { name: "limit", in: "query", required: false, schema: { type: "integer", default: 50, minimum: 1, maximum: 100 } },
@@ -4447,7 +4460,7 @@ export function getOpenApiSpec(serverOrigin = "") {
           operationId: "adminConsumeUnconsumedPurchases",
           summary: "[관리자] 미소비 결제 Google Play 일괄 소비/확정 처리",
           description:
-            "D1에 저장된 미소비 결제 건(`inapp`)을 Google Play에 실시간 상태 확인 후 `:consume` 또는 `:acknowledge` 처리하고 DB `meta_json`을 갱신합니다. `dryRun: true`로 실제 호출 전 대상을 미리 확인할 수 있습니다.",
+            "D1에 저장된 미소비 결제 건(`inapp`)을 Google Play에 실시간 상태 확인 후 `:consume` 또는 `:acknowledge` 처리하고 DB `meta_json`을 갱신합니다. `grantPending: true`를 전달하면 미지급(`pending_grant`) 건도 규칙 검증 후 먼저 횟수를 지급한 뒤 소비/확정 처리합니다.",
           security: [{ BearerAuth: [] }],
           requestBody: {
             required: false,
@@ -4458,8 +4471,10 @@ export function getOpenApiSpec(serverOrigin = "") {
                   properties: {
                     mode: { type: "string", enum: ["consume", "acknowledge", "both"], default: "consume", description: "both: 미확정(acknowledge) 및 미소비(consume) 상태를 모두 확인해 누락된 단계를 처리" },
                     dryRun: { type: "boolean", default: false },
+                    grantPending: { type: "boolean", default: false, description: "true면 미지급(pending_grant) 건도 먼저 횟수 지급 후 소비/확정 처리" },
                     userKey: { type: "string" },
                     logIds: { type: "array", items: { type: "integer" }, maxItems: 50 },
+                    pendingIds: { type: "array", items: { type: "integer" }, maxItems: 50 },
                     limit: { type: "integer", default: 20, minimum: 1, maximum: 50 },
                   },
                 },
