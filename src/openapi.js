@@ -4,9 +4,20 @@
  * so both `/openapi.json` and `/docs` stay in sync for frontend developers.
  */
 
-export const API_VERSION = "1.81.0";
+export const API_VERSION = "1.82.0";
 
 export const API_CHANGELOG = [
+  {
+    version: "1.82.0",
+    date: "2026-12-31",
+    summary: "미소비 결제 내역 조회 API 추가 (DB 기록 조회·Play 실시간 상태 갱신 및 토큰 일괄 검증)",
+    changes: [
+      "GET /api/iap/purchases/unconsumed (별칭: /api/payments/unconsumed, /api/usage/unconsumed): 로그인 사용자의 미소비 결제 내역 목록(`purchases[]`), 요약(`summary`), 잔여 쿼터(`quotas[]`)를 반환 (`?refreshPlay=true`로 Google Play 실시간 `consumptionState` 조회 및 DB 갱신 지원, 최대 20건)",
+      "POST /api/iap/purchases/unconsumed (별칭: /api/payments/unconsumed, /api/usage/unconsumed): 앱(Play Billing `queryPurchasesAsync`)에서 전달한 `purchaseTokens`/`purchases` 목록(최대 20건)을 Google Play API로 실시간 검증하고 DB 지급 여부(`alreadyGranted`, `needsGrant`), 적용 규칙(`usageLimit`)을 일괄 반환",
+      "GET /api/admin/iap/purchases/unconsumed: 관리자용 전체/특정 사용자 미소비 결제 내역 조회 (기본 토큰 마스킹)",
+      "POST /api/iap/quota/grant: 결제 반영 시 Google Play의 `consumptionState`, `acknowledgementState`, `purchaseState`, `playCheckedAt`를 원장 `meta_json`에 함께 저장",
+    ],
+  },
   {
     version: "1.81.0",
     date: "2026-12-30",
@@ -4119,6 +4130,91 @@ export function getOpenApiSpec(serverOrigin = "") {
           responses: {
             200: { description: "조회 성공" },
             401: { description: "로그인 필요" },
+          },
+        },
+      },
+      "/api/iap/purchases/unconsumed": {
+        get: {
+          tags: ["System"],
+          operationId: "listUserUnconsumedPurchases",
+          summary: "내 미소비 결제 내역 조회",
+          description:
+            "로그인 사용자의 결제 반영 기록 중 Google Play 소비(consume)가 완료되지 않은 내역을 조회합니다. `?refreshPlay=true` 전달 시 Google Play Developer API로 최대 20건의 `consumptionState`를 실시간 조회하여 DB에 갱신합니다. (`/api/payments/unconsumed`, `/api/usage/unconsumed` 별칭 지원)",
+          security: [{ BearerAuth: [] }],
+          parameters: [
+            { name: "quotaKey", in: "query", required: false, schema: { type: "string", example: "default" } },
+            { name: "productType", in: "query", required: false, schema: { type: "string", enum: ["inapp", "subscription", "all"], default: "inapp" } },
+            { name: "includeConsumed", in: "query", required: false, schema: { type: "boolean", default: false } },
+            { name: "includeToken", in: "query", required: false, schema: { type: "boolean", default: true } },
+            { name: "refreshPlay", in: "query", required: false, schema: { type: "boolean", default: false } },
+            { name: "limit", in: "query", required: false, schema: { type: "integer", default: 50, minimum: 1, maximum: 100 } },
+          ],
+          responses: {
+            200: { description: "조회 성공 (`summary`, `purchases[]`, `quotas[]`)" },
+            401: { description: "로그인 필요" },
+          },
+        },
+        post: {
+          tags: ["System"],
+          operationId: "checkUnconsumedPurchaseTokens",
+          summary: "purchaseToken 목록 기반 Google Play 미소비 결제 일괄 조회",
+          description:
+            "앱에서 `queryPurchasesAsync()` 등으로 획득한 `purchaseTokens` 또는 `purchases` 목록(최대 20건)을 전달받아 Google Play API로 실시간 검증하고, 소비 여부(`isConsumed`, `consumptionStatus`), DB 지급 여부(`alreadyGranted`, `grantedToCurrentUser`, `needsGrant`), 적용 규칙(`usageLimit`)을 반환합니다. (`/api/payments/unconsumed`, `/api/usage/unconsumed` 별칭 지원)",
+          security: [{ BearerAuth: [] }],
+          requestBody: {
+            required: true,
+            content: {
+              "application/json": {
+                schema: {
+                  type: "object",
+                  properties: {
+                    purchaseTokens: { type: "array", items: { type: "string" }, maxItems: 20 },
+                    purchases: {
+                      type: "array",
+                      maxItems: 20,
+                      items: {
+                        type: "object",
+                        required: ["purchaseToken"],
+                        properties: {
+                          purchaseToken: { type: "string" },
+                          sku: { type: "string" },
+                          productType: { type: "string", enum: ["inapp", "subscription", "auto"] },
+                        },
+                      },
+                    },
+                    productType: { type: "string", enum: ["inapp", "subscription", "auto"], default: "inapp" },
+                    includeConsumed: { type: "boolean", default: false },
+                    includeRule: { type: "boolean", default: true },
+                  },
+                },
+              },
+            },
+          },
+          responses: {
+            200: { description: "일괄 조회 성공 (`summary`, `purchases[]`)" },
+            400: { description: "토큰 누락 또는 20건 초과" },
+            401: { description: "로그인 필요" },
+          },
+        },
+      },
+      "/api/admin/iap/purchases/unconsumed": {
+        get: {
+          tags: ["System"],
+          operationId: "adminListUnconsumedPurchases",
+          summary: "[관리자] 미소비 결제 내역 조회",
+          description: "전체 또는 특정 사용자(`userKey`)의 미소비 결제 내역을 조회합니다. 기본값으로 `purchaseToken`은 마스킹됩니다.",
+          security: [{ BearerAuth: [] }],
+          parameters: [
+            { name: "userKey", in: "query", required: false, schema: { type: "string" } },
+            { name: "quotaKey", in: "query", required: false, schema: { type: "string" } },
+            { name: "productType", in: "query", required: false, schema: { type: "string", enum: ["inapp", "subscription", "all"], default: "inapp" } },
+            { name: "includeConsumed", in: "query", required: false, schema: { type: "boolean", default: false } },
+            { name: "includeToken", in: "query", required: false, schema: { type: "boolean", default: false } },
+            { name: "limit", in: "query", required: false, schema: { type: "integer", default: 50, minimum: 1, maximum: 100 } },
+          ],
+          responses: {
+            200: { description: "조회 성공" },
+            401: { description: "관리자 인증 필요" },
           },
         },
       },

@@ -11292,4 +11292,221 @@ export async function consumeUserUsageQuotaInDb(
   };
 }
 
+export function normalizeConsumptionState(raw) {
+  if (raw === null || raw === undefined || raw === "") {
+    return { raw: null, status: "UNKNOWN", isConsumed: false };
+  }
+  if (raw === 1 || raw === "1") {
+    return { raw, status: "CONSUMED", isConsumed: true };
+  }
+  if (raw === 0 || raw === "0") {
+    return { raw, status: "YET_TO_BE_CONSUMED", isConsumed: false };
+  }
+  const upper = String(raw).trim().toUpperCase();
+  if (upper === "CONSUMED" || upper === "CONSUMPTION_STATE_CONSUMED") {
+    return { raw, status: "CONSUMED", isConsumed: true };
+  }
+  if (
+    upper === "YET_TO_BE_CONSUMED" ||
+    upper === "CONSUMPTION_STATE_YET_TO_BE_CONSUMED" ||
+    upper === "NOT_CONSUMED"
+  ) {
+    return { raw, status: "YET_TO_BE_CONSUMED", isConsumed: false };
+  }
+  return { raw, status: "UNKNOWN", isConsumed: false };
+}
+
+export function maskPurchaseToken(token) {
+  const clean = String(token ?? "").trim();
+  if (!clean) return null;
+  if (clean.length <= 12) {
+    return `${clean.slice(0, 3)}***${clean.slice(-2)}`;
+  }
+  return `${clean.slice(0, 6)}...${clean.slice(-6)}`;
+}
+
+function formatPurchaseLogForUnconsumed(row, { includePurchaseToken = false } = {}) {
+  if (!row) return null;
+  const meta = safeParseJsonObject(row.meta_json, {});
+  const consumption = normalizeConsumptionState(meta?.consumptionState);
+  const rawToken = row.purchase_token ? String(row.purchase_token) : null;
+  const purchaseOptionId = meta?.purchaseOptionId || null;
+  const basePlanId = meta?.basePlanId || null;
+  const optionId = meta?.optionId || purchaseOptionId || basePlanId || null;
+
+  return {
+    id: Number(row.id ?? 0),
+    userKey: String(row.user_key || ""),
+    quotaKey: String(row.quota_key || "default"),
+    sku: row.sku || null,
+    optionId,
+    purchaseOptionId,
+    basePlanId,
+    offerId: meta?.offerId || null,
+    productType: row.product_type || null,
+    orderId: row.order_id || null,
+    ...(includePurchaseToken ? { purchaseToken: rawToken } : {}),
+    purchaseTokenMasked: maskPurchaseToken(rawToken),
+    grantedCount: Math.max(0, Number(row.delta ?? 0)),
+    grantType: meta?.grantType || (Number(row.delta ?? 0) > 0 ? "count" : null),
+    unlimitedDays: Math.max(0, Number(meta?.unlimitedDays ?? 0)),
+    quantity: Math.max(1, Number(meta?.quantity ?? 1) || 1),
+    purchaseState: meta?.purchaseState ?? null,
+    consumptionState: consumption.raw,
+    consumptionStatus: consumption.status,
+    isConsumed: consumption.isConsumed,
+    acknowledgementState: meta?.acknowledgementState ?? null,
+    verificationStatus: row.verification_status || null,
+    ruleSource: meta?.ruleSource || null,
+    matchedKey: meta?.matchedKey || row.sku || null,
+    matchedBy: meta?.matchedBy || null,
+    playCheckedAt: meta?.playCheckedAt || null,
+    consumedAt: meta?.consumedAt || null,
+    createdAt: row.created_at || null,
+  };
+}
+
+export async function listUnconsumedPurchasesFromDb(
+  db,
+  {
+    userKey = null,
+    quotaKey = null,
+    productType = "inapp",
+    includeConsumed = false,
+    includePurchaseToken = false,
+    limit = 50,
+  } = {}
+) {
+  await ensureQuestionsSchema(db);
+  const safeLimit = Math.min(100, Math.max(1, Math.floor(Number(limit) || 50)));
+  const cleanUser = userKey ? String(userKey).trim() : null;
+  const cleanQuotaKey = quotaKey ? normalizeQuotaKey(quotaKey) : null;
+  const normalizedType = String(productType || "inapp").trim().toLowerCase();
+  const filterType =
+    normalizedType === "inapp" || normalizedType === "subscription" ? normalizedType : "all";
+
+  const conditions = ["action = 'grant'", "purchase_token IS NOT NULL"];
+  const binds = [];
+
+  if (cleanUser) {
+    binds.push(cleanUser);
+    conditions.push(`user_key = ?${binds.length}`);
+  }
+  if (cleanQuotaKey) {
+    binds.push(cleanQuotaKey);
+    conditions.push(`quota_key = ?${binds.length}`);
+  }
+  if (filterType !== "all") {
+    binds.push(filterType);
+    conditions.push(`product_type = ?${binds.length}`);
+  }
+
+  const scanLimit = includeConsumed ? safeLimit + 1 : Math.min(500, Math.max(safeLimit * 4, 100));
+  binds.push(scanLimit);
+
+  const sql = `SELECT * FROM user_usage_quota_logs
+    WHERE ${conditions.join(" AND ")}
+    ORDER BY id DESC
+    LIMIT ?${binds.length}`;
+
+  const res = await db.prepare(sql).bind(...binds).all();
+  const rawRows = res?.results || [];
+
+  let unconsumedCount = 0;
+  let consumedCount = 0;
+  let unknownCount = 0;
+  const formattedAll = [];
+
+  for (const row of rawRows) {
+    const formatted = formatPurchaseLogForUnconsumed(row, { includePurchaseToken });
+    if (!formatted) continue;
+    if (formatted.isConsumed) {
+      consumedCount += 1;
+    } else {
+      unconsumedCount += 1;
+      if (formatted.consumptionStatus === "UNKNOWN") {
+        unknownCount += 1;
+      }
+    }
+    if (includeConsumed || !formatted.isConsumed) {
+      formattedAll.push({ row, item: formatted });
+    }
+  }
+
+  const hasMore = formattedAll.length > safeLimit || (!includeConsumed && rawRows.length >= scanLimit);
+  const sliced = formattedAll.slice(0, safeLimit);
+
+  return {
+    purchases: sliced.map((entry) => entry.item),
+    rawRows: sliced.map((entry) => entry.row),
+    hasMore,
+    summary: {
+      totalCount: rawRows.length,
+      unconsumedCount,
+      consumedCount,
+      unknownCount,
+      returnedCount: sliced.length,
+    },
+  };
+}
+
+export async function updatePurchaseLogMetaInDb(db, logId, patchMeta = {}) {
+  await ensureQuestionsSchema(db);
+  const cleanId = Math.floor(Number(logId));
+  if (!Number.isFinite(cleanId) || cleanId <= 0) return null;
+
+  const existing = await db
+    .prepare("SELECT * FROM user_usage_quota_logs WHERE id = ?1 LIMIT 1")
+    .bind(cleanId)
+    .first();
+  if (!existing) return null;
+
+  const currentMeta = safeParseJsonObject(existing.meta_json, {});
+  const nextMeta = {
+    ...currentMeta,
+    ...(patchMeta && typeof patchMeta === "object" ? patchMeta : {}),
+  };
+
+  await db
+    .prepare("UPDATE user_usage_quota_logs SET meta_json = ?1 WHERE id = ?2")
+    .bind(JSON.stringify(nextMeta), cleanId)
+    .run();
+
+  return {
+    ...existing,
+    meta_json: JSON.stringify(nextMeta),
+  };
+}
+
+export async function findGrantedPurchasesByTokensFromDb(db, tokens = []) {
+  await ensureQuestionsSchema(db);
+  const unique = Array.from(
+    new Set(
+      (Array.isArray(tokens) ? tokens : [])
+        .map((t) => String(t ?? "").trim())
+        .filter((t) => t.length > 0 && t.length <= 2048)
+    )
+  ).slice(0, 50);
+
+  const map = new Map();
+  if (unique.length === 0) return map;
+
+  const placeholders = unique.map((_, idx) => `?${idx + 1}`).join(", ");
+  const res = await db
+    .prepare(
+      `SELECT * FROM user_usage_quota_logs
+       WHERE purchase_token IN (${placeholders})`
+    )
+    .bind(...unique)
+    .all();
+
+  for (const row of res?.results || []) {
+    if (row?.purchase_token) {
+      map.set(String(row.purchase_token), row);
+    }
+  }
+  return map;
+}
+
+
 
