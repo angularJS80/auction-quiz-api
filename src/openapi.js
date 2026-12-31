@@ -4,9 +4,19 @@
  * so both `/openapi.json` and `/docs` stay in sync for frontend developers.
  */
 
-export const API_VERSION = "1.82.0";
+export const API_VERSION = "1.83.0";
 
 export const API_CHANGELOG = [
+  {
+    version: "1.83.0",
+    date: "2026-12-31",
+    summary: "Google Play 소비(consume)·확정(acknowledge) API 및 관리자 일괄 처리 API 추가",
+    changes: [
+      "POST /api/iap/purchases/consume (별칭: /api/payments/consume, /api/usage/purchase/consume): 로그인 사용자의 일회성 결제 건을 Google Play에 소비(`:consume`) 요청하고 DB `meta_json`의 소비/확정 상태를 갱신 (이미 소비된 건은 상태 동기화 후 성공 반환)",
+      "POST /api/iap/purchases/acknowledge (별칭: /api/payments/acknowledge): 로그인 사용자의 결제 건(일회성/구독)을 Google Play에 확정(`:acknowledge`) 요청하고 DB 상태 갱신",
+      "POST /api/admin/iap/purchases/consume: 관리자용 미소비 결제 일괄 소비/확정 처리 (`mode: 'consume' | 'acknowledge'`, `dryRun: true` 미리보기, `logIds[]`/`userKey`/`limit` 지원)",
+    ],
+  },
   {
     version: "1.82.0",
     date: "2026-12-31",
@@ -4214,6 +4224,103 @@ export function getOpenApiSpec(serverOrigin = "") {
           ],
           responses: {
             200: { description: "조회 성공" },
+            401: { description: "관리자 인증 필요" },
+          },
+        },
+      },
+      "/api/iap/purchases/consume": {
+        post: {
+          tags: ["System"],
+          operationId: "consumeGooglePlayPurchase",
+          summary: "Google Play 일회성 결제 소비(consume) 요청 및 DB 상태 갱신",
+          description:
+            "로그인 사용자의 일회성(`inapp`) 결제 건을 Google Play Developer API(`:consume`)로 소비 처리하고 DB `meta_json`에 `consumptionState`, `acknowledgementState`, `consumedAt`을 갱신합니다. 소비는 확정(acknowledge)을 포함합니다. (`/api/payments/consume`, `/api/usage/purchase/consume` 별칭 지원)",
+          security: [{ BearerAuth: [] }],
+          requestBody: {
+            required: true,
+            content: {
+              "application/json": {
+                schema: {
+                  type: "object",
+                  required: ["purchaseToken"],
+                  properties: {
+                    purchaseToken: { type: "string" },
+                    sku: { type: "string", description: "선택(생략 시 DB 지급 로그 또는 Play 검증 결과에서 자동 확인)" },
+                    productId: { type: "string", description: "sku 별칭" },
+                  },
+                },
+              },
+            },
+          },
+          responses: {
+            200: { description: "소비 처리(또는 이미 소비된 상태 동기화) 성공" },
+            400: { description: "토큰 누락 또는 Google Play 소비 실패" },
+            401: { description: "로그인 필요" },
+            409: { description: "다른 계정으로 반영된 결제 토큰" },
+          },
+        },
+      },
+      "/api/iap/purchases/acknowledge": {
+        post: {
+          tags: ["System"],
+          operationId: "acknowledgeGooglePlayPurchase",
+          summary: "Google Play 결제 확정(acknowledge) 요청 및 DB 상태 갱신",
+          description:
+            "로그인 사용자의 일회성/구독 결제 건을 Google Play Developer API(`:acknowledge`)로 확정 처리하고 DB `meta_json` 상태를 갱신합니다. (`/api/payments/acknowledge` 별칭 지원)",
+          security: [{ BearerAuth: [] }],
+          requestBody: {
+            required: true,
+            content: {
+              "application/json": {
+                schema: {
+                  type: "object",
+                  required: ["purchaseToken"],
+                  properties: {
+                    purchaseToken: { type: "string" },
+                    sku: { type: "string" },
+                    productId: { type: "string" },
+                    productType: { type: "string", enum: ["inapp", "subscription", "auto"], default: "inapp" },
+                    developerPayload: { type: "string" },
+                  },
+                },
+              },
+            },
+          },
+          responses: {
+            200: { description: "확정 처리(또는 이미 확정된 상태 동기화) 성공" },
+            400: { description: "토큰 누락 또는 Google Play 확정 실패" },
+            401: { description: "로그인 필요" },
+            409: { description: "다른 계정으로 반영된 결제 토큰" },
+          },
+        },
+      },
+      "/api/admin/iap/purchases/consume": {
+        post: {
+          tags: ["System"],
+          operationId: "adminConsumeUnconsumedPurchases",
+          summary: "[관리자] 미소비 결제 Google Play 일괄 소비/확정 처리",
+          description:
+            "D1에 저장된 미소비 결제 건(`inapp`)을 Google Play에 실시간 상태 확인 후 `:consume` 또는 `:acknowledge` 처리하고 DB `meta_json`을 갱신합니다. `dryRun: true`로 실제 호출 전 대상을 미리 확인할 수 있습니다.",
+          security: [{ BearerAuth: [] }],
+          requestBody: {
+            required: false,
+            content: {
+              "application/json": {
+                schema: {
+                  type: "object",
+                  properties: {
+                    mode: { type: "string", enum: ["consume", "acknowledge", "both"], default: "consume", description: "both: 미확정(acknowledge) 및 미소비(consume) 상태를 모두 확인해 누락된 단계를 처리" },
+                    dryRun: { type: "boolean", default: false },
+                    userKey: { type: "string" },
+                    logIds: { type: "array", items: { type: "integer" }, maxItems: 50 },
+                    limit: { type: "integer", default: 20, minimum: 1, maximum: 50 },
+                  },
+                },
+              },
+            },
+          },
+          responses: {
+            200: { description: "일괄 처리 결과 반환 (`summary`, `results[]`)" },
             401: { description: "관리자 인증 필요" },
           },
         },

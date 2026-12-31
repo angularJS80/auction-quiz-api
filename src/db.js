@@ -11316,6 +11316,30 @@ export function normalizeConsumptionState(raw) {
   return { raw, status: "UNKNOWN", isConsumed: false };
 }
 
+export function normalizeAcknowledgementState(raw) {
+  if (raw === null || raw === undefined || raw === "") {
+    return { raw: null, status: "UNKNOWN", isAcknowledged: false };
+  }
+  if (raw === 1 || raw === "1") {
+    return { raw, status: "ACKNOWLEDGED", isAcknowledged: true };
+  }
+  if (raw === 0 || raw === "0") {
+    return { raw, status: "PENDING", isAcknowledged: false };
+  }
+  const upper = String(raw).trim().toUpperCase();
+  if (upper === "ACKNOWLEDGED" || upper === "ACKNOWLEDGEMENT_STATE_ACKNOWLEDGED") {
+    return { raw, status: "ACKNOWLEDGED", isAcknowledged: true };
+  }
+  if (
+    upper === "PENDING" ||
+    upper === "NOT_ACKNOWLEDGED" ||
+    upper === "ACKNOWLEDGEMENT_STATE_PENDING"
+  ) {
+    return { raw, status: "PENDING", isAcknowledged: false };
+  }
+  return { raw, status: "UNKNOWN", isAcknowledged: false };
+}
+
 export function maskPurchaseToken(token) {
   const clean = String(token ?? "").trim();
   if (!clean) return null;
@@ -11329,6 +11353,7 @@ function formatPurchaseLogForUnconsumed(row, { includePurchaseToken = false } = 
   if (!row) return null;
   const meta = safeParseJsonObject(row.meta_json, {});
   const consumption = normalizeConsumptionState(meta?.consumptionState);
+  const acknowledgement = normalizeAcknowledgementState(meta?.acknowledgementState);
   const rawToken = row.purchase_token ? String(row.purchase_token) : null;
   const purchaseOptionId = meta?.purchaseOptionId || null;
   const basePlanId = meta?.basePlanId || null;
@@ -11355,12 +11380,15 @@ function formatPurchaseLogForUnconsumed(row, { includePurchaseToken = false } = 
     consumptionState: consumption.raw,
     consumptionStatus: consumption.status,
     isConsumed: consumption.isConsumed,
-    acknowledgementState: meta?.acknowledgementState ?? null,
+    acknowledgementState: acknowledgement.raw,
+    acknowledgementStatus: acknowledgement.status,
+    isAcknowledged: acknowledgement.isAcknowledged,
     verificationStatus: row.verification_status || null,
     ruleSource: meta?.ruleSource || null,
     matchedKey: meta?.matchedKey || row.sku || null,
     matchedBy: meta?.matchedBy || null,
     playCheckedAt: meta?.playCheckedAt || null,
+    acknowledgedAt: meta?.acknowledgedAt || null,
     consumedAt: meta?.consumedAt || null,
     createdAt: row.created_at || null,
   };
@@ -11414,6 +11442,7 @@ export async function listUnconsumedPurchasesFromDb(
 
   let unconsumedCount = 0;
   let consumedCount = 0;
+  let unacknowledgedCount = 0;
   let unknownCount = 0;
   const formattedAll = [];
 
@@ -11427,6 +11456,9 @@ export async function listUnconsumedPurchasesFromDb(
       if (formatted.consumptionStatus === "UNKNOWN") {
         unknownCount += 1;
       }
+    }
+    if (!formatted.isAcknowledged) {
+      unacknowledgedCount += 1;
     }
     if (includeConsumed || !formatted.isConsumed) {
       formattedAll.push({ row, item: formatted });
@@ -11444,6 +11476,7 @@ export async function listUnconsumedPurchasesFromDb(
       totalCount: rawRows.length,
       unconsumedCount,
       consumedCount,
+      unacknowledgedCount,
       unknownCount,
       returnedCount: sliced.length,
     },

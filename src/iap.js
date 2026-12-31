@@ -1255,3 +1255,186 @@ export async function verifyGooglePlayPurchase(
   throw buildVerifyError(subRes);
 }
 
+function isAlreadyAcknowledgedValue(raw) {
+  if (raw === 1 || raw === "1") return true;
+  const upper = String(raw ?? "").trim().toUpperCase();
+  return upper === "ACKNOWLEDGED" || upper === "ACKNOWLEDGEMENT_STATE_ACKNOWLEDGED";
+}
+
+function isAlreadyConsumedValue(raw) {
+  if (raw === 1 || raw === "1") return true;
+  const upper = String(raw ?? "").trim().toUpperCase();
+  return upper === "CONSUMED" || upper === "CONSUMPTION_STATE_CONSUMED";
+}
+
+async function resolveGooglePlayActionContext(env, { sku, purchaseToken, packageName = null }) {
+  const cleanSku = String(sku ?? "").trim();
+  const cleanToken = String(purchaseToken ?? "").trim();
+  if (!cleanSku || cleanSku.length > 150) {
+    const err = new Error("유효한 상품 ID(sku)가 필요합니다.");
+    err.status = 400;
+    throw err;
+  }
+  if (!cleanToken || cleanToken.length > 2048) {
+    const err = new Error("유효한 purchaseToken이 필요합니다.");
+    err.status = 400;
+    throw err;
+  }
+  const serviceAccount = parseGoogleServiceAccount(env);
+  if (!serviceAccount) {
+    const err = new Error(
+      "Google 서비스 계정(FIREBASE_SERVICE_ACCOUNT_JSON 또는 GOOGLE_SERVICE_ACCOUNT_JSON)이 설정되어 있지 않습니다."
+    );
+    err.status = 500;
+    throw err;
+  }
+  const cleanPackageName = normalizeAndroidPackageName(packageName || env?.GOOGLE_PLAY_PACKAGE_NAME);
+  if (!cleanPackageName) {
+    const err = new Error(
+      "Android 패키지명(GOOGLE_PLAY_PACKAGE_NAME)이 설정되지 않았거나 형식이 올바르지 않습니다."
+    );
+    err.status = 500;
+    throw err;
+  }
+  const accessToken = await getGoogleOAuthAccessToken(serviceAccount, [ANDROID_PUBLISHER_SCOPE]);
+  return {
+    cleanSku,
+    cleanToken,
+    cleanPackageName,
+    headers: {
+      Authorization: `Bearer ${accessToken}`,
+      Accept: "application/json",
+      "Content-Type": "application/json",
+    },
+  };
+}
+
+/**
+ * Consumes a one-time (`inapp`) Google Play purchase so it leaves the unconsumed list
+ * and can be repurchased by the user. Consuming also acknowledges the purchase on Google Play.
+ */
+export async function consumeGooglePlayProductPurchase(
+  env,
+  { sku, purchaseToken, packageName = null }
+) {
+  const { cleanSku, cleanToken, cleanPackageName, headers } = await resolveGooglePlayActionContext(
+    env,
+    { sku, purchaseToken, packageName }
+  );
+
+  const url = `${GOOGLE_PLAY_API_BASE}/${encodeURIComponent(cleanPackageName)}/purchases/products/${encodeURIComponent(cleanSku)}/tokens/${encodeURIComponent(cleanToken)}:consume`;
+  const res = await fetch(url, { method: "POST", headers });
+  if (res.ok) {
+    return {
+      ok: true,
+      sku: cleanSku,
+      alreadyConsumed: false,
+      consumptionState: "CONSUMPTION_STATE_CONSUMED",
+      acknowledgementState: "ACKNOWLEDGEMENT_STATE_ACKNOWLEDGED",
+    };
+  }
+
+  const rawText = await res.text().catch(() => "");
+  let json = null;
+  try {
+    json = rawText ? JSON.parse(rawText) : null;
+  } catch {
+    json = null;
+  }
+
+  // If Google rejected because it was already consumed, verify current state and treat as synced success
+  if (res.status === 400 || res.status === 404) {
+    const current = await verifyGooglePlayPurchase(env, {
+      sku: cleanSku,
+      productType: "inapp",
+      purchaseToken: cleanToken,
+      packageName: cleanPackageName,
+      requireCompleted: false,
+    }).catch(() => null);
+    if (current && isAlreadyConsumedValue(current.consumptionState)) {
+      return {
+        ok: true,
+        sku: current.sku || cleanSku,
+        alreadyConsumed: true,
+        consumptionState: current.consumptionState,
+        acknowledgementState: current.acknowledgementState,
+      };
+    }
+  }
+
+  const msg = json?.error?.message || String(rawText || "").slice(0, 200) || `HTTP ${res.status}`;
+  const err = new Error(`Google Play 소비(consume) 실패 (${res.status}): ${msg}`);
+  err.status = res.status === 404 || res.status === 400 ? 400 : 502;
+  err.code = "GOOGLE_PURCHASE_CONSUME_FAILED";
+  throw err;
+}
+
+/**
+ * Acknowledges a Google Play purchase (`inapp` or `subscription`).
+ */
+export async function acknowledgeGooglePlayPurchase(
+  env,
+  { sku, productType = "inapp", purchaseToken, packageName = null, developerPayload = null }
+) {
+  const { cleanSku, cleanToken, cleanPackageName, headers } = await resolveGooglePlayActionContext(
+    env,
+    { sku, purchaseToken, packageName }
+  );
+  const isSub = String(productType || "inapp").trim().toLowerCase() === "subscription";
+  const segment = isSub ? "subscriptions" : "products";
+  const url = `${GOOGLE_PLAY_API_BASE}/${encodeURIComponent(cleanPackageName)}/purchases/${segment}/${encodeURIComponent(cleanSku)}/tokens/${encodeURIComponent(cleanToken)}:acknowledge`;
+  const payload =
+    developerPayload && typeof developerPayload === "string"
+      ? { developerPayload: developerPayload.slice(0, 255) }
+      : {};
+
+  const res = await fetch(url, {
+    method: "POST",
+    headers,
+    body: JSON.stringify(payload),
+  });
+  if (res.ok) {
+    return {
+      ok: true,
+      sku: cleanSku,
+      productType: isSub ? "subscription" : "inapp",
+      alreadyAcknowledged: false,
+      acknowledgementState: "ACKNOWLEDGEMENT_STATE_ACKNOWLEDGED",
+    };
+  }
+
+  const rawText = await res.text().catch(() => "");
+  let json = null;
+  try {
+    json = rawText ? JSON.parse(rawText) : null;
+  } catch {
+    json = null;
+  }
+
+  if (res.status === 400 || res.status === 404) {
+    const current = await verifyGooglePlayPurchase(env, {
+      sku: cleanSku,
+      productType: isSub ? "subscription" : "inapp",
+      purchaseToken: cleanToken,
+      packageName: cleanPackageName,
+      requireCompleted: false,
+    }).catch(() => null);
+    if (current && isAlreadyAcknowledgedValue(current.acknowledgementState)) {
+      return {
+        ok: true,
+        sku: current.sku || cleanSku,
+        productType: isSub ? "subscription" : "inapp",
+        alreadyAcknowledged: true,
+        acknowledgementState: current.acknowledgementState,
+      };
+    }
+  }
+
+  const msg = json?.error?.message || String(rawText || "").slice(0, 200) || `HTTP ${res.status}`;
+  const err = new Error(`Google Play 확정(acknowledge) 실패 (${res.status}): ${msg}`);
+  err.status = res.status === 404 || res.status === 400 ? 400 : 502;
+  err.code = "GOOGLE_PURCHASE_ACKNOWLEDGE_FAILED";
+  throw err;
+}
+
+
