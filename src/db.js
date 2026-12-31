@@ -12103,9 +12103,68 @@ export async function deletePurchaseHistoryLogsFromDb(
     orderId = null,
     userKey = null,
     adjustQuota = false,
+    all = false,
+    clearAll = false,
+    resetQuotas = false,
+    clearAllLogs = false,
   } = {}
 ) {
   await ensureQuestionsSchema(db);
+
+  const isClearAll = Boolean(all || clearAll);
+  const cleanUserKey = userKey ? String(userKey).trim() : null;
+
+  if (isClearAll) {
+    let pRes;
+    let lRes;
+    if (cleanUserKey) {
+      pRes = await db.prepare("DELETE FROM iap_pending_purchases WHERE user_key = ?1").bind(cleanUserKey).run();
+      lRes = await db
+        .prepare(
+          clearAllLogs
+            ? "DELETE FROM user_usage_quota_logs WHERE user_key = ?1"
+            : "DELETE FROM user_usage_quota_logs WHERE user_key = ?1 AND (action = 'grant' OR purchase_token IS NOT NULL)"
+        )
+        .bind(cleanUserKey)
+        .run();
+    } else {
+      pRes = await db.prepare("DELETE FROM iap_pending_purchases").run();
+      lRes = await db
+        .prepare(
+          clearAllLogs
+            ? "DELETE FROM user_usage_quota_logs"
+            : "DELETE FROM user_usage_quota_logs WHERE action = 'grant' OR purchase_token IS NOT NULL"
+        )
+        .run();
+    }
+
+    const deletedPendingCount = Number(pRes?.meta?.changes ?? 0);
+    const deletedLogCount = Number(lRes?.meta?.changes ?? 0);
+
+    let quotaResetCount = 0;
+    if (resetQuotas || adjustQuota) {
+      let qRes;
+      if (cleanUserKey) {
+        qRes = await db.prepare("DELETE FROM user_usage_quotas WHERE user_key = ?1").bind(cleanUserKey).run();
+      } else {
+        qRes = await db.prepare("DELETE FROM user_usage_quotas").run();
+      }
+      quotaResetCount = Number(qRes?.meta?.changes ?? 0);
+    }
+
+    return {
+      deletedCount: deletedPendingCount + deletedLogCount,
+      deletedIds: [],
+      deletedPurchases: [],
+      isClearAll: true,
+      deletedLogCount,
+      deletedPendingCount,
+      quotaResetCount,
+      quotaAdjusted: Boolean(resetQuotas || adjustQuota),
+      adjustedQuotas: [],
+      userKey: cleanUserKey,
+    };
+  }
 
   const parsedLogIds = (Array.isArray(logIds) ? logIds : [])
     .map((id) => Math.floor(Number(id)))
@@ -12130,10 +12189,9 @@ export async function deletePurchaseHistoryLogsFromDb(
   ).slice(0, 100);
 
   const cleanOrderId = orderId ? String(orderId).trim() : null;
-  const cleanUserKey = userKey ? String(userKey).trim() : null;
 
   if (cleanIds.length === 0 && cleanPendingIds.length === 0 && cleanTokens.length === 0 && !cleanOrderId) {
-    const err = new Error("삭제할 구매 내역의 logId(logIds), purchaseToken(purchaseTokens), 또는 orderId 중 하나 이상이 필요합니다.");
+    const err = new Error("삭제할 구매 내역의 logId(logIds), purchaseToken(purchaseTokens), 또는 orderId 중 하나 이상이 필요합니다. (전체 초기화는 all=true)");
     err.status = 400;
     err.code = "DELETE_TARGET_REQUIRED";
     throw err;

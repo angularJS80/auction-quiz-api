@@ -12283,6 +12283,10 @@ export default {
         const queryToken = url.searchParams.get("purchaseToken") ?? url.searchParams.get("purchase_token");
         const queryOrderId = url.searchParams.get("orderId") ?? url.searchParams.get("order_id");
         const queryAdjust = url.searchParams.get("adjustQuota") ?? url.searchParams.get("adjust_quota");
+        const queryAll = url.searchParams.get("all") ?? url.searchParams.get("clearAll");
+        const queryResetQuotas = url.searchParams.get("resetQuotas") ?? url.searchParams.get("reset_quotas");
+        const all = safeBody.all === true || safeBody.clearAll === true || queryAll === "true";
+        const resetQuotas = safeBody.resetQuotas === true || safeBody.reset_quotas === true || queryResetQuotas === "true";
 
         const logIds = [
           ...(Array.isArray(safeBody.logIds) ? safeBody.logIds : []),
@@ -12316,9 +12320,11 @@ export default {
           orderId,
           userKey,
           adjustQuota,
+          all,
+          resetQuotas,
         });
 
-        if (result.deletedCount === 0) {
+        if (!result.isClearAll && result.deletedCount === 0) {
           return jsonResponse(
             {
               ok: false,
