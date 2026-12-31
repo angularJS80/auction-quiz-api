@@ -11454,13 +11454,37 @@ function formatPendingPurchaseForAdmin(row, { includePurchaseToken = false } = {
   const pendingId = Number(row.id ?? 0);
   const isCompleted = Boolean(Number(row.is_completed ?? 0));
   const statusVal = String(row.status || "pending_grant");
+  const rawState = row.purchase_state ?? meta?.purchaseState ?? null;
+  const isPending =
+    statusVal === "pending_payment" ||
+    String(rawState || "").toUpperCase() === "PENDING" ||
+    rawState === 2 ||
+    rawState === "2" ||
+    rawState === 4 ||
+    rawState === "4";
+  const isCanceled =
+    statusVal === "canceled" ||
+    String(rawState || "").toUpperCase() === "CANCELED" ||
+    String(rawState || "").toUpperCase() === "CANCELLED" ||
+    String(rawState || "").toUpperCase() === "REFUNDED" ||
+    rawState === 1 ||
+    rawState === "1";
+
+  const effectiveStatus = isPending
+    ? "pending_payment"
+    : isCanceled
+      ? "canceled"
+      : statusVal;
 
   return {
     id: -pendingId,
     pendingId,
     recordType: "pending_grant",
     alreadyGranted: false,
-    needsGrant: isCompleted && !consumption.isConsumed,
+    needsGrant: !isPending && !isCanceled && isCompleted && !consumption.isConsumed,
+    isPending,
+    isCanceled,
+    userMessage: isPending ? "결제 승인 대기 중입니다. 완료되면 자동 반영됩니다." : null,
     userKey: String(row.user_key || ""),
     quotaKey: meta?.quotaKey ? String(meta.quotaKey) : "default",
     sku: row.sku || null,
@@ -11477,27 +11501,34 @@ function formatPendingPurchaseForAdmin(row, { includePurchaseToken = false } = {
     unlimitedDays: 0,
     quantity: Math.max(1, Number(row.quantity ?? 1) || 1),
     isCompleted,
-    purchaseState: row.purchase_state ?? meta?.purchaseState ?? null,
+    purchaseState: rawState,
     consumptionState: consumption.raw,
     consumptionStatus: consumption.status,
     isConsumed: consumption.isConsumed,
     acknowledgementState: acknowledgement.raw,
     acknowledgementStatus: acknowledgement.status,
     isAcknowledged: acknowledgement.isAcknowledged,
-    verificationStatus: statusVal,
-    pendingStatus: statusVal,
+    verificationStatus: effectiveStatus,
+    pendingStatus: effectiveStatus,
+    status: effectiveStatus,
     source: row.source || "unconsumed_scan",
     ruleSource: meta?.ruleSource || null,
     matchedKey: meta?.matchedKey || row.sku || null,
     matchedBy: meta?.matchedBy || null,
     playCheckedAt: meta?.playCheckedAt || row.last_seen_at || row.updated_at || null,
-    playFinalizeStatus: statusVal === "grant_failed" ? "grant_failed" : "pending_grant",
+    playFinalizeStatus: isPending
+      ? "pending_payment"
+      : isCanceled
+        ? "canceled"
+        : statusVal === "grant_failed"
+          ? "grant_failed"
+          : "pending_grant",
     playFinalizeError: row.last_error || null,
     playFinalizeFailedAt: statusVal === "grant_failed" ? row.updated_at || null : null,
     playFinalizeRetryCount: Math.max(0, Number(meta?.retryCount ?? 0)),
     lastErrorCode: row.last_error_code || null,
     lastError: row.last_error || null,
-    needsRetry: true,
+    needsRetry: !isPending && !isCanceled,
     acknowledgedAt: null,
     consumedAt: null,
     lastSeenAt: row.last_seen_at || null,
@@ -11566,8 +11597,14 @@ export async function upsertPendingIapPurchaseInDb(
     playCheckedAt: new Date().toISOString(),
   };
 
-  const cleanStatus = status === "grant_failed" ? "grant_failed" : "pending_grant";
-  const cleanSource = source === "grant_failed" ? "grant_failed" : "unconsumed_scan";
+  const cleanStatus =
+    status === "grant_failed" || status === "pending_payment" || status === "canceled"
+      ? status
+      : "pending_grant";
+  const cleanSource =
+    source === "grant_failed" || source === "pending_payment" || source === "rtdn"
+      ? source
+      : "unconsumed_scan";
 
   await db
     .prepare(
@@ -11724,6 +11761,8 @@ async function queryPendingPurchasesRows(
 ) {
   const conditions = [
     "NOT EXISTS (SELECT 1 FROM user_usage_quota_logs l WHERE l.purchase_token = iap_pending_purchases.purchase_token AND l.action = 'grant')",
+    "iap_pending_purchases.status != 'canceled'",
+    "(iap_pending_purchases.purchase_state IS NULL OR UPPER(iap_pending_purchases.purchase_state) NOT IN ('CANCELED', 'CANCELLED', 'REFUNDED'))",
   ];
   const binds = [];
 
@@ -11854,6 +11893,7 @@ export async function listUnconsumedPurchasesFromDb(
   for (const prow of rawPendingRows) {
     const formatted = formatPendingPurchaseForAdmin(prow, { includePurchaseToken });
     if (!formatted) continue;
+    if (formatted.isCanceled && !includeConsumed) continue;
     pendingGrantCount += 1;
     if (formatted.isConsumed) {
       consumedCount += 1;

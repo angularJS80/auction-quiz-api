@@ -4,9 +4,20 @@
  * so both `/openapi.json` and `/docs` stay in sync for frontend developers.
  */
 
-export const API_VERSION = "1.87.0";
+export const API_VERSION = "1.88.0";
 
 export const API_CHANGELOG = [
+  {
+    version: "1.88.0",
+    date: "2026-12-31",
+    summary: "Google Play 결제 승인 대기(PENDING) 상태 안전 처리 및 실시간 개발자 알림(RTDN) 자동 지급 연동",
+    changes: [
+      "POST /api/iap/quota/grant: Google Play 검증 결과 purchaseState가 PENDING인 경우 불필요한 4xx 오류나 premature 확정(:consume / acknowledge)을 발생시키지 않고 200 OK(isPending: true, message: '결제 승인 대기 중입니다. 완료되면 자동 반영됩니다.') 반환 및 iap_pending_purchases에 pending_payment 상태로 보관",
+      "POST /api/iap/purchases/unconsumed: PENDING 건은 needsGrant: false, userMessage를 반환하며, CANCELED/환불 건은 iap_pending_purchases 및 활성 미소비 목록에서 자동 청소",
+      "POST /api/iap/rtdn (별칭: /api/iap/webhook, /api/webhooks/google-play): Google Cloud Pub/Sub RTDN 메시지 수신 시 testNotification 자동 승인, ONE_TIME_PRODUCT_PURCHASED/구독 승인 확인 시 유저에게 권한 즉시 지급 및 Google Play :consume/확정 자동 완료 후 200 OK 기록",
+      "POST /api/admin/iap/purchases/consume: PENDING 상태의 결제 건은 구글 플레이 오류를 방지하기 위해 소비/확정 시도를 건너뛰고 안내 메시지 반환",
+    ],
+  },
   {
     version: "1.87.0",
     date: "2026-12-31",
@@ -4451,6 +4462,44 @@ export function getOpenApiSpec(serverOrigin = "") {
             400: { description: "토큰 누락 또는 Google Play 확정 실패" },
             401: { description: "로그인 필요" },
             409: { description: "다른 계정으로 반영된 결제 토큰" },
+          },
+        },
+      },
+      "/api/iap/rtdn": {
+        post: {
+          tags: ["System"],
+          operationId: "handleGooglePlayRtdn",
+          summary: "Google Play 실시간 개발자 알림 (RTDN) 수신 및 자동 지급 Webhook",
+          description:
+            "Google Cloud Pub/Sub Push 또는 직접 전달된 Google Play RTDN 메시지를 수신합니다. ONE_TIME_PRODUCT_PURCHASED 또는 구독 승인 이벤트가 수신되면 대기 중인 결제 건을 검증하여 유저 계정에 쿼터를 자동 지급하고 Google Play에 소비(:consume) 또는 확정(acknowledge)을 완료합니다.",
+          requestBody: {
+            required: true,
+            content: {
+              "application/json": {
+                schema: {
+                  type: "object",
+                  properties: {
+                    message: {
+                      type: "object",
+                      description: "Google Cloud Pub/Sub Push envelope",
+                      properties: {
+                        data: { type: "string", description: "Base64 encoded JSON string" },
+                        messageId: { type: "string" },
+                        publishTime: { type: "string" },
+                      },
+                    },
+                    oneTimeProductNotification: { type: "object", description: "일회성 상품 알림 페이로드" },
+                    subscriptionNotification: { type: "object", description: "구독 알림 페이로드" },
+                    testNotification: { type: "object", description: "Google Play 테스트 알림" },
+                  },
+                },
+              },
+            },
+          },
+          responses: {
+            200: { description: "RTDN 알림 수신 및 처리 성공 (Pub/Sub 재시도 방지 200 OK)" },
+            400: { description: "잘못된 페이로드" },
+            500: { description: "서버 처리 오류" },
           },
         },
       },

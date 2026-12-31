@@ -147,6 +147,10 @@ import {
   getIapMemoryCache,
   initializeIapProductsCache,
   isIapMemoryCacheLoaded,
+  isPurchaseCanceled,
+  isPurchaseCompleted,
+  isPurchasePending,
+  normalizePurchaseState,
   reloadIapMemoryCacheFromDb,
   syncIapProductsFromGoogle,
   verifyGooglePlayPurchase,
@@ -4296,6 +4300,7 @@ export default {
             sku: sku || null,
             productType,
             purchaseToken,
+            requireCompleted: false,
           });
           verificationStatus = "verified";
           sku = sku || String(verifiedPurchase.sku || "").trim();
@@ -4333,6 +4338,86 @@ export default {
         grantOptionId = resolvedOptionId;
         grantOfferId = resolvedOfferId;
         grantVerifiedPurchase = verifiedPurchase;
+
+        // Handle PENDING payments (deferred payment like convenience store/bank): defer acknowledge/:consume and quota grant, save to DB in pending_payment
+        if (verifiedPurchase && isPurchasePending(verifiedPurchase.purchaseState)) {
+          const pendingMsg = "결제 승인 대기 중입니다. 완료되면 자동 반영됩니다.";
+          let pendingRecord = null;
+          if (purchaseToken) {
+            pendingRecord = await upsertPendingIapPurchaseInDb(env.DB, {
+              userKey: auth.sub,
+              purchaseToken,
+              sku,
+              productType,
+              orderId: verifiedOrderId,
+              optionId: resolvedOptionId,
+              purchaseOptionId: verifiedPurchase.purchaseOptionId || null,
+              basePlanId: verifiedPurchase.basePlanId || null,
+              offerId: resolvedOfferId,
+              quantity: verifiedPurchase.quantity || 1,
+              purchaseState: "PENDING",
+              consumptionState: verifiedPurchase.consumptionState ?? null,
+              acknowledgementState: verifiedPurchase.acknowledgementState ?? null,
+              isCompleted: false,
+              status: "pending_payment",
+              source: "quota_grant_pending",
+              meta: {
+                userMessage: pendingMsg,
+              },
+            }).catch(() => null);
+          }
+
+          console.log(`[IAP] 200 OK - PENDING purchase token ${maskPurchaseToken(purchaseToken)} for user ${auth.sub}; acknowledge/:consume deferred`);
+          return jsonResponse(
+            {
+              ok: true,
+              status: "pending_payment",
+              isPending: true,
+              isCompleted: false,
+              needsGrant: false,
+              purchaseState: "PENDING",
+              sku,
+              orderId: verifiedOrderId,
+              purchaseToken,
+              purchaseTokenMasked: maskPurchaseToken(purchaseToken),
+              message: pendingMsg,
+              userMessage: pendingMsg,
+              pendingId: pendingRecord?.pendingId ?? null,
+            },
+            200
+          );
+        }
+
+        // Handle CANCELED / REFUNDED purchases: clean up any pending record and reject cleanly
+        if (verifiedPurchase && isPurchaseCanceled(verifiedPurchase.purchaseState)) {
+          if (purchaseToken) {
+            await deletePendingIapPurchaseByTokenInDb(env.DB, purchaseToken).catch(() => null);
+          }
+          return jsonResponse(
+            {
+              ok: false,
+              code: "PURCHASE_CANCELED",
+              isCanceled: true,
+              isCompleted: false,
+              purchaseState: "CANCELED",
+              error: "취소 또는 환불된 결제 건입니다. 다시 확인해 주세요.",
+            },
+            400
+          );
+        }
+
+        // Reject incomplete purchases that are neither PENDING nor PURCHASED
+        if (verifiedPurchase && !verifiedPurchase.isCompleted) {
+          return jsonResponse(
+            {
+              ok: false,
+              code: "PURCHASE_NOT_COMPLETED",
+              purchaseState: verifiedPurchase.purchaseState,
+              error: `결제가 완료된 상태가 아닙니다. (purchaseState: ${verifiedPurchase.purchaseState || "UNKNOWN"})`,
+            },
+            402
+          );
+        }
 
         // Look up server-authoritative rule: optionId first if purchased item has an option, else productId (`sku`)
         const rule = await resolveEffectiveIapProductRuleFromDb(env.DB, sku, {
@@ -5179,8 +5264,42 @@ export default {
 
             let pendingRecord = null;
             const acknowledgement = normalizeAcknowledgementState(verified.acknowledgementState);
-            if (!alreadyGranted) {
-              if (!consumption.isConsumed || !acknowledgement.isAcknowledged) {
+            const isPendingPurchase = isPurchasePending(verified.purchaseState);
+            const isCanceledPurchase = isPurchaseCanceled(verified.purchaseState);
+            const pendingMsg = isPendingPurchase ? "결제 승인 대기 중입니다. 완료되면 자동 반영됩니다." : null;
+
+            if (isCanceledPurchase) {
+              await deletePendingIapPurchaseByTokenInDb(env.DB, entry.purchaseToken).catch(() => null);
+              if (!includeConsumed) continue;
+            }
+
+            if (!alreadyGranted && !isCanceledPurchase) {
+              if (isPendingPurchase) {
+                pendingRecord = await upsertPendingIapPurchaseInDb(env.DB, {
+                  userKey: auth.sub,
+                  purchaseToken: entry.purchaseToken,
+                  sku: resolvedSku,
+                  productType: verified.productType,
+                  orderId: verified.orderId,
+                  optionId: verifiedOptionId,
+                  purchaseOptionId: verified.purchaseOptionId,
+                  basePlanId: verified.basePlanId,
+                  offerId: verified.offerId,
+                  quantity: verified.quantity,
+                  purchaseState: "PENDING",
+                  consumptionState: verified.consumptionState,
+                  acknowledgementState: verified.acknowledgementState,
+                  isCompleted: false,
+                  status: "pending_payment",
+                  source: "unconsumed_scan",
+                  meta: {
+                    apiSource: verified.apiSource,
+                    offerTags: verified.offerTags,
+                    userMessage: pendingMsg,
+                    ...(usageLimit?.quotaKey ? { quotaKey: usageLimit.quotaKey } : {}),
+                  },
+                }).catch(() => null);
+              } else if (!consumption.isConsumed || !acknowledgement.isAcknowledged) {
                 pendingRecord = await upsertPendingIapPurchaseInDb(env.DB, {
                   userKey: auth.sub,
                   purchaseToken: entry.purchaseToken,
@@ -5261,6 +5380,8 @@ export default {
               orderId: verified.orderId,
               quantity: verified.quantity,
               isCompleted: verified.isCompleted,
+              isPending: isPendingPurchase,
+              isCanceled: isCanceledPurchase,
               purchaseState: verified.purchaseState,
               subscriptionState: verified.subscriptionState || null,
               expiryTime: verified.expiryTime || null,
@@ -5276,7 +5397,9 @@ export default {
               grantedAt: grantedToCurrentUser ? existingLog.created_at || null : null,
               pendingSynced: Boolean(pendingRecord),
               pendingId: pendingRecord?.pendingId ?? null,
-              needsGrant: verified.isCompleted && !consumption.isConsumed && !alreadyGranted,
+              needsGrant: !isPendingPurchase && !isCanceledPurchase && verified.isCompleted && !consumption.isConsumed && !alreadyGranted,
+              message: pendingMsg,
+              userMessage: pendingMsg,
               selectedOption,
               usageLimit,
             });
@@ -5541,6 +5664,333 @@ export default {
             ...(status === 500 ? { detail: err instanceof Error ? err.message : String(err) } : {}),
           },
           status
+        );
+      }
+    }
+
+    if (
+      (url.pathname === "/api/iap/rtdn" ||
+        url.pathname === "/api/iap/webhook" ||
+        url.pathname === "/api/webhooks/google-play") &&
+      request.method === "POST"
+    ) {
+      if (!env.DB) {
+        return jsonResponse({ ok: false, error: "D1 바인딩(DB)이 연결되어 있지 않습니다." }, 500);
+      }
+      try {
+        const body = await request.json().catch(() => null);
+        if (!body || typeof body !== "object") {
+          return jsonResponse({ ok: false, error: "유효한 JSON 본문이 필요합니다." }, 400);
+        }
+
+        let payload = body;
+        // 1. Google Cloud Pub/Sub Push format: body.message.data is Base64 encoded
+        if (body.message && typeof body.message.data === "string") {
+          try {
+            const rawData = body.message.data;
+            const decodedStr =
+              typeof atob === "function"
+                ? atob(rawData)
+                : Buffer.from(rawData, "base64").toString("utf-8");
+            payload = JSON.parse(decodedStr);
+          } catch (e) {
+            console.error("[RTDN] PubSub message.data decoding failed:", e);
+            return jsonResponse({ ok: true, status: "malformed_pubsub_data_ignored" }, 200);
+          }
+        }
+
+        console.log("[RTDN] Notification payload received:", JSON.stringify(payload));
+
+        // 2. Handle Google Play Test Notification
+        if (payload.testNotification) {
+          console.log("[RTDN] 200 OK - Test notification received:", payload.testNotification);
+          return jsonResponse(
+            {
+              ok: true,
+              status: "test_notification_acknowledged",
+              version: payload.testNotification.version || payload.version || "1.0",
+            },
+            200
+          );
+        }
+
+        const oneTimeNotif = payload.oneTimeProductNotification;
+        const subNotif = payload.subscriptionNotification;
+
+        // 3. Handle One-Time In-App Product Notification (ONE_TIME_PRODUCT_PURCHASED, etc.)
+        if (oneTimeNotif) {
+          const notificationType = Number(oneTimeNotif.notificationType);
+          const purchaseToken = String(oneTimeNotif.purchaseToken || "").trim();
+          const sku = String(oneTimeNotif.sku || "").trim() || null;
+
+          if (!purchaseToken) {
+            return jsonResponse({ ok: true, status: "missing_purchase_token_ignored" }, 200);
+          }
+
+          // Type 2: ONE_TIME_PRODUCT_CANCELED (환불 / 취소)
+          if (notificationType === 2) {
+            await deletePendingIapPurchaseByTokenInDb(env.DB, purchaseToken).catch(() => null);
+            console.log(`[RTDN] 200 OK - ONE_TIME_PRODUCT_CANCELED: cleaned up pending purchase ${maskPurchaseToken(purchaseToken)}`);
+            return jsonResponse(
+              {
+                ok: true,
+                status: "purchase_canceled_processed",
+                notificationType: 2,
+                purchaseTokenMasked: maskPurchaseToken(purchaseToken),
+              },
+              200
+            );
+          }
+
+          // Type 1: ONE_TIME_PRODUCT_PURCHASED (대기 결제 승인 완료 등)
+          // First check if already granted
+          const existingGrant = await env.DB
+            .prepare("SELECT * FROM user_usage_quota_logs WHERE purchase_token = ?1 AND action = 'grant' LIMIT 1")
+            .bind(purchaseToken)
+            .first();
+
+          if (existingGrant) {
+            const logMeta = safeParseJsonObject(existingGrant.meta_json, {});
+            if (logMeta.playFinalizeStatus !== "succeeded" && logMeta.playFinalizeStatus !== "already_done") {
+              const consumeRes = await consumeGooglePlayProductPurchase(env, {
+                sku: existingGrant.sku || sku,
+                purchaseToken,
+              }).catch(() => null);
+              if (consumeRes) {
+                await updatePurchaseLogMetaInDb(env.DB, existingGrant.id, {
+                  consumptionState: consumeRes.consumptionState,
+                  consumedAt: new Date().toISOString(),
+                  playFinalizeStatus: "succeeded",
+                  playFinalizeError: null,
+                }).catch(() => null);
+              }
+            }
+            console.log(`[RTDN] 200 OK - Already granted for user ${existingGrant.user_key}`);
+            return jsonResponse({ ok: true, status: "already_granted", userKey: existingGrant.user_key }, 200);
+          }
+
+          // Verify current purchase state from Google Play
+          const verified = await verifyGooglePlayPurchase(env, {
+            sku,
+            productType: "inapp",
+            purchaseToken,
+            requireCompleted: false,
+          }).catch((err) => {
+            console.error("[RTDN] verifyGooglePlayPurchase error:", err);
+            return null;
+          });
+
+          if (!verified) {
+            return jsonResponse({ ok: true, status: "verify_failed_logged" }, 200);
+          }
+
+          // If still PENDING
+          if (isPurchasePending(verified.purchaseState)) {
+            console.log(`[RTDN] 200 OK - Purchase token ${maskPurchaseToken(purchaseToken)} is still PENDING`);
+            return jsonResponse({ ok: true, status: "still_pending", purchaseState: "PENDING" }, 200);
+          }
+
+          // If CANCELED
+          if (isPurchaseCanceled(verified.purchaseState)) {
+            await deletePendingIapPurchaseByTokenInDb(env.DB, purchaseToken).catch(() => null);
+            console.log(`[RTDN] 200 OK - Purchase token ${maskPurchaseToken(purchaseToken)} is CANCELED, cleaned up pending table`);
+            return jsonResponse({ ok: true, status: "canceled_cleaned_up", purchaseState: "CANCELED" }, 200);
+          }
+
+          // If PURCHASED (승인 완료!): Look up pending purchase in iap_pending_purchases to resolve userKey
+          const pendingRow = await env.DB
+            .prepare("SELECT * FROM iap_pending_purchases WHERE purchase_token = ?1 LIMIT 1")
+            .bind(purchaseToken)
+            .first();
+
+          if (!pendingRow || !pendingRow.user_key) {
+            console.log(`[RTDN] 200 OK - Approved purchase token ${maskPurchaseToken(purchaseToken)} not yet synced by user app; will be granted on app launch`);
+            return jsonResponse(
+              {
+                ok: true,
+                status: "approved_waiting_user_sync",
+                purchaseState: verified.purchaseState,
+              },
+              200
+            );
+          }
+
+          const targetUserKey = pendingRow.user_key;
+          const resolvedSku = verified.sku || pendingRow.sku || sku;
+          const resolvedOption = verified.purchaseOptionId || pendingRow.option_id || null;
+
+          const rule = await resolveEffectiveIapProductRuleFromDb(env.DB, resolvedSku, {
+            optionId: resolvedOption,
+            offerId: verified.offerId || null,
+            productType: "inapp",
+          });
+
+          if (!rule || rule.blockedByInactiveRule || !rule.isActive) {
+            console.error(`[RTDN] Rule not configured for sku ${resolvedSku}`);
+            await updatePendingIapPurchaseInDb(env.DB, pendingRow.id, {
+              status: "grant_failed",
+              lastErrorCode: "RULE_NOT_CONFIGURED",
+              lastError: `상품(${resolvedSku}) 규칙 미등록`,
+            }).catch(() => null);
+            return jsonResponse({ ok: true, status: "rule_not_configured", sku: resolvedSku }, 200);
+          }
+
+          // Grant quota to user in DB
+          const granted = await grantUserUsageQuotaInDb(env.DB, {
+            userKey: targetUserKey,
+            quotaKey: rule.quotaKey,
+            grantType: rule.grantType,
+            grantCount: rule.grantCount,
+            unlimitedDays: rule.unlimitedDays,
+            sku: resolvedSku,
+            productType: "inapp",
+            purchaseToken,
+            orderId: verified.orderId || pendingRow.order_id || null,
+            verificationStatus: "verified",
+            reason: `rtdn_approved:${rule.matchedKey || resolvedSku}`,
+            meta: {
+              rtdnSource: "oneTimeProductNotification",
+              notificationType,
+              playCheckedAt: new Date().toISOString(),
+            },
+          });
+
+          // Automatically consume on Google Play
+          const consumeRes = await consumeGooglePlayProductPurchase(env, {
+            sku: resolvedSku,
+            purchaseToken,
+          }).catch((err) => {
+            console.error("[RTDN] consume error after grant:", err);
+            return null;
+          });
+
+          if (granted.log?.id && consumeRes) {
+            await updatePurchaseLogMetaInDb(env.DB, granted.log.id, {
+              consumptionState: consumeRes.consumptionState,
+              consumedAt: new Date().toISOString(),
+              playFinalizeStatus: "succeeded",
+              playFinalizeError: null,
+            }).catch(() => null);
+          }
+
+          console.log(`[RTDN] 200 OK - Approved purchase granted and consumed for user ${targetUserKey}, orderId: ${verified.orderId}`);
+          return jsonResponse(
+            {
+              ok: true,
+              status: "granted_and_consumed",
+              userKey: targetUserKey,
+              orderId: verified.orderId,
+              quotaKey: rule.quotaKey,
+              grantCount: rule.grantCount,
+              consumed: Boolean(consumeRes),
+            },
+            200
+          );
+        }
+
+        // 4. Handle Subscription Notification
+        if (subNotif) {
+          const notificationType = Number(subNotif.notificationType);
+          const purchaseToken = String(subNotif.purchaseToken || "").trim();
+          const subscriptionId = String(subNotif.subscriptionId || "").trim() || null;
+
+          if (!purchaseToken) {
+            return jsonResponse({ ok: true, status: "missing_purchase_token_ignored" }, 200);
+          }
+
+          let targetUserKey = null;
+          const pendingRow = await env.DB
+            .prepare("SELECT * FROM iap_pending_purchases WHERE purchase_token = ?1 LIMIT 1")
+            .bind(purchaseToken)
+            .first();
+          if (pendingRow?.user_key) {
+            targetUserKey = pendingRow.user_key;
+          } else {
+            const prevLog = await env.DB
+              .prepare("SELECT user_key FROM user_usage_quota_logs WHERE purchase_token = ?1 OR sku = ?2 ORDER BY id DESC LIMIT 1")
+              .bind(purchaseToken, subscriptionId || "")
+              .first();
+            if (prevLog?.user_key) targetUserKey = prevLog.user_key;
+          }
+
+          if (notificationType === 1 || notificationType === 2 || notificationType === 4) {
+            const verified = await verifyGooglePlayPurchase(env, {
+              sku: subscriptionId,
+              productType: "subscription",
+              purchaseToken,
+              requireCompleted: false,
+            }).catch(() => null);
+
+            if (verified && verified.isCompleted && targetUserKey) {
+              const rule = await resolveEffectiveIapProductRuleFromDb(env.DB, verified.sku || subscriptionId, {
+                optionId: verified.basePlanId || null,
+                offerId: verified.offerId || null,
+                productType: "subscription",
+              });
+
+              if (rule && rule.isActive) {
+                const granted = await grantUserUsageQuotaInDb(env.DB, {
+                  userKey: targetUserKey,
+                  quotaKey: rule.quotaKey,
+                  grantType: rule.grantType,
+                  grantCount: rule.grantCount,
+                  unlimitedDays: rule.unlimitedDays,
+                  sku: verified.sku || subscriptionId,
+                  productType: "subscription",
+                  purchaseToken,
+                  orderId: verified.orderId || null,
+                  verificationStatus: "verified",
+                  reason: `rtdn_subscription:${rule.matchedKey || subscriptionId}`,
+                  expiresAtOverride: verified.expiryTime || null,
+                  meta: {
+                    rtdnSource: "subscriptionNotification",
+                    notificationType,
+                    playCheckedAt: new Date().toISOString(),
+                  },
+                });
+
+                const ackRes = await acknowledgeGooglePlayPurchase(env, {
+                  sku: verified.sku || subscriptionId,
+                  productType: "subscription",
+                  purchaseToken,
+                }).catch(() => null);
+
+                if (granted.log?.id && ackRes) {
+                  await updatePurchaseLogMetaInDb(env.DB, granted.log.id, {
+                    acknowledgementState: ackRes.acknowledgementState,
+                    acknowledgedAt: new Date().toISOString(),
+                    playFinalizeStatus: "succeeded",
+                    playFinalizeError: null,
+                  }).catch(() => null);
+                }
+
+                console.log(`[RTDN] 200 OK - Subscription granted and acknowledged for user ${targetUserKey}`);
+                return jsonResponse(
+                  {
+                    ok: true,
+                    status: "subscription_granted_and_acknowledged",
+                    userKey: targetUserKey,
+                    orderId: verified.orderId,
+                  },
+                  200
+                );
+              }
+            }
+          }
+
+          return jsonResponse({ ok: true, status: "subscription_notification_handled", notificationType }, 200);
+        }
+
+        return jsonResponse({ ok: true, status: "notification_received" }, 200);
+      } catch (err) {
+        console.error("[RTDN] Error processing RTDN notification:", err);
+        return jsonResponse(
+          {
+            ok: false,
+            error: "RTDN 알림 처리 중 오류가 발생했습니다.",
+            detail: err instanceof Error ? err.message : String(err),
+          },
+          500
         );
       }
     }
@@ -11884,6 +12334,20 @@ export default {
             const consumption = normalizeConsumptionState(verified.consumptionState);
             const acknowledgement = normalizeAcknowledgementState(verified.acknowledgementState);
             const nowIso = new Date().toISOString();
+
+            if (isPurchasePending(verified.purchaseState)) {
+              skippedCount += 1;
+              results.push({
+                logId,
+                sku,
+                orderId: row.order_id || verified.orderId || null,
+                purchaseTokenMasked: maskPurchaseToken(tok),
+                status: "skipped",
+                reason: "purchase_still_pending:PENDING",
+                userMessage: "결제 승인 대기 중입니다. 완료되면 자동 반영됩니다.",
+              });
+              continue;
+            }
 
             if (mode === "consume" && row.product_type === "subscription") {
               skippedCount += 1;

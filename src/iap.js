@@ -1036,13 +1036,56 @@ function parseSubscriptionV2VerifyResult(json, cleanSku, { requireCompleted = tr
   };
 }
 
+export function normalizePurchaseState(rawState) {
+  if (rawState === 0 || rawState === "0") return "PURCHASED";
+  if (rawState === 1 || rawState === "1") return "CANCELED";
+  if (rawState === 2 || rawState === "2" || rawState === 4 || rawState === "4") return "PENDING";
+  const s = String(rawState ?? "").toUpperCase().trim();
+  if (s === "PURCHASED" || s === "COMPLETED" || s === "SUBSCRIPTION_STATE_ACTIVE") return "PURCHASED";
+  if (s === "PENDING" || s === "PAYMENT_PENDING" || s === "SUBSCRIPTION_STATE_PENDING") return "PENDING";
+  if (
+    s === "CANCELED" ||
+    s === "CANCELLED" ||
+    s === "REFUNDED" ||
+    s === "SUBSCRIPTION_STATE_CANCELED" ||
+    s === "SUBSCRIPTION_STATE_EXPIRED"
+  ) {
+    return "CANCELED";
+  }
+  return s || "UNKNOWN";
+}
+
+export function isPurchasePending(rawState) {
+  return normalizePurchaseState(rawState) === "PENDING";
+}
+
+export function isPurchaseCanceled(rawState) {
+  return normalizePurchaseState(rawState) === "CANCELED";
+}
+
+export function isPurchaseCompleted(rawState) {
+  return normalizePurchaseState(rawState) === "PURCHASED";
+}
+
 function parseProductV2VerifyResult(json, cleanSku, { requireCompleted = true } = {}) {
-  const state = String(json?.purchaseStateContext?.purchaseState || "").toUpperCase();
+  const state = normalizePurchaseState(json?.purchaseStateContext?.purchaseState);
   const isCompleted = state === "PURCHASED";
+  const isPending = state === "PENDING";
+  const isCanceled = state === "CANCELED";
   if (requireCompleted && !isCompleted) {
+    if (isPending) {
+      const err = new Error("결제 승인 대기 중입니다. 완료되면 자동 반영됩니다.");
+      err.status = 200;
+      err.code = "PURCHASE_PENDING";
+      err.isPending = true;
+      err.purchaseState = "PENDING";
+      throw err;
+    }
     const err = new Error(`결제가 완료된 상태가 아닙니다. (purchaseState: ${state || "UNKNOWN"})`);
     err.status = 402;
-    err.code = "PURCHASE_NOT_COMPLETED";
+    err.code = isCanceled ? "PURCHASE_CANCELED" : "PURCHASE_NOT_COMPLETED";
+    err.isCanceled = isCanceled;
+    err.purchaseState = state;
     throw err;
   }
 
@@ -1082,6 +1125,8 @@ function parseProductV2VerifyResult(json, cleanSku, { requireCompleted = true } 
   return {
     verified: isCompleted,
     isCompleted,
+    isPending,
+    isCanceled,
     apiSource: "productsv2",
     productType: "inapp",
     sku: matchedItem?.productId || cleanSku || null,
@@ -1102,25 +1147,39 @@ function parseProductV2VerifyResult(json, cleanSku, { requireCompleted = true } 
 }
 
 function parseLegacyProductVerifyResult(json, cleanSku, { requireCompleted = true } = {}) {
-  const purchaseState = Number(json?.purchaseState);
-  const isCompleted = purchaseState === 0;
+  const state = normalizePurchaseState(json?.purchaseState);
+  const isCompleted = state === "PURCHASED";
+  const isPending = state === "PENDING";
+  const isCanceled = state === "CANCELED";
   if (requireCompleted && !isCompleted) {
+    if (isPending) {
+      const err = new Error("결제 승인 대기 중입니다. 완료되면 자동 반영됩니다.");
+      err.status = 200;
+      err.code = "PURCHASE_PENDING";
+      err.isPending = true;
+      err.purchaseState = "PENDING";
+      throw err;
+    }
     const err = new Error(
-      `결제가 완료된 상태가 아닙니다. (purchaseState: ${Number.isNaN(purchaseState) ? "UNKNOWN" : purchaseState})`
+      `결제가 완료된 상태가 아닙니다. (purchaseState: ${state || "UNKNOWN"})`
     );
     err.status = 402;
-    err.code = "PURCHASE_NOT_COMPLETED";
+    err.code = isCanceled ? "PURCHASE_CANCELED" : "PURCHASE_NOT_COMPLETED";
+    err.isCanceled = isCanceled;
+    err.purchaseState = state;
     throw err;
   }
 
   return {
     verified: isCompleted,
     isCompleted,
+    isPending,
+    isCanceled,
     apiSource: "products_legacy",
     productType: "inapp",
     sku: json?.productId ? String(json.productId) : cleanSku,
     orderId: json?.orderId ? String(json.orderId) : null,
-    purchaseState,
+    purchaseState: state,
     purchaseOptionId: null,
     offerId: null,
     offerTags: [],
