@@ -11388,6 +11388,11 @@ function formatPurchaseLogForUnconsumed(row, { includePurchaseToken = false } = 
     matchedKey: meta?.matchedKey || row.sku || null,
     matchedBy: meta?.matchedBy || null,
     playCheckedAt: meta?.playCheckedAt || null,
+    playFinalizeStatus: meta?.playFinalizeStatus || null,
+    playFinalizeError: meta?.playFinalizeError || null,
+    playFinalizeFailedAt: meta?.playFinalizeFailedAt || null,
+    playFinalizeRetryCount: Math.max(0, Number(meta?.playFinalizeRetryCount ?? 0)),
+    needsRetry: meta?.playFinalizeStatus === "failed",
     acknowledgedAt: meta?.acknowledgedAt || null,
     consumedAt: meta?.consumedAt || null,
     createdAt: row.created_at || null,
@@ -11444,6 +11449,7 @@ export async function listUnconsumedPurchasesFromDb(
   let consumedCount = 0;
   let unacknowledgedCount = 0;
   let unknownCount = 0;
+  let failedCount = 0;
   const formattedAll = [];
 
   for (const row of rawRows) {
@@ -11459,6 +11465,9 @@ export async function listUnconsumedPurchasesFromDb(
     }
     if (!formatted.isAcknowledged) {
       unacknowledgedCount += 1;
+    }
+    if (formatted.needsRetry) {
+      failedCount += 1;
     }
     if (includeConsumed || !formatted.isConsumed) {
       formattedAll.push({ row, item: formatted });
@@ -11478,6 +11487,7 @@ export async function listUnconsumedPurchasesFromDb(
       consumedCount,
       unacknowledgedCount,
       unknownCount,
+      failedCount,
       returnedCount: sliced.length,
     },
   };

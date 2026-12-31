@@ -4,9 +4,19 @@
  * so both `/openapi.json` and `/docs` stay in sync for frontend developers.
  */
 
-export const API_VERSION = "1.83.0";
+export const API_VERSION = "1.84.0";
 
 export const API_CHANGELOG = [
+  {
+    version: "1.84.0",
+    date: "2026-12-31",
+    summary: "POST /api/iap/quota/grant 지급 직후 Google Play 자동 소비(consume)·확정(acknowledge) 및 실패 건 재시도 상태 기록 추가",
+    changes: [
+      "POST /api/iap/quota/grant (별칭: /api/payments/complete, /api/usage/grant): D1에 purchaseToken과 함께 횟수 지급을 마친 직후 자동으로 Google Play에 소비(`inapp` → `:consume`, 미확정 시 `:acknowledge` 보강) 또는 확정(`subscription` → `:acknowledge`)을 호출하고 `playFinalize` 결과를 반환 (`autoFinalize: false`로 생략 가능)",
+      "자동 처리 중 Google Play 오류가 발생해도 지급된 횟수는 보존하고 `meta_json`에 `playFinalizeStatus: 'failed'`, `playFinalizeError`, `playFinalizeRetryCount`를 저장해 추후 재시도(`/api/iap/quota/grant` 재호출, `/api/iap/purchases/consume`, `/api/admin/iap/purchases/consume`) 가능",
+      "GET /api/iap/purchases/unconsumed 및 /api/admin/iap/purchases/unconsumed: `needsRetry`, `playFinalizeStatus`, `playFinalizeError`, `playFinalizeRetryCount`, `summary.failedCount`를 포함해 실패 건을 즉시 식별",
+    ],
+  },
   {
     version: "1.83.0",
     date: "2026-12-31",
@@ -4365,7 +4375,7 @@ export function getOpenApiSpec(serverOrigin = "") {
           operationId: "grantUserUsageQuota",
           summary: "결제 완료 후 상품·옵션 규칙에 따른 이용 횟수 지급",
           description:
-            "Google Play 결제 토큰을 서버에서 검증(`productsv2` / `subscriptionsv2` / legacy `products`)한 뒤, 구매 상품에 옵션(`purchaseOptionId` 또는 `basePlanId`)이 있는 경우 옵션 ID(`상품ID:옵션ID` → `옵션ID` → 옵션 `-숫자`)로 규칙을 우선 찾고, 옵션이 없는 경우 상품 ID(`sku`)로 규칙을 찾아 이용 횟수 또는 무제한 권한을 지급합니다. 동일 `purchaseToken`은 중복 지급되지 않으며, 별칭 `/api/payments/complete`, `/api/usage/grant`도 동일하게 동작합니다.",
+            "Google Play 결제 토큰을 서버에서 검증(`productsv2` / `subscriptionsv2` / legacy `products`)한 뒤, 구매 상품에 옵션(`purchaseOptionId` 또는 `basePlanId`)이 있는 경우 옵션 ID(`상품ID:옵션ID` → `옵션ID` → 옵션 `-숫자`)로 규칙을 우선 찾고, 옵션이 없는 경우 상품 ID(`sku`)로 규칙을 찾아 이용 횟수 또는 무제한 권한을 지급합니다. 지급 완료 직후 자동으로 Google Play 소비(`inapp` → `:consume`) 또는 확정(`subscription` → `:acknowledge`)을 호출하며, 일시적 실패 시에도 `purchaseToken`과 `playFinalizeStatus: 'failed'`를 DB에 남겨 관리자/사용자가 재시도할 수 있습니다. (`autoFinalize: false`로 자동 호출 비활성화 가능, 별칭 `/api/payments/complete`, `/api/usage/grant`)",
           security: [{ BearerAuth: [] }],
           requestBody: {
             required: true,

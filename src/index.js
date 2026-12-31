@@ -4388,6 +4388,215 @@ export default {
           },
         });
 
+        const autoFinalizeEnabled =
+          body.autoFinalize !== false &&
+          body.auto_finalize !== false &&
+          body.autoConsume !== false &&
+          body.auto_consume !== false;
+
+        let finalLog = granted.log;
+        let playFinalize = {
+          attempted: false,
+          succeeded: false,
+          action: "none",
+          status: "skipped",
+          retryable: false,
+          error: null,
+        };
+
+        if (autoFinalizeEnabled && verificationStatus === "verified" && purchaseToken && verifiedPurchase) {
+          const logMeta = finalLog?.meta && typeof finalLog.meta === "object" ? finalLog.meta : {};
+          const prevCons = normalizeConsumptionState(
+            verifiedPurchase.consumptionState ?? logMeta.consumptionState
+          );
+          const prevAck = normalizeAcknowledgementState(
+            verifiedPurchase.acknowledgementState ?? logMeta.acknowledgementState
+          );
+          const prevRetryCount = Math.max(0, Number(logMeta.playFinalizeRetryCount ?? 0));
+          const nowIso = new Date().toISOString();
+
+          if (productType === "subscription") {
+            if (prevAck.isAcknowledged) {
+              playFinalize = {
+                attempted: false,
+                succeeded: true,
+                action: "acknowledge",
+                status: "already_done",
+                retryable: false,
+                error: null,
+              };
+              if (finalLog?.id && logMeta.playFinalizeStatus !== "succeeded" && logMeta.playFinalizeStatus !== "already_done") {
+                await updatePurchaseLogMetaInDb(env.DB, finalLog.id, {
+                  acknowledgementState: verifiedPurchase.acknowledgementState ?? "ACKNOWLEDGEMENT_STATE_ACKNOWLEDGED",
+                  acknowledgedAt: logMeta.acknowledgedAt || nowIso,
+                  playFinalizeStatus: "already_done",
+                  playFinalizeError: null,
+                  playCheckedAt: nowIso,
+                }).catch(() => null);
+              }
+            } else {
+              try {
+                const ack = await acknowledgeGooglePlayPurchase(env, {
+                  sku: verifiedPurchase.sku || sku,
+                  productType: "subscription",
+                  purchaseToken,
+                });
+                verifiedPurchase.acknowledgementState = ack.acknowledgementState;
+                playFinalize = {
+                  attempted: true,
+                  succeeded: true,
+                  action: "acknowledge",
+                  status: ack.alreadyAcknowledged ? "already_done" : "succeeded",
+                  retryable: false,
+                  error: null,
+                };
+                if (finalLog?.id) {
+                  const updated = await updatePurchaseLogMetaInDb(env.DB, finalLog.id, {
+                    acknowledgementState: ack.acknowledgementState,
+                    acknowledgedAt: nowIso,
+                    playFinalizeStatus: ack.alreadyAcknowledged ? "already_done" : "succeeded",
+                    playFinalizeError: null,
+                    playFinalizeFailedAt: null,
+                    playCheckedAt: nowIso,
+                  }).catch(() => null);
+                  if (updated) {
+                    finalLog = { ...finalLog, meta: { ...logMeta, acknowledgementState: ack.acknowledgementState, acknowledgedAt: nowIso, playFinalizeStatus: playFinalize.status, playFinalizeError: null, playCheckedAt: nowIso } };
+                  }
+                }
+              } catch (err) {
+                const errMsg = err instanceof Error ? err.message : String(err);
+                playFinalize = {
+                  attempted: true,
+                  succeeded: false,
+                  action: "acknowledge",
+                  status: "failed",
+                  retryable: true,
+                  error: errMsg,
+                };
+                if (finalLog?.id) {
+                  await updatePurchaseLogMetaInDb(env.DB, finalLog.id, {
+                    playFinalizeStatus: "failed",
+                    playFinalizeError: errMsg,
+                    playFinalizeFailedAt: nowIso,
+                    playFinalizeRetryCount: prevRetryCount + 1,
+                    playCheckedAt: nowIso,
+                  }).catch(() => null);
+                  finalLog = {
+                    ...finalLog,
+                    meta: {
+                      ...logMeta,
+                      playFinalizeStatus: "failed",
+                      playFinalizeError: errMsg,
+                      playFinalizeFailedAt: nowIso,
+                      playFinalizeRetryCount: prevRetryCount + 1,
+                      playCheckedAt: nowIso,
+                    },
+                  };
+                }
+              }
+            }
+          } else {
+            // One-time product (`inapp`): consume (which also acknowledges) if not yet consumed;
+            // if already consumed but somehow still unacknowledged, call acknowledge.
+            if (prevCons.isConsumed && prevAck.isAcknowledged) {
+              playFinalize = {
+                attempted: false,
+                succeeded: true,
+                action: "consume",
+                status: "already_done",
+                retryable: false,
+                error: null,
+              };
+              if (finalLog?.id && logMeta.playFinalizeStatus !== "succeeded" && logMeta.playFinalizeStatus !== "already_done") {
+                await updatePurchaseLogMetaInDb(env.DB, finalLog.id, {
+                  consumptionState: verifiedPurchase.consumptionState ?? "CONSUMPTION_STATE_CONSUMED",
+                  acknowledgementState: verifiedPurchase.acknowledgementState ?? "ACKNOWLEDGEMENT_STATE_ACKNOWLEDGED",
+                  consumedAt: logMeta.consumedAt || nowIso,
+                  acknowledgedAt: logMeta.acknowledgedAt || nowIso,
+                  playFinalizeStatus: "already_done",
+                  playFinalizeError: null,
+                  playCheckedAt: nowIso,
+                }).catch(() => null);
+              }
+            } else {
+              let actionName = prevCons.isConsumed ? "acknowledge" : "consume";
+              try {
+                let nextConsState = verifiedPurchase.consumptionState;
+                let nextAckState = verifiedPurchase.acknowledgementState;
+                let alreadyDone = true;
+
+                if (!prevCons.isConsumed) {
+                  const cons = await consumeGooglePlayProductPurchase(env, {
+                    sku: verifiedPurchase.sku || sku,
+                    purchaseToken,
+                  });
+                  nextConsState = cons.consumptionState;
+                  nextAckState = cons.acknowledgementState || nextAckState;
+                  alreadyDone = Boolean(cons.alreadyConsumed);
+                }
+
+                if (!normalizeAcknowledgementState(nextAckState).isAcknowledged) {
+                  actionName = prevCons.isConsumed ? "acknowledge" : "consume+acknowledge";
+                  const ack = await acknowledgeGooglePlayPurchase(env, {
+                    sku: verifiedPurchase.sku || sku,
+                    productType: "inapp",
+                    purchaseToken,
+                  });
+                  nextAckState = ack.acknowledgementState;
+                  alreadyDone = alreadyDone && Boolean(ack.alreadyAcknowledged);
+                }
+
+                verifiedPurchase.consumptionState = nextConsState;
+                verifiedPurchase.acknowledgementState = nextAckState;
+                const statusLabel = alreadyDone ? "already_done" : "succeeded";
+                playFinalize = {
+                  attempted: true,
+                  succeeded: true,
+                  action: actionName,
+                  status: statusLabel,
+                  retryable: false,
+                  error: null,
+                };
+                if (finalLog?.id) {
+                  const patch = {
+                    consumptionState: nextConsState,
+                    acknowledgementState: nextAckState,
+                    consumedAt: nowIso,
+                    acknowledgedAt: nowIso,
+                    playFinalizeStatus: statusLabel,
+                    playFinalizeError: null,
+                    playFinalizeFailedAt: null,
+                    playCheckedAt: nowIso,
+                  };
+                  await updatePurchaseLogMetaInDb(env.DB, finalLog.id, patch).catch(() => null);
+                  finalLog = { ...finalLog, meta: { ...logMeta, ...patch } };
+                }
+              } catch (err) {
+                const errMsg = err instanceof Error ? err.message : String(err);
+                playFinalize = {
+                  attempted: true,
+                  succeeded: false,
+                  action: actionName,
+                  status: "failed",
+                  retryable: true,
+                  error: errMsg,
+                };
+                if (finalLog?.id) {
+                  const patch = {
+                    playFinalizeStatus: "failed",
+                    playFinalizeError: errMsg,
+                    playFinalizeFailedAt: nowIso,
+                    playFinalizeRetryCount: prevRetryCount + 1,
+                    playCheckedAt: nowIso,
+                  };
+                  await updatePurchaseLogMetaInDb(env.DB, finalLog.id, patch).catch(() => null);
+                  finalLog = { ...finalLog, meta: { ...logMeta, ...patch } };
+                }
+              }
+            }
+          }
+        }
+
         return jsonResponse(
           {
             ok: true,
@@ -4405,6 +4614,7 @@ export default {
               matchedKey: rule.matchedKey || sku,
               matchedBy: rule.matchedBy || "productId",
             },
+            playFinalize,
             purchaseDetails: verifiedPurchase
               ? {
                   apiSource: verifiedPurchase.apiSource,
@@ -4427,7 +4637,7 @@ export default {
                 }
               : null,
             quota: granted.quota,
-            log: granted.log,
+            log: finalLog,
           },
           200,
           { "Cache-Control": "no-store" }
