@@ -1057,6 +1057,16 @@ function parseProductV2VerifyResult(json, cleanSku, { requireCompleted = true } 
     offerTags: Array.isArray(item?.productOfferDetails?.offerTags)
       ? item.productOfferDetails.offerTags.map((t) => String(t)).filter(Boolean)
       : [],
+    consumptionState:
+      item?.productOfferDetails?.consumptionState ??
+      item?.consumptionState ??
+      json?.consumptionState ??
+      null,
+    acknowledgementState:
+      item?.productOfferDetails?.acknowledgementState ??
+      item?.acknowledgementState ??
+      json?.acknowledgementState ??
+      null,
   }));
 
   const matchedItem = cleanSku
@@ -1082,8 +1092,8 @@ function parseProductV2VerifyResult(json, cleanSku, { requireCompleted = true } 
     offerTags: matchedItem?.offerTags || [],
     basePlanId: null,
     quantity: matchedItem?.quantity ?? Math.max(1, Number(json?.quantity ?? 1) || 1),
-    consumptionState: json?.consumptionState ?? null,
-    acknowledgementState: json?.acknowledgementState ?? null,
+    consumptionState: matchedItem?.consumptionState ?? json?.consumptionState ?? null,
+    acknowledgementState: matchedItem?.acknowledgementState ?? json?.acknowledgementState ?? null,
     purchaseCompletionTime: json?.purchaseCompletionTime || null,
     regionCode: json?.regionCode || null,
     testPurchase: Boolean(json?.testPurchaseContext),

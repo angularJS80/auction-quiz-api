@@ -4,9 +4,28 @@
  * so both `/openapi.json` and `/docs` stay in sync for frontend developers.
  */
 
-export const API_VERSION = "1.84.0";
+export const API_VERSION = "1.86.0";
 
 export const API_CHANGELOG = [
+  {
+    version: "1.86.0",
+    date: "2026-12-31",
+    summary: "관리자 결제/구매 내역 전체 조회 및 삭제 API 추가",
+    changes: [
+      "GET /api/admin/iap/purchases: 관리자용 전체 결제 내역 조회(`status: all | unconsumed | consumed | unacknowledged | failed`, `productType`, `userKey`, `refreshPlay=true`, 페이지네이션 `limit`/`offset` 지원)",
+      "DELETE /api/admin/iap/purchases/{logId} (별칭: DELETE /api/admin/iap/purchases/unconsumed/{logId}): 관리자 결제 내역 단건 삭제 (`?adjustQuota=true`로 지급되었던 횟수/무제한 회수 옵션 지원)",
+      "DELETE /api/admin/iap/purchases 및 POST /api/admin/iap/purchases/delete: `logIds[]`, `purchaseTokens[]`, `orderId` 기준 관리자 결제 내역 선택/일괄 삭제",
+    ],
+  },
+  {
+    version: "1.85.0",
+    date: "2026-12-31",
+    summary: "Google Play productsv2 응답의 productOfferDetails.consumptionState 파싱 보강 및 관리자 조회 refreshPlay=true 추가",
+    changes: [
+      "verifyGooglePlayPurchase (productsv2): `ProductPurchaseV2`의 `productLineItem[].productOfferDetails.consumptionState`를 정확히 파싱하도록 보강해 이미 소비(`CONSUMED`)된 일회성 상품이 `UNKNOWN`으로 오인되어 미소비 목록에 남지 않도록 수정",
+      "GET /api/admin/iap/purchases/unconsumed: `?refreshPlay=true` 파라미터를 추가해 관리자도 Google Play 최신 소비/확정 상태를 최대 20건까지 즉시 동기화 가능",
+    ],
+  },
   {
     version: "1.84.0",
     date: "2026-12-31",
@@ -4217,6 +4236,123 @@ export function getOpenApiSpec(serverOrigin = "") {
           },
         },
       },
+      "/api/admin/iap/purchases": {
+        get: {
+          tags: ["System"],
+          operationId: "adminListPurchaseHistory",
+          summary: "[관리자] 전체 결제(구매) 내역 조회",
+          description:
+            "전체 또는 특정 사용자(`userKey`)의 인앱 결제/구독 지급 내역(`user_usage_quota_logs`)을 상태 필터(`all | unconsumed | consumed | unacknowledged | failed`)와 함께 조회합니다. `refreshPlay=true`를 주면 최대 20건의 Google Play 상태를 실시간 재확인하여 DB에 반영합니다.",
+          security: [{ BearerAuth: [] }],
+          parameters: [
+            { name: "userKey", in: "query", required: false, schema: { type: "string" } },
+            { name: "quotaKey", in: "query", required: false, schema: { type: "string" } },
+            { name: "productType", in: "query", required: false, schema: { type: "string", enum: ["inapp", "subscription", "all"], default: "all" } },
+            { name: "status", in: "query", required: false, schema: { type: "string", enum: ["all", "unconsumed", "consumed", "unacknowledged", "failed"], default: "all" } },
+            { name: "includeToken", in: "query", required: false, schema: { type: "boolean", default: false } },
+            { name: "refreshPlay", in: "query", required: false, schema: { type: "boolean", default: false } },
+            { name: "limit", in: "query", required: false, schema: { type: "integer", default: 50, minimum: 1, maximum: 100 } },
+            { name: "offset", in: "query", required: false, schema: { type: "integer", default: 0, minimum: 0 } },
+          ],
+          responses: {
+            200: { description: "조회 성공 (`summary`, `hasMore`, `purchases[]`)" },
+            400: { description: "잘못된 `quotaKey` 형식" },
+            401: { description: "관리자 인증 필요" },
+          },
+        },
+        delete: {
+          tags: ["System"],
+          operationId: "adminDeletePurchaseHistory",
+          summary: "[관리자] 결제(구매) 내역 삭제 (단건/일괄)",
+          description:
+            "`logIds`(또는 `id`/`logId`), `purchaseTokens`(또는 `purchaseToken`), `orderId` 조건으로 구매 내역 로그(`action='grant'`)를 삭제합니다. 기본값(`adjustQuota=false`)은 로그만 삭제하여 테스트/오류 토큰 재테스트가 가능하며, `adjustQuota=true`를 전달하면 지급된 횟수(`remaining_count`, `total_granted_count`) 및 무제한 여부(`is_unlimited`)도 함께 차감 롤백합니다. 가입 기본 지급(`initial_default`)과 사용 차감(`consume`) 로그는 보호됩니다.",
+          security: [{ BearerAuth: [] }],
+          parameters: [
+            { name: "logId", in: "query", required: false, schema: { type: "integer" } },
+            { name: "purchaseToken", in: "query", required: false, schema: { type: "string" } },
+            { name: "orderId", in: "query", required: false, schema: { type: "string" } },
+            { name: "userKey", in: "query", required: false, schema: { type: "string" } },
+            { name: "adjustQuota", in: "query", required: false, schema: { type: "boolean", default: false } },
+          ],
+          requestBody: {
+            required: false,
+            content: {
+              "application/json": {
+                schema: {
+                  type: "object",
+                  properties: {
+                    logIds: { type: "array", items: { type: "integer" } },
+                    logId: { type: "integer" },
+                    purchaseTokens: { type: "array", items: { type: "string" } },
+                    purchaseToken: { type: "string" },
+                    orderId: { type: "string" },
+                    userKey: { type: "string" },
+                    adjustQuota: { type: "boolean", default: false },
+                  },
+                },
+              },
+            },
+          },
+          responses: {
+            200: { description: "삭제 성공 (`deletedCount`, `deletedIds`, `deletedPurchases`, `quotaAdjusted`, `adjustedQuotas`)" },
+            400: { description: "삭제 대상 조건(`logIds`, `purchaseTokens`, `orderId`) 누락" },
+            401: { description: "관리자 인증 필요" },
+            404: { description: "삭제할 결제 내역을 찾을 수 없음 (`PURCHASE_LOG_NOT_FOUND`)" },
+          },
+        },
+      },
+      "/api/admin/iap/purchases/delete": {
+        post: {
+          tags: ["System"],
+          operationId: "adminDeletePurchaseHistoryPost",
+          summary: "[관리자] 결제(구매) 내역 삭제 (POST 별칭)",
+          description: "`DELETE /api/admin/iap/purchases`와 동일하게 동작하는 POST 별칭입니다. DELETE body 전송이 제한되는 클라이언트에서 사용합니다.",
+          security: [{ BearerAuth: [] }],
+          requestBody: {
+            required: true,
+            content: {
+              "application/json": {
+                schema: {
+                  type: "object",
+                  properties: {
+                    logIds: { type: "array", items: { type: "integer" } },
+                    logId: { type: "integer" },
+                    purchaseTokens: { type: "array", items: { type: "string" } },
+                    purchaseToken: { type: "string" },
+                    orderId: { type: "string" },
+                    userKey: { type: "string" },
+                    adjustQuota: { type: "boolean", default: false },
+                  },
+                },
+              },
+            },
+          },
+          responses: {
+            200: { description: "삭제 성공" },
+            400: { description: "삭제 대상 조건 누락" },
+            401: { description: "관리자 인증 필요" },
+            404: { description: "삭제할 결제 내역 없음" },
+          },
+        },
+      },
+      "/api/admin/iap/purchases/{logId}": {
+        delete: {
+          tags: ["System"],
+          operationId: "adminDeletePurchaseHistoryById",
+          summary: "[관리자] 결제(구매) 내역 단건 삭제",
+          description: "로그 ID(`logId`)로 특정 결제 내역을 삭제합니다. (`/api/admin/iap/purchases/unconsumed/{logId}` 별칭 지원). `adjustQuota=true`를 주면 지급 횟수도 함께 차감합니다.",
+          security: [{ BearerAuth: [] }],
+          parameters: [
+            { name: "logId", in: "path", required: true, schema: { type: "integer" } },
+            { name: "adjustQuota", in: "query", required: false, schema: { type: "boolean", default: false } },
+          ],
+          responses: {
+            200: { description: "삭제 성공 (`deletedCount: 1`)" },
+            401: { description: "관리자 인증 필요" },
+            404: { description: "해당 ID의 결제 내역을 찾을 수 없음" },
+          },
+        },
+      },
       "/api/admin/iap/purchases/unconsumed": {
         get: {
           tags: ["System"],
@@ -4230,6 +4366,7 @@ export function getOpenApiSpec(serverOrigin = "") {
             { name: "productType", in: "query", required: false, schema: { type: "string", enum: ["inapp", "subscription", "all"], default: "inapp" } },
             { name: "includeConsumed", in: "query", required: false, schema: { type: "boolean", default: false } },
             { name: "includeToken", in: "query", required: false, schema: { type: "boolean", default: false } },
+            { name: "refreshPlay", in: "query", required: false, schema: { type: "boolean", default: false } },
             { name: "limit", in: "query", required: false, schema: { type: "integer", default: 50, minimum: 1, maximum: 100 } },
           ],
           responses: {

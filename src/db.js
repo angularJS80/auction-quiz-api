@@ -11551,5 +11551,286 @@ export async function findGrantedPurchasesByTokensFromDb(db, tokens = []) {
   return map;
 }
 
+export async function listAdminPurchaseHistoryFromDb(
+  db,
+  {
+    userKey = null,
+    quotaKey = null,
+    productType = "all",
+    status = "all",
+    includePurchaseToken = false,
+    limit = 50,
+    offset = 0,
+  } = {}
+) {
+  await ensureQuestionsSchema(db);
+  const safeLimit = Math.min(100, Math.max(1, Math.floor(Number(limit) || 50)));
+  const safeOffset = Math.max(0, Math.floor(Number(offset) || 0));
+  const cleanUser = userKey ? String(userKey).trim() : null;
+  const cleanQuotaKey = quotaKey ? normalizeQuotaKey(quotaKey) : null;
+  const normalizedType = String(productType || "all").trim().toLowerCase();
+  const filterType =
+    normalizedType === "inapp" || normalizedType === "subscription" ? normalizedType : "all";
+  const normalizedStatus = String(status || "all").trim().toLowerCase();
+
+  const conditions = [
+    "action = 'grant'",
+    "(purchase_token IS NOT NULL OR verification_status != 'initial_default')",
+  ];
+  const binds = [];
+
+  if (cleanUser) {
+    binds.push(cleanUser);
+    conditions.push(`user_key = ?${binds.length}`);
+  }
+  if (cleanQuotaKey) {
+    binds.push(cleanQuotaKey);
+    conditions.push(`quota_key = ?${binds.length}`);
+  }
+  if (filterType !== "all") {
+    binds.push(filterType);
+    conditions.push(`product_type = ?${binds.length}`);
+  }
+
+  const scanLimit = normalizedStatus === "all" ? safeLimit + safeOffset + 1 : 500;
+  binds.push(scanLimit);
+
+  const sql = `SELECT * FROM user_usage_quota_logs
+    WHERE ${conditions.join(" AND ")}
+    ORDER BY id DESC
+    LIMIT ?${binds.length}`;
+
+  const res = await db.prepare(sql).bind(...binds).all();
+  const rawRows = res?.results || [];
+
+  let unconsumedCount = 0;
+  let consumedCount = 0;
+  let unacknowledgedCount = 0;
+  let unknownCount = 0;
+  let failedCount = 0;
+  const matched = [];
+
+  for (const row of rawRows) {
+    const formatted = formatPurchaseLogForUnconsumed(row, { includePurchaseToken });
+    if (!formatted) continue;
+    if (formatted.isConsumed) consumedCount += 1;
+    else {
+      unconsumedCount += 1;
+      if (formatted.consumptionStatus === "UNKNOWN") unknownCount += 1;
+    }
+    if (!formatted.isAcknowledged) unacknowledgedCount += 1;
+    if (formatted.needsRetry) failedCount += 1;
+
+    let include = true;
+    if (normalizedStatus === "unconsumed") include = !formatted.isConsumed;
+    else if (normalizedStatus === "consumed") include = formatted.isConsumed;
+    else if (normalizedStatus === "unacknowledged") include = !formatted.isAcknowledged;
+    else if (normalizedStatus === "failed") include = formatted.needsRetry;
+
+    if (include) {
+      matched.push({ row, item: formatted });
+    }
+  }
+
+  const sliced = matched.slice(safeOffset, safeOffset + safeLimit);
+  const hasMore = matched.length > safeOffset + safeLimit || (normalizedStatus !== "all" && rawRows.length >= scanLimit);
+
+  return {
+    purchases: sliced.map((entry) => entry.item),
+    rawRows: sliced.map((entry) => entry.row),
+    hasMore,
+    summary: {
+      totalCount: rawRows.length,
+      matchedCount: matched.length,
+      unconsumedCount,
+      consumedCount,
+      unacknowledgedCount,
+      unknownCount,
+      failedCount,
+      returnedCount: sliced.length,
+    },
+  };
+}
+
+export async function deletePurchaseHistoryLogsFromDb(
+  db,
+  {
+    logIds = [],
+    purchaseTokens = [],
+    orderId = null,
+    userKey = null,
+    adjustQuota = false,
+  } = {}
+) {
+  await ensureQuestionsSchema(db);
+
+  const cleanIds = Array.from(
+    new Set(
+      (Array.isArray(logIds) ? logIds : [])
+        .map((id) => Math.floor(Number(id)))
+        .filter((n) => Number.isFinite(n) && n > 0)
+    )
+  ).slice(0, 100);
+
+  const cleanTokens = Array.from(
+    new Set(
+      (Array.isArray(purchaseTokens) ? purchaseTokens : [])
+        .map((t) => String(t ?? "").trim())
+        .filter((t) => t.length > 0 && t.length <= 2048)
+    )
+  ).slice(0, 100);
+
+  const cleanOrderId = orderId ? String(orderId).trim() : null;
+  const cleanUserKey = userKey ? String(userKey).trim() : null;
+
+  if (cleanIds.length === 0 && cleanTokens.length === 0 && !cleanOrderId) {
+    const err = new Error("삭제할 구매 내역의 logId(logIds), purchaseToken(purchaseTokens), 또는 orderId 중 하나 이상이 필요합니다.");
+    err.status = 400;
+    err.code = "DELETE_TARGET_REQUIRED";
+    throw err;
+  }
+
+  const targetClauses = [];
+  const binds = [];
+
+  if (cleanIds.length > 0) {
+    const ph = cleanIds.map((id) => {
+      binds.push(id);
+      return `?${binds.length}`;
+    });
+    targetClauses.push(`id IN (${ph.join(", ")})`);
+  }
+  if (cleanTokens.length > 0) {
+    const ph = cleanTokens.map((tok) => {
+      binds.push(tok);
+      return `?${binds.length}`;
+    });
+    targetClauses.push(`purchase_token IN (${ph.join(", ")})`);
+  }
+  if (cleanOrderId) {
+    binds.push(cleanOrderId);
+    targetClauses.push(`order_id = ?${binds.length}`);
+  }
+
+  const whereParts = [
+    "action = 'grant'",
+    "(purchase_token IS NOT NULL OR verification_status != 'initial_default')",
+    `(${targetClauses.join(" OR ")})`,
+  ];
+
+  if (cleanUserKey) {
+    binds.push(cleanUserKey);
+    whereParts.push(`user_key = ?${binds.length}`);
+  }
+
+  const res = await db
+    .prepare(
+      `SELECT * FROM user_usage_quota_logs
+       WHERE ${whereParts.join(" AND ")}
+       ORDER BY id DESC`
+    )
+    .bind(...binds)
+    .all();
+  const rowsToDelete = res?.results || [];
+
+  if (rowsToDelete.length === 0) {
+    return {
+      deletedCount: 0,
+      deletedIds: [],
+      deletedPurchases: [],
+      quotaAdjusted: Boolean(adjustQuota),
+      adjustedQuotas: [],
+    };
+  }
+
+  const deleteIds = rowsToDelete.map((r) => Number(r.id));
+  const delPlaceholders = deleteIds.map((_, idx) => `?${idx + 1}`).join(", ");
+  await db
+    .prepare(`DELETE FROM user_usage_quota_logs WHERE id IN (${delPlaceholders})`)
+    .bind(...deleteIds)
+    .run();
+
+  const adjustedQuotas = [];
+  if (adjustQuota) {
+    const perUserQuota = new Map();
+    for (const row of rowsToDelete) {
+      const u = String(row.user_key || "").trim();
+      const qk = normalizeQuotaKey(row.quota_key) || "default";
+      if (!u) continue;
+      const mapKey = `${u}::${qk}`;
+      if (!perUserQuota.has(mapKey)) {
+        perUserQuota.set(mapKey, { userKey: u, quotaKey: qk, deductCount: 0, hadUnlimitedGrant: false });
+      }
+      const acc = perUserQuota.get(mapKey);
+      const delta = Math.max(0, Math.floor(Number(row.delta ?? 0)));
+      const meta = safeParseJsonObject(row.meta_json, {});
+      if (delta > 0) acc.deductCount += delta;
+      if (String(meta?.grantType || "").startsWith("unlimited")) {
+        acc.hadUnlimitedGrant = true;
+      }
+    }
+
+    for (const entry of perUserQuota.values()) {
+      const currentRow = await db
+        .prepare("SELECT * FROM user_usage_quotas WHERE user_key = ?1 AND quota_key = ?2 LIMIT 1")
+        .bind(entry.userKey, entry.quotaKey)
+        .first();
+      if (!currentRow) continue;
+
+      let nextIsUnlimited = Number(currentRow.is_unlimited ?? 0);
+      let nextExpiresAt = currentRow.unlimited_expires_at || null;
+      if (entry.hadUnlimitedGrant) {
+        const remainingUnlimited = await db
+          .prepare(
+            `SELECT id, meta_json FROM user_usage_quota_logs
+             WHERE user_key = ?1 AND quota_key = ?2 AND action = 'grant'`
+          )
+          .bind(entry.userKey, entry.quotaKey)
+          .all();
+        const stillUnlimited = (remainingUnlimited?.results || []).some((r) => {
+          const m = safeParseJsonObject(r?.meta_json, {});
+          return String(m?.grantType || "").startsWith("unlimited");
+        });
+        if (!stillUnlimited) {
+          nextIsUnlimited = 0;
+          nextExpiresAt = null;
+        }
+      }
+
+      await db
+        .prepare(
+          `UPDATE user_usage_quotas
+           SET remaining_count = MAX(0, remaining_count - ?3),
+               total_granted_count = MAX(0, total_granted_count - ?3),
+               is_unlimited = ?4,
+               unlimited_expires_at = ?5,
+               updated_at = datetime('now')
+           WHERE user_key = ?1 AND quota_key = ?2`
+        )
+        .bind(entry.userKey, entry.quotaKey, entry.deductCount, nextIsUnlimited, nextExpiresAt)
+        .run();
+
+      const updatedRow = await db
+        .prepare("SELECT * FROM user_usage_quotas WHERE user_key = ?1 AND quota_key = ?2 LIMIT 1")
+        .bind(entry.userKey, entry.quotaKey)
+        .first();
+      if (updatedRow) {
+        adjustedQuotas.push(formatUserUsageQuotaRow(updatedRow));
+      }
+    }
+  }
+
+  return {
+    deletedCount: rowsToDelete.length,
+    deletedIds: deleteIds,
+    deletedPurchases: rowsToDelete.map((row) =>
+      formatPurchaseLogForUnconsumed(row, { includePurchaseToken: false })
+    ),
+    quotaAdjusted: Boolean(adjustQuota),
+    adjustedQuotas,
+  };
+}
+
+
 
 
