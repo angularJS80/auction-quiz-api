@@ -4536,6 +4536,38 @@ export function getOpenApiSpec(serverOrigin = "") {
           },
         },
       },
+      "/api/iap/purchases/sync": {
+        post: {
+          tags: ["System"],
+          operationId: "syncGooglePlayPurchaseToken",
+          summary: "Google Play purchaseToken 기반 단일 구매 원장 동기화 및 멱등 지급 API",
+          description:
+            "프론트엔드/앱 캐시에서 읽은 미전송 `purchaseToken`을 입력받아 Google Play Developer API로 실제 상태를 실시간 조회하고, `iap_purchases` 단일 구매 원장 테이블에 upsert/동기화합니다. 이미 처리된 토큰은 중복 지급 없이 상태만 갱신(멱등)하며, 취소/환불 상태인 경우 지급 대기나 재지급 없이 종료 상태(`canceled`)로 확정합니다. (`/api/iap/purchase/sync`, `/api/payments/sync` 별칭 지원)",
+          security: [{ BearerAuth: [] }],
+          requestBody: {
+            required: true,
+            content: {
+              "application/json": {
+                schema: {
+                  type: "object",
+                  required: ["purchaseToken"],
+                  properties: {
+                    purchaseToken: { type: "string" },
+                    sku: { type: "string" },
+                    productType: { type: "string", enum: ["auto", "inapp", "subscription"], default: "auto" },
+                    source: { type: "string", default: "client_sync" },
+                  },
+                },
+              },
+            },
+          },
+          responses: {
+            200: { description: "구매 토큰 동기화 성공 및 지급 결과 반환" },
+            400: { description: "토큰 누락 또는 검증 실패" },
+            401: { description: "로그인 필요" },
+          },
+        },
+      },
       "/api/iap/verify": {
         post: {
           tags: ["System"],

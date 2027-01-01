@@ -159,9 +159,11 @@ import {
   consumeUserUsageQuotaInDb,
   deleteIapProductRuleFromDb,
   deletePendingIapPurchaseByTokenInDb,
+  deleteIapPurchaseByTokenInDb,
   deletePurchaseHistoryLogsFromDb,
   findGrantedPurchasesByTokensFromDb,
   getPendingIapPurchasesByIdsFromDb,
+  getIapPurchaseByTokenInDb,
   getUserUsageQuotaFromDb,
   grantUserUsageQuotaInDb,
   listAdminPurchaseHistoryFromDb,
@@ -178,6 +180,7 @@ import {
   updatePurchaseLogMetaInDb,
   upsertIapProductRuleInDb,
   upsertPendingIapPurchaseInDb,
+  upsertIapPurchaseInDb,
 } from "./db.js";
 
 const CORS_HEADERS = {
@@ -4808,6 +4811,307 @@ export default {
             ...(err && typeof err === "object" && err.code ? { code: err.code } : {}),
             error: status !== 500 ? err.message : "결제 이용 횟수 지급 처리 중 오류가 발생했습니다.",
             ...(status === 500 ? { detail: err instanceof Error ? err.message : String(err) } : {}),
+          },
+          status
+        );
+      }
+    }
+
+    if (
+      (url.pathname === "/api/iap/purchases/sync" ||
+        url.pathname === "/api/iap/purchase/sync" ||
+        url.pathname === "/api/payments/sync") &&
+      request.method === "POST"
+    ) {
+      try {
+        const auth = await resolveRequestAuth(request, env);
+        if (!auth.authenticated || !auth.sub) {
+          return jsonResponse(
+            {
+              ok: false,
+              error: "구매 토큰 동기화에는 로그인이 필요합니다. Authorization: Bearer <Supabase JWT> 헤더를 전달해 주세요.",
+            },
+            401
+          );
+        }
+
+        const body = await request.json().catch(() => null);
+        if (!body || typeof body !== "object" || Array.isArray(body)) {
+          return jsonResponse({ ok: false, error: "JSON 객체 형식의 요청 본문이 필요합니다." }, 400);
+        }
+
+        const purchaseToken = String(body.purchaseToken ?? body.purchase_token ?? "").trim();
+        if (!purchaseToken) {
+          return jsonResponse(
+            {
+              ok: false,
+              code: "PURCHASE_TOKEN_REQUIRED",
+              error: "동기화할 purchaseToken이 필요합니다.",
+            },
+            400
+          );
+        }
+
+        const userKey = auth.sub;
+        const requestedSku = String(body.sku ?? body.productId ?? body.product_id ?? "").trim() || null;
+        const rawType = String(body.productType ?? body.product_type ?? "").trim().toLowerCase();
+        const source = String(body.source ?? "client_sync").trim();
+
+        if (!env.DB) {
+          return jsonResponse({ ok: false, error: "D1 데이터베이스가 연결되어 있지 않습니다." }, 500);
+        }
+
+        await ensureQuestionsSchema(env.DB);
+
+        // 1. Verify with Google Play Developer API
+        let verifyResult = null;
+        try {
+          verifyResult = await verifyGooglePlayPurchase(env, {
+            sku: requestedSku,
+            productType: rawType || "auto",
+            purchaseToken,
+            requireCompleted: false,
+          });
+        } catch (verifyErr) {
+          const errCode = verifyErr?.code || "GOOGLE_PURCHASE_VERIFY_FAILED";
+          const isCanceled = verifyErr?.isCanceled || errCode === "PURCHASE_CANCELED";
+          const isPending = verifyErr?.isPending || errCode === "PURCHASE_PENDING";
+
+          const terminalStatus = isCanceled ? "canceled" : isPending ? "pending_payment" : "grant_failed";
+          const purchaseState = isCanceled ? "CANCELED" : isPending ? "PENDING" : "FAILED";
+
+          await upsertIapPurchaseInDb(env.DB, {
+            userKey,
+            purchaseToken,
+            sku: requestedSku,
+            productType: rawType || "inapp",
+            purchaseState,
+            isCompleted: false,
+            status: terminalStatus,
+            source,
+            lastErrorCode: errCode,
+            lastError: verifyErr?.message || String(verifyErr),
+          });
+
+          return jsonResponse(
+            {
+              ok: false,
+              code: errCode,
+              error: verifyErr?.message || "Google Play 결제 검증에 실패했습니다.",
+              isCanceled,
+              isPending,
+              purchaseState,
+            },
+            verifyErr?.status && verifyErr.status !== 502 ? verifyErr.status : 400
+          );
+        }
+
+        const sku = verifyResult.sku || requestedSku;
+        const productType = verifyResult.productType || rawType || "inapp";
+        const orderId = verifyResult.orderId || null;
+        const purchaseOptionId = verifyResult.purchaseOptionId || null;
+        const basePlanId = verifyResult.basePlanId || null;
+        const offerId = verifyResult.offerId || null;
+        const quantity = verifyResult.quantity || 1;
+        const purchaseState = verifyResult.purchaseState || "PURCHASED";
+        const consumptionState = verifyResult.consumptionState || null;
+        const acknowledgementState = verifyResult.acknowledgementState || null;
+        const isCompleted = Boolean(verifyResult.isCompleted);
+        const isCanceled = verifyResult.isCanceled || purchaseState === "CANCELED" || purchaseState === "REFUNDED";
+
+        if (isCanceled) {
+          await upsertIapPurchaseInDb(env.DB, {
+            userKey,
+            purchaseToken,
+            sku,
+            productType,
+            orderId,
+            purchaseOptionId,
+            basePlanId,
+            offerId,
+            quantity,
+            purchaseState: "CANCELED",
+            consumptionState,
+            acknowledgementState,
+            isCompleted: false,
+            status: "canceled",
+            source,
+            lastError: "Purchase was canceled or refunded by Google Play.",
+          });
+
+          return jsonResponse({
+            ok: true,
+            status: "canceled",
+            message: "취소되었거나 환불된 결제 토큰입니다. 지급 대상에서 제외되었습니다.",
+            purchaseToken: maskPurchaseToken(purchaseToken),
+            sku,
+            productType,
+            purchaseState: "CANCELED",
+          });
+        }
+
+        if (verifyResult.isPending) {
+          await upsertIapPurchaseInDb(env.DB, {
+            userKey,
+            purchaseToken,
+            sku,
+            productType,
+            orderId,
+            purchaseOptionId,
+            basePlanId,
+            offerId,
+            quantity,
+            purchaseState: "PENDING",
+            consumptionState,
+            acknowledgementState,
+            isCompleted: false,
+            status: "pending_payment",
+            source,
+          });
+
+          return jsonResponse({
+            ok: true,
+            status: "pending_payment",
+            message: "결제 승인 대기 중입니다. 완료되면 자동 반영됩니다.",
+            purchaseToken: maskPurchaseToken(purchaseToken),
+            sku,
+            productType,
+            purchaseState: "PENDING",
+          });
+        }
+
+        const existingPurchase = await getIapPurchaseByTokenInDb(env.DB, purchaseToken);
+        const alreadyGranted = existingPurchase && existingPurchase.status === "completed";
+
+        let grantResult = null;
+        let usageLimit = null;
+
+        if (!alreadyGranted && isCompleted) {
+          const rule = await resolveEffectiveIapProductRuleFromDb(env.DB, sku, productType, purchaseOptionId || basePlanId);
+          usageLimit = buildPublicUsageLimitFromRule(rule);
+
+          if (rule && rule.isActive !== false) {
+            const grantType = String(rule.grantType || "count");
+            const grantCount = Math.max(0, Number(rule.grantCount ?? 0));
+            const unlimitedDays = Math.max(0, Number(rule.unlimitedDays ?? 0));
+            const quotaKey = normalizeQuotaKey(rule.quotaKey || "default");
+
+            if (grantType === "count" && grantCount > 0) {
+              grantResult = await grantUserUsageQuotaInDb(env.DB, userKey, quotaKey, grantCount, {
+                sku,
+                productType,
+                purchaseToken,
+                orderId,
+                idempotencyKey: `sync_${purchaseToken}`,
+                verificationStatus: verifyResult.apiSource || "verified",
+                reason: "google_play_purchase_sync",
+                meta: {
+                  ruleSource: rule.ruleSource || "db_rule",
+                  matchedKey: rule.matchedKey || sku,
+                  matchedBy: rule.matchedBy || "productId",
+                  grantType,
+                  grantCount,
+                },
+              });
+            } else if (grantType === "unlimited_days" && unlimitedDays > 0) {
+              const expiresAt = new Date(Date.now() + unlimitedDays * 24 * 60 * 60 * 1000).toISOString();
+              await grantUserUsageQuotaInDb(env.DB, userKey, quotaKey, 0, {
+                sku,
+                productType,
+                purchaseToken,
+                orderId,
+                idempotencyKey: `sync_${purchaseToken}`,
+                verificationStatus: verifyResult.apiSource || "verified",
+                reason: "google_play_purchase_sync_unlimited_days",
+                isUnlimited: true,
+                unlimitedExpiresAt: expiresAt,
+                meta: {
+                  ruleSource: rule.ruleSource || "db_rule",
+                  matchedKey: rule.matchedKey || sku,
+                  matchedBy: rule.matchedBy || "productId",
+                  grantType,
+                  unlimitedDays,
+                },
+              });
+            } else if (grantType === "unlimited_forever") {
+              await grantUserUsageQuotaInDb(env.DB, userKey, quotaKey, 0, {
+                sku,
+                productType,
+                purchaseToken,
+                orderId,
+                idempotencyKey: `sync_${purchaseToken}`,
+                verificationStatus: verifyResult.apiSource || "verified",
+                reason: "google_play_purchase_sync_unlimited_forever",
+                isUnlimited: true,
+                meta: {
+                  ruleSource: rule.ruleSource || "db_rule",
+                  matchedKey: rule.matchedKey || sku,
+                  matchedBy: rule.matchedBy || "productId",
+                  grantType,
+                },
+              });
+            }
+          }
+        }
+
+        const savedPurchase = await upsertIapPurchaseInDb(env.DB, {
+          userKey,
+          purchaseToken,
+          sku,
+          productType,
+          orderId,
+          purchaseOptionId,
+          basePlanId,
+          offerId,
+          quantity,
+          purchaseState,
+          consumptionState,
+          acknowledgementState,
+          isCompleted,
+          status: "completed",
+          source,
+          meta: {
+            apiSource: verifyResult.apiSource,
+            regionCode: verifyResult.regionCode,
+            testPurchase: verifyResult.testPurchase,
+            syncedAt: new Date().toISOString(),
+          },
+        });
+
+        await deletePendingIapPurchaseByTokenInDb(env.DB, purchaseToken).catch(() => null);
+
+        const currentQuota = await getUserUsageQuotaFromDb(env.DB, userKey, "default");
+
+        return jsonResponse({
+          ok: true,
+          status: "synchronized",
+          alreadyGranted,
+          purchaseToken: maskPurchaseToken(purchaseToken),
+          purchase: {
+            sku,
+            productType,
+            orderId,
+            purchaseOptionId,
+            basePlanId,
+            offerId,
+            quantity,
+            purchaseState,
+            consumptionState,
+            acknowledgementState,
+            isCompleted,
+            syncedAt: savedPurchase?.updated_at || new Date().toISOString(),
+          },
+          usageLimit,
+          grantResult,
+          quota: currentQuota,
+        });
+      } catch (err) {
+        const status = Number(err?.status) && Number.isInteger(err.status) ? err.status : 500;
+        return jsonResponse(
+          {
+            ok: false,
+            code: err?.code || "PURCHASE_SYNC_FAILED",
+            error: err instanceof Error ? err.message : String(err),
           },
           status
         );
