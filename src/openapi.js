@@ -4,9 +4,18 @@
  * so both `/openapi.json` and `/docs` stay in sync for frontend developers.
  */
 
-export const API_VERSION = "1.88.0";
+export const API_VERSION = "1.89.0";
 
 export const API_CHANGELOG = [
+  {
+    version: "1.89.0",
+    date: "2027-01-01",
+    summary: "스토어 캐시 동기화 및 일반 결제 검증의 `iap_purchases` 단일 원장 통합 및 관리자 조회 데이터 소스 일치화",
+    changes: [
+      "POST /api/iap/verify, POST /api/iap/purchases/unconsumed, POST /api/iap/purchases/sync, POST /api/iap/quota/grant: 스토어 캐시 동기화(`reason: 'query' | 'item_already_owned' | 'resume_sync'`)를 포함해 모든 검증·지급·미소비 조회 건을 `purchase_token` (또는 `order_id` fallback) 기준으로 메인 원장 `iap_purchases`에 즉시 Upsert 저장",
+      "GET /api/admin/iap/purchases 및 GET /api/admin/iap/purchases/unconsumed: 사용자 조회(`GET /api/iap/purchases`)와 동일하게 `iap_purchases` 메인 원장을 기본 데이터 소스로 조회(`pending_payment`, `completed`, `canceled` 상태 필터 및 기존 지급 로그 자동 백필 지원)",
+    ],
+  },
   {
     version: "1.88.0",
     date: "2026-12-31",
@@ -4253,9 +4262,9 @@ export function getOpenApiSpec(serverOrigin = "") {
         post: {
           tags: ["System"],
           operationId: "checkUnconsumedPurchaseTokens",
-          summary: "purchaseToken 목록 기반 Google Play 미소비 결제 일괄 조회",
+          summary: "purchaseToken 목록 기반 Google Play 미소비 결제 일괄 조회 및 원장 동기화",
           description:
-            "앱에서 `queryPurchasesAsync()` 등으로 획득한 `purchaseTokens` 또는 `purchases` 목록(최대 20건)을 전달받아 Google Play API로 실시간 검증하고, 소비 여부(`isConsumed`, `consumptionStatus`), DB 지급 여부(`alreadyGranted`, `grantedToCurrentUser`, `needsGrant`), 적용 규칙(`usageLimit`)을 반환합니다. (`/api/payments/unconsumed`, `/api/usage/unconsumed` 별칭 지원)",
+            "앱에서 `queryPurchasesAsync()` 등으로 획득한 `purchaseTokens` 또는 `purchases` 목록(최대 20건)을 전달받아 Google Play API로 실시간 검증하고, 스토어 캐시 동기화(`reason: 'query' | 'item_already_owned' | 'resume_sync'`) 여부를 포함한 모든 검증 결과를 `purchaseToken`/`orderId` 기준으로 메인 구매 원장(`iap_purchases`)에 Upsert 저장한 뒤 소비 여부(`isConsumed`, `consumptionStatus`), DB 지급 여부(`alreadyGranted`, `grantedToCurrentUser`, `needsGrant`), 적용 규칙(`usageLimit`)을 반환합니다. (`/api/payments/unconsumed`, `/api/usage/unconsumed` 별칭 지원)",
           security: [{ BearerAuth: [] }],
           requestBody: {
             required: true,
@@ -4274,11 +4283,16 @@ export function getOpenApiSpec(serverOrigin = "") {
                         properties: {
                           purchaseToken: { type: "string" },
                           sku: { type: "string" },
+                          orderId: { type: "string" },
                           productType: { type: "string", enum: ["inapp", "subscription", "auto"] },
+                          reason: { type: "string", enum: ["query", "item_already_owned", "resume_sync"] },
+                          source: { type: "string" },
                         },
                       },
                     },
                     productType: { type: "string", enum: ["inapp", "subscription", "auto"], default: "inapp" },
+                    reason: { type: "string", enum: ["query", "item_already_owned", "resume_sync"], description: "스토어 캐시 동기화 사유" },
+                    source: { type: "string", description: "저장 출처 식별자(미지정 시 reason 기반 자동 생성)" },
                     includeConsumed: { type: "boolean", default: false },
                     includeRule: { type: "boolean", default: true },
                   },
@@ -4297,15 +4311,15 @@ export function getOpenApiSpec(serverOrigin = "") {
         get: {
           tags: ["System"],
           operationId: "adminListPurchaseHistory",
-          summary: "[관리자] 전체 결제(구매) 내역 조회 (미지급 건 포함)",
+          summary: "[관리자] 전체 결제(구매) 내역 조회 (메인 원장 통합 조회)",
           description:
-            "전체 또는 특정 사용자(`userKey`)의 인앱 결제/구독 지급 내역(`user_usage_quota_logs`)과 `POST /api/iap/purchases/unconsumed` 또는 지급 실패에서 감지된 DB 미지급 결제 건(`recordType: 'pending_grant'`, `alreadyGranted: false`, 음수 `id`)을 함께 조회합니다. 상태 필터(`all | unconsumed | consumed | unacknowledged | failed | pending_grant`)와 `refreshPlay=true`를 지원합니다.",
+            "전체 또는 특정 사용자(`userKey`)의 메인 구매 원장(`iap_purchases`) 전체를 기준으로 지급 로그(`user_usage_quota_logs`)를 결합하여 일관되게 조회합니다. 스토어 캐시 동기화(`query`, `item_already_owned`, `resume_sync`), 일반 결제 검증, 지급 대기(`pending_grant`), 승인 대기(`pending_payment`), 지급 완료(`completed`), 취소(`canceled`) 건을 모두 포함하며 `refreshPlay=true`를 지원합니다.",
           security: [{ BearerAuth: [] }],
           parameters: [
             { name: "userKey", in: "query", required: false, schema: { type: "string" } },
             { name: "quotaKey", in: "query", required: false, schema: { type: "string" } },
             { name: "productType", in: "query", required: false, schema: { type: "string", enum: ["inapp", "subscription", "all"], default: "all" } },
-            { name: "status", in: "query", required: false, schema: { type: "string", enum: ["all", "unconsumed", "consumed", "unacknowledged", "failed", "pending_grant"], default: "all" } },
+            { name: "status", in: "query", required: false, schema: { type: "string", enum: ["all", "unconsumed", "consumed", "unacknowledged", "failed", "pending_grant", "pending_payment", "completed", "canceled"], default: "all" } },
             { name: "includePendingGrant", in: "query", required: false, schema: { type: "boolean", default: true } },
             { name: "includeToken", in: "query", required: false, schema: { type: "boolean", default: false } },
             { name: "refreshPlay", in: "query", required: false, schema: { type: "boolean", default: false } },
@@ -4589,7 +4603,9 @@ export function getOpenApiSpec(serverOrigin = "") {
                   properties: {
                     purchaseToken: { type: "string" },
                     sku: { type: "string" },
+                    orderId: { type: "string" },
                     productType: { type: "string", enum: ["auto", "inapp", "subscription"], default: "auto" },
+                    reason: { type: "string", enum: ["query", "item_already_owned", "resume_sync"] },
                     source: { type: "string", default: "client_sync" },
                   },
                 },
@@ -4600,6 +4616,7 @@ export function getOpenApiSpec(serverOrigin = "") {
             200: { description: "구매 토큰 동기화 성공 및 지급 결과 반환" },
             400: { description: "토큰 누락 또는 검증 실패" },
             401: { description: "로그인 필요" },
+            409: { description: "다른 계정으로 이미 반영된 결제 토큰" },
           },
         },
       },
@@ -4607,9 +4624,9 @@ export function getOpenApiSpec(serverOrigin = "") {
         post: {
           tags: ["System"],
           operationId: "verifyGooglePlayPurchaseToken",
-          summary: "Google Play purchaseToken 서버 검증 및 실제 결제 옵션(basePlanId, offerId, purchaseOptionId) 조회",
+          summary: "Google Play purchaseToken 서버 검증, 원장 Upsert 동기화 및 실제 결제 옵션 조회",
           description:
-            "프론트엔드/앱에서 받은 `purchaseToken`만으로(또는 `sku`/`productType` 함께) Google Play Developer API(`purchases.productsv2.get`, `purchases.subscriptionsv2.get`, legacy `purchases.products.get`)를 조회하여 실제 결제된 `purchaseOptionId`, `basePlanId`, `offerId`, `offerTags`, `quantity`, `orderId`, `expiryTime`, 캐시된 `selectedOption`, 적용 규칙(`usageLimit`)을 반환합니다. (`/api/iap/purchase/verify`, `/api/payments/verify`, `/api/usage/verify` 별칭 지원)",
+            "프론트엔드/앱에서 받은 `purchaseToken`으로 Google Play Developer API(`purchases.productsv2.get`, `purchases.subscriptionsv2.get`, legacy `purchases.products.get`)를 조회하고, 스토어 캐시 동기화(`reason: 'query' | 'item_already_owned' | 'resume_sync'`) 여부를 포함해 결과를 `iap_purchases` 메인 원장에 Upsert 저장한 뒤 선택 옵션 및 적용 규칙(`usageLimit`)을 반환합니다. (`/api/iap/purchase/verify`, `/api/payments/verify`, `/api/usage/verify` 별칭 지원)",
           security: [{ BearerAuth: [] }],
           requestBody: {
             required: true,
@@ -4622,7 +4639,10 @@ export function getOpenApiSpec(serverOrigin = "") {
                     purchaseToken: { type: "string" },
                     sku: { type: "string", description: "선택(미전달 시 Play Store 응답에서 자동 확인)" },
                     productId: { type: "string", description: "sku 별칭" },
+                    orderId: { type: "string", description: "보조 주문 ID(order_id 매칭 fallback 지원)" },
                     productType: { type: "string", enum: ["auto", "inapp", "subscription"], default: "auto" },
+                    reason: { type: "string", enum: ["query", "item_already_owned", "resume_sync"] },
+                    source: { type: "string" },
                     strict: { type: "boolean", default: true, description: "false면 미완료/만료 상태도 402 대신 조회 결과 반환" },
                   },
                 },
@@ -4630,7 +4650,7 @@ export function getOpenApiSpec(serverOrigin = "") {
             },
           },
           responses: {
-            200: { description: "결제 정보 및 선택 옵션 조회 성공" },
+            200: { description: "결제 정보 및 선택 옵션 조회/동기화 성공" },
             400: { description: "토큰 누락 또는 Google Play 검증/SKU 불일치" },
             401: { description: "로그인 필요" },
             402: { description: "결제/구독이 완료/활성 상태가 아님" },
@@ -4643,7 +4663,7 @@ export function getOpenApiSpec(serverOrigin = "") {
           operationId: "grantUserUsageQuota",
           summary: "결제 완료 후 상품·옵션 규칙에 따른 이용 횟수 지급",
           description:
-            "Google Play 결제 토큰을 서버에서 검증(`productsv2` / `subscriptionsv2` / legacy `products`)한 뒤, 구매 상품에 옵션(`purchaseOptionId` 또는 `basePlanId`)이 있는 경우 옵션 ID(`상품ID:옵션ID` → `옵션ID` → 옵션 `-숫자`)로 규칙을 우선 찾고, 옵션이 없는 경우 상품 ID(`sku`)로 규칙을 찾아 이용 횟수 또는 무제한 권한을 지급합니다. 지급 완료 직후 자동으로 Google Play 소비(`inapp` → `:consume`) 또는 확정(`subscription` → `:acknowledge`)을 호출하며, 일시적 실패 시에도 `purchaseToken`과 `playFinalizeStatus: 'failed'`를 DB에 남겨 관리자/사용자가 재시도할 수 있습니다. (`autoFinalize: false`로 자동 호출 비활성화 가능, 별칭 `/api/payments/complete`, `/api/usage/grant`)",
+            "Google Play 결제 토큰을 서버에서 검증(`productsv2` / `subscriptionsv2` / legacy `products`)한 뒤, 구매 상품에 옵션(`purchaseOptionId` 또는 `basePlanId`)이 있는 경우 옵션 ID(`상품ID:옵션ID` → `옵션ID` → 옵션 `-숫자`)로 규칙을 우선 찾고, 옵션이 없는 경우 상품 ID(`sku`)로 규칙을 찾아 이용 횟수 또는 무제한 권한을 지급하며 `iap_purchases` 메인 원장에도 동일하게 Upsert 저장합니다. 지급 완료 직후 자동으로 Google Play 소비(`inapp` → `:consume`) 또는 확정(`subscription` → `:acknowledge`)을 호출하며, 일시적 실패 시에도 `purchaseToken`과 `playFinalizeStatus: 'failed'`를 DB에 남겨 관리자/사용자가 재시도할 수 있습니다. (`autoFinalize: false`로 자동 호출 비활성화 가능, 별칭 `/api/payments/complete`, `/api/usage/grant`)",
           security: [{ BearerAuth: [] }],
           requestBody: {
             required: true,
@@ -4658,6 +4678,8 @@ export function getOpenApiSpec(serverOrigin = "") {
                     productType: { type: "string", enum: ["inapp", "subscription", "auto"], default: "inapp" },
                     purchaseToken: { type: "string" },
                     orderId: { type: "string" },
+                    reason: { type: "string", enum: ["query", "item_already_owned", "resume_sync"] },
+                    source: { type: "string" },
                     idempotencyKey: { type: "string" },
                   },
                 },
