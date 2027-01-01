@@ -10923,7 +10923,6 @@ export async function grantUserUsageQuotaInDb(
         quotaKey: cleanKey,
         skipInitialGrant: true,
       });
-      await deletePendingIapPurchaseByTokenInDb(db, cleanToken).catch(() => null);
       return {
         alreadyProcessed: true,
         quota: quotas[0],
@@ -11088,10 +11087,6 @@ export async function grantUserUsageQuotaInDb(
   const finalLog = insertedLogId
     ? await db.prepare("SELECT * FROM user_usage_quota_logs WHERE id = ?1 LIMIT 1").bind(insertedLogId).first()
     : null;
-
-  if (cleanToken) {
-    await deletePendingIapPurchaseByTokenInDb(db, cleanToken).catch(() => null);
-  }
 
   return {
     alreadyProcessed: false,
@@ -11584,6 +11579,17 @@ export async function upsertIapPurchaseInDb(
     playCheckedAt: new Date().toISOString(),
   };
 
+  const requestedStatus = status ? String(status) : "completed";
+  let effectiveStatus = requestedStatus;
+  if (existing) {
+    const prevStatus = String(existing.status || "");
+    if (prevStatus === "canceled" && (requestedStatus === "pending_grant" || requestedStatus === "pending_payment")) {
+      effectiveStatus = "canceled";
+    } else if (prevStatus === "completed" && (requestedStatus === "pending_grant" || requestedStatus === "pending_payment")) {
+      effectiveStatus = "completed";
+    }
+  }
+
   await db
     .prepare(
       `INSERT INTO iap_purchases (
@@ -11634,7 +11640,7 @@ export async function upsertIapPurchaseInDb(
       consumptionState !== null && consumptionState !== undefined ? String(consumptionState) : null,
       acknowledgementState !== null && acknowledgementState !== undefined ? String(acknowledgementState) : null,
       isCompleted ? 1 : 0,
-      status ? String(status) : "completed",
+      effectiveStatus,
       source ? String(source) : "client_purchase",
       lastErrorCode ? String(lastErrorCode).slice(0, 120) : null,
       lastError ? String(lastError).slice(0, 500) : null,
@@ -11749,6 +11755,7 @@ export async function updatePendingIapPurchaseInDb(db, pendingId, patch = {}) {
            last_error_code = ?8,
            last_error = ?9,
            meta_json = ?10,
+           status = COALESCE(?11, status),
            updated_at = datetime('now')
        WHERE id = ?1`
     )
@@ -11770,7 +11777,8 @@ export async function updatePendingIapPurchaseInDb(db, pendingId, patch = {}) {
       patch.isCompleted !== undefined ? (patch.isCompleted ? 1 : 0) : null,
       patch.lastErrorCode !== undefined ? patch.lastErrorCode : existing.last_error_code,
       patch.lastError !== undefined ? patch.lastError : existing.last_error,
-      JSON.stringify(nextMeta)
+      JSON.stringify(nextMeta),
+      patch.status !== undefined ? patch.status : null
     )
     .run();
 
@@ -12202,7 +12210,7 @@ export async function deletePurchaseHistoryLogsFromDb(
     let pRes;
     let lRes;
     if (cleanUserKey) {
-      pRes = await db.prepare("DELETE FROM iap_pending_purchases WHERE user_key = ?1").bind(cleanUserKey).run();
+      pRes = await db.prepare("DELETE FROM iap_purchases WHERE user_key = ?1").bind(cleanUserKey).run();
       lRes = await db
         .prepare(
           clearAllLogs
@@ -12212,7 +12220,7 @@ export async function deletePurchaseHistoryLogsFromDb(
         .bind(cleanUserKey)
         .run();
     } else {
-      pRes = await db.prepare("DELETE FROM iap_pending_purchases").run();
+      pRes = await db.prepare("DELETE FROM iap_purchases").run();
       lRes = await db
         .prepare(
           clearAllLogs
@@ -12355,7 +12363,7 @@ export async function deletePurchaseHistoryLogsFromDb(
       pWhere.push(`user_key = ?${pBinds.length}`);
     }
     const pRes = await db
-      .prepare(`SELECT * FROM iap_pending_purchases WHERE ${pWhere.join(" AND ")} ORDER BY id DESC`)
+      .prepare(`SELECT * FROM iap_purchases WHERE ${pWhere.join(" AND ")} ORDER BY id DESC`)
       .bind(...pBinds)
       .all();
     pendingRowsToDelete = pRes?.results || [];
@@ -12384,7 +12392,7 @@ export async function deletePurchaseHistoryLogsFromDb(
   if (deletePendingIds.length > 0) {
     const pDelPlaceholders = deletePendingIds.map((_, idx) => `?${idx + 1}`).join(", ");
     await db
-      .prepare(`DELETE FROM iap_pending_purchases WHERE id IN (${pDelPlaceholders})`)
+      .prepare(`DELETE FROM iap_purchases WHERE id IN (${pDelPlaceholders})`)
       .bind(...deletePendingIds)
       .run();
   }

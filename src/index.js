@@ -4385,16 +4385,34 @@ export default {
               purchaseTokenMasked: maskPurchaseToken(purchaseToken),
               message: pendingMsg,
               userMessage: pendingMsg,
-              pendingId: pendingRecord?.pendingId ?? null,
+              pendingId: pendingRecord?.id ?? pendingRecord?.pendingId ?? null,
             },
             200
           );
         }
 
-        // Handle CANCELED / REFUNDED purchases: clean up any pending record and reject cleanly
+        // Handle CANCELED / REFUNDED purchases: mark terminal canceled state in iap_purchases and reject cleanly
         if (verifiedPurchase && isPurchaseCanceled(verifiedPurchase.purchaseState)) {
           if (purchaseToken) {
-            await deletePendingIapPurchaseByTokenInDb(env.DB, purchaseToken).catch(() => null);
+            await upsertIapPurchaseInDb(env.DB, {
+              userKey: auth.sub,
+              purchaseToken,
+              sku,
+              productType,
+              orderId: verifiedOrderId,
+              purchaseOptionId: verifiedPurchase.purchaseOptionId || null,
+              basePlanId: verifiedPurchase.basePlanId || null,
+              offerId: resolvedOfferId,
+              quantity: verifiedPurchase.quantity || 1,
+              purchaseState: "CANCELED",
+              consumptionState: verifiedPurchase.consumptionState ?? null,
+              acknowledgementState: verifiedPurchase.acknowledgementState ?? null,
+              isCompleted: false,
+              status: "canceled",
+              source: "quota_grant_canceled",
+              lastErrorCode: "PURCHASE_CANCELED",
+              lastError: "취소 또는 환불된 결제 건입니다.",
+            }).catch(() => null);
           }
           return jsonResponse(
             {
@@ -5011,76 +5029,50 @@ export default {
         }
 
         const existingPurchase = await getIapPurchaseByTokenInDb(env.DB, purchaseToken);
-        const alreadyGranted = existingPurchase && existingPurchase.status === "completed";
+        const existingGrantMap = await findGrantedPurchasesByTokensFromDb(env.DB, [purchaseToken]);
+        const existingGrantLog = existingGrantMap.get(purchaseToken) || null;
+        const alreadyGranted = Boolean(existingGrantLog) || (existingPurchase && existingPurchase.status === "completed");
 
         let grantResult = null;
         let usageLimit = null;
 
         if (!alreadyGranted && isCompleted) {
-          const rule = await resolveEffectiveIapProductRuleFromDb(env.DB, sku, productType, purchaseOptionId || basePlanId);
+          const rule = await resolveEffectiveIapProductRuleFromDb(env.DB, sku, {
+            optionId: purchaseOptionId || basePlanId || null,
+            offerId,
+            productType,
+          });
           usageLimit = buildPublicUsageLimitFromRule(rule);
 
-          if (rule && rule.isActive !== false) {
+          if (rule && !rule.blockedByInactiveRule && rule.isActive !== false) {
             const grantType = String(rule.grantType || "count");
             const grantCount = Math.max(0, Number(rule.grantCount ?? 0));
             const unlimitedDays = Math.max(0, Number(rule.unlimitedDays ?? 0));
             const quotaKey = normalizeQuotaKey(rule.quotaKey || "default");
 
-            if (grantType === "count" && grantCount > 0) {
-              grantResult = await grantUserUsageQuotaInDb(env.DB, userKey, quotaKey, grantCount, {
-                sku,
-                productType,
-                purchaseToken,
-                orderId,
-                idempotencyKey: `sync_${purchaseToken}`,
-                verificationStatus: verifyResult.apiSource || "verified",
-                reason: "google_play_purchase_sync",
-                meta: {
-                  ruleSource: rule.ruleSource || "db_rule",
-                  matchedKey: rule.matchedKey || sku,
-                  matchedBy: rule.matchedBy || "productId",
-                  grantType,
-                  grantCount,
-                },
-              });
-            } else if (grantType === "unlimited_days" && unlimitedDays > 0) {
-              const expiresAt = new Date(Date.now() + unlimitedDays * 24 * 60 * 60 * 1000).toISOString();
-              await grantUserUsageQuotaInDb(env.DB, userKey, quotaKey, 0, {
-                sku,
-                productType,
-                purchaseToken,
-                orderId,
-                idempotencyKey: `sync_${purchaseToken}`,
-                verificationStatus: verifyResult.apiSource || "verified",
-                reason: "google_play_purchase_sync_unlimited_days",
-                isUnlimited: true,
-                unlimitedExpiresAt: expiresAt,
-                meta: {
-                  ruleSource: rule.ruleSource || "db_rule",
-                  matchedKey: rule.matchedKey || sku,
-                  matchedBy: rule.matchedBy || "productId",
-                  grantType,
-                  unlimitedDays,
-                },
-              });
-            } else if (grantType === "unlimited_forever") {
-              await grantUserUsageQuotaInDb(env.DB, userKey, quotaKey, 0, {
-                sku,
-                productType,
-                purchaseToken,
-                orderId,
-                idempotencyKey: `sync_${purchaseToken}`,
-                verificationStatus: verifyResult.apiSource || "verified",
-                reason: "google_play_purchase_sync_unlimited_forever",
-                isUnlimited: true,
-                meta: {
-                  ruleSource: rule.ruleSource || "db_rule",
-                  matchedKey: rule.matchedKey || sku,
-                  matchedBy: rule.matchedBy || "productId",
-                  grantType,
-                },
-              });
-            }
+            grantResult = await grantUserUsageQuotaInDb(env.DB, {
+              userKey,
+              quotaKey,
+              grantType,
+              grantCount,
+              unlimitedDays,
+              sku,
+              productType,
+              purchaseToken,
+              orderId,
+              idempotencyKey: `sync_${purchaseToken}`,
+              verificationStatus: verifyResult.apiSource || "verified",
+              reason: "google_play_purchase_sync",
+              expiresAtOverride: verifyResult.expiryTime || null,
+              meta: {
+                ruleSource: rule.ruleSource || "db_rule",
+                matchedKey: rule.matchedKey || sku,
+                matchedBy: rule.matchedBy || "productId",
+                grantType,
+                grantCount,
+                unlimitedDays,
+              },
+            });
           }
         }
 
@@ -5098,7 +5090,7 @@ export default {
           consumptionState,
           acknowledgementState,
           isCompleted,
-          status: "completed",
+          status: alreadyGranted || grantResult ? "completed" : "pending_grant",
           source,
           meta: {
             apiSource: verifyResult.apiSource,
@@ -5108,9 +5100,7 @@ export default {
           },
         });
 
-        await deletePendingIapPurchaseByTokenInDb(env.DB, purchaseToken).catch(() => null);
-
-        const currentQuota = await getUserUsageQuotaFromDb(env.DB, userKey, "default");
+        const currentQuota = await getUserUsageQuotaFromDb(env.DB, userKey, { quotaKey: "default" });
 
         return jsonResponse({
           ok: true,
@@ -5603,7 +5593,25 @@ export default {
             const pendingMsg = isPendingPurchase ? "결제 승인 대기 중입니다. 완료되면 자동 반영됩니다." : null;
 
             if (isCanceledPurchase) {
-              await deletePendingIapPurchaseByTokenInDb(env.DB, entry.purchaseToken).catch(() => null);
+              await upsertIapPurchaseInDb(env.DB, {
+                userKey: auth.sub,
+                purchaseToken: entry.purchaseToken,
+                sku: resolvedSku,
+                productType: verified.productType,
+                orderId: verified.orderId,
+                purchaseOptionId: verified.purchaseOptionId,
+                basePlanId: verified.basePlanId,
+                offerId: verified.offerId,
+                quantity: verified.quantity,
+                purchaseState: "CANCELED",
+                consumptionState: verified.consumptionState,
+                acknowledgementState: verified.acknowledgementState,
+                isCompleted: false,
+                status: "canceled",
+                source: "unconsumed_scan",
+                lastErrorCode: "PURCHASE_CANCELED",
+                lastError: "취소 또는 환불된 결제 건입니다.",
+              }).catch(() => null);
               if (!includeConsumed) continue;
             }
 
@@ -5658,10 +5666,10 @@ export default {
                   },
                 }).catch(() => null);
               } else {
-                // Keep existing pending record in sync if it later became consumed/acknowledged on Play
+                // Keep existing purchase record in sync if it later became consumed/acknowledged on Play
                 await env.DB
                   .prepare(
-                    `UPDATE iap_pending_purchases
+                    `UPDATE iap_purchases
                      SET consumption_state = ?1,
                          acknowledgement_state = ?2,
                          updated_at = datetime('now')
@@ -5730,7 +5738,7 @@ export default {
               grantLogId: grantedToCurrentUser ? Number(existingLog.id) : null,
               grantedAt: grantedToCurrentUser ? existingLog.created_at || null : null,
               pendingSynced: Boolean(pendingRecord),
-              pendingId: pendingRecord?.pendingId ?? null,
+              pendingId: pendingRecord?.id ?? pendingRecord?.pendingId ?? null,
               needsGrant: !isPendingPurchase && !isCanceledPurchase && verified.isCompleted && !consumption.isConsumed && !alreadyGranted,
               message: pendingMsg,
               userMessage: pendingMsg,
@@ -6063,8 +6071,21 @@ export default {
 
           // Type 2: ONE_TIME_PRODUCT_CANCELED (환불 / 취소)
           if (notificationType === 2) {
-            await deletePendingIapPurchaseByTokenInDb(env.DB, purchaseToken).catch(() => null);
-            console.log(`[RTDN] 200 OK - ONE_TIME_PRODUCT_CANCELED: cleaned up pending purchase ${maskPurchaseToken(purchaseToken)}`);
+            await env.DB
+              .prepare(
+                `UPDATE iap_purchases
+                 SET status = 'canceled',
+                     purchase_state = 'CANCELED',
+                     is_completed = 0,
+                     last_error_code = 'PURCHASE_CANCELED',
+                     last_error = 'RTDN ONE_TIME_PRODUCT_CANCELED',
+                     updated_at = datetime('now')
+                 WHERE purchase_token = ?1`
+              )
+              .bind(purchaseToken)
+              .run()
+              .catch(() => null);
+            console.log(`[RTDN] 200 OK - ONE_TIME_PRODUCT_CANCELED: marked canceled ${maskPurchaseToken(purchaseToken)}`);
             return jsonResponse(
               {
                 ok: true,
@@ -6126,14 +6147,27 @@ export default {
 
           // If CANCELED
           if (isPurchaseCanceled(verified.purchaseState)) {
-            await deletePendingIapPurchaseByTokenInDb(env.DB, purchaseToken).catch(() => null);
-            console.log(`[RTDN] 200 OK - Purchase token ${maskPurchaseToken(purchaseToken)} is CANCELED, cleaned up pending table`);
+            await env.DB
+              .prepare(
+                `UPDATE iap_purchases
+                 SET status = 'canceled',
+                     purchase_state = 'CANCELED',
+                     is_completed = 0,
+                     last_error_code = 'PURCHASE_CANCELED',
+                     last_error = 'Google Play purchase state is CANCELED',
+                     updated_at = datetime('now')
+                 WHERE purchase_token = ?1`
+              )
+              .bind(purchaseToken)
+              .run()
+              .catch(() => null);
+            console.log(`[RTDN] 200 OK - Purchase token ${maskPurchaseToken(purchaseToken)} is CANCELED, marked canceled`);
             return jsonResponse({ ok: true, status: "canceled_cleaned_up", purchaseState: "CANCELED" }, 200);
           }
 
-          // If PURCHASED (승인 완료!): Look up pending purchase in iap_pending_purchases to resolve userKey
+          // If PURCHASED (승인 완료!): Look up pending purchase in iap_purchases to resolve userKey
           const pendingRow = await env.DB
-            .prepare("SELECT * FROM iap_pending_purchases WHERE purchase_token = ?1 LIMIT 1")
+            .prepare("SELECT * FROM iap_purchases WHERE purchase_token = ?1 LIMIT 1")
             .bind(purchaseToken)
             .first();
 
@@ -6151,7 +6185,7 @@ export default {
 
           const targetUserKey = pendingRow.user_key;
           const resolvedSku = verified.sku || pendingRow.sku || sku;
-          const resolvedOption = verified.purchaseOptionId || pendingRow.option_id || null;
+          const resolvedOption = verified.purchaseOptionId || pendingRow.purchase_option_id || pendingRow.base_plan_id || null;
 
           const rule = await resolveEffectiveIapProductRuleFromDb(env.DB, resolvedSku, {
             optionId: resolvedOption,
@@ -6207,6 +6241,26 @@ export default {
             }).catch(() => null);
           }
 
+          await upsertIapPurchaseInDb(env.DB, {
+            userKey: targetUserKey,
+            purchaseToken,
+            sku: resolvedSku,
+            productType: "inapp",
+            orderId: verified.orderId || pendingRow.order_id || null,
+            purchaseOptionId: verified.purchaseOptionId || pendingRow.purchase_option_id || null,
+            basePlanId: verified.basePlanId || pendingRow.base_plan_id || null,
+            offerId: verified.offerId || pendingRow.offer_id || null,
+            quantity: verified.quantity || 1,
+            purchaseState: verified.purchaseState || "PURCHASED",
+            consumptionState: consumeRes?.consumptionState || verified.consumptionState || null,
+            acknowledgementState: verified.acknowledgementState || null,
+            isCompleted: true,
+            status: consumeRes ? "completed" : "grant_failed",
+            source: "rtdn",
+            lastErrorCode: consumeRes ? null : "PLAY_FINALIZE_FAILED",
+            lastError: consumeRes ? null : "RTDN 자동 consume 실패",
+          }).catch(() => null);
+
           console.log(`[RTDN] 200 OK - Approved purchase granted and consumed for user ${targetUserKey}, orderId: ${verified.orderId}`);
           return jsonResponse(
             {
@@ -6234,7 +6288,7 @@ export default {
 
           let targetUserKey = null;
           const pendingRow = await env.DB
-            .prepare("SELECT * FROM iap_pending_purchases WHERE purchase_token = ?1 LIMIT 1")
+            .prepare("SELECT * FROM iap_purchases WHERE purchase_token = ?1 LIMIT 1")
             .bind(purchaseToken)
             .first();
           if (pendingRow?.user_key) {
