@@ -4523,6 +4523,30 @@ export default {
           },
         });
 
+        if (purchaseToken) {
+          await upsertIapPurchaseInDb(env.DB, {
+            userKey: auth.sub,
+            purchaseToken,
+            sku,
+            productType,
+            orderId: verifiedOrderId,
+            purchaseOptionId: verifiedPurchase?.purchaseOptionId || null,
+            basePlanId: verifiedPurchase?.basePlanId || null,
+            offerId: resolvedOfferId,
+            quantity: verifiedPurchase?.quantity || 1,
+            purchaseState: verifiedPurchase?.purchaseState || "PURCHASED",
+            consumptionState: verifiedPurchase?.consumptionState || null,
+            acknowledgementState: verifiedPurchase?.acknowledgementState || null,
+            isCompleted: Boolean(verifiedPurchase?.isCompleted ?? true),
+            status: "completed",
+            source: "quota_grant",
+            meta: {
+              verificationStatus,
+              ruleKey: rule.matchedKey || sku,
+            },
+          }).catch(() => null);
+        }
+
         const autoFinalizeEnabled =
           body.autoFinalize !== false &&
           body.auto_finalize !== false &&
