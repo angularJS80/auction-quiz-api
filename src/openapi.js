@@ -4194,6 +4194,41 @@ export function getOpenApiSpec(serverOrigin = "") {
           },
         },
       },
+      "/api/iap/purchases": {
+        get: {
+          tags: ["System"],
+          operationId: "listUserIapPurchases",
+          summary: "내 전체 구매 원장 조회 (상태 필터 없음)",
+          description:
+            "로그인 사용자 본인의 `iap_purchases` 단일 구매 원장 내역을 상태 분기 없이 전체 조회합니다. 필요 시 `status`, `productType`, `limit`, `offset` 쿼리 파라미터로 필터링할 수 있습니다.",
+          security: [{ BearerAuth: [] }],
+          parameters: [
+            {
+              name: "status",
+              in: "query",
+              required: false,
+              schema: {
+                type: "string",
+                enum: ["all", "completed", "pending_payment", "pending_grant", "grant_failed", "canceled"],
+                default: "all",
+              },
+            },
+            {
+              name: "productType",
+              in: "query",
+              required: false,
+              schema: { type: "string", enum: ["all", "inapp", "subscription"], default: "all" },
+            },
+            { name: "includeToken", in: "query", required: false, schema: { type: "boolean", default: true } },
+            { name: "limit", in: "query", required: false, schema: { type: "integer", default: 50, minimum: 1, maximum: 100 } },
+            { name: "offset", in: "query", required: false, schema: { type: "integer", default: 0, minimum: 0 } },
+          ],
+          responses: {
+            200: { description: "조회 성공 (`total`, `count`, `summary`, `purchases[]`)" },
+            401: { description: "로그인 필요" },
+          },
+        },
+      },
       "/api/iap/purchases/unconsumed": {
         get: {
           tags: ["System"],

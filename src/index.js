@@ -156,6 +156,7 @@ import {
   verifyGooglePlayPurchase,
 } from "./iap.js";
 import {
+  buildIapCatalogKeyIndex,
   consumeUserUsageQuotaInDb,
   deleteIapProductRuleFromDb,
   deletePendingIapPurchaseByTokenInDb,
@@ -170,6 +171,7 @@ import {
   listIapProductRulesFromDb,
   listIapProductsFromDb,
   listUnconsumedPurchasesFromDb,
+  listUserIapPurchasesFromDb,
   maskPurchaseToken,
   normalizeAcknowledgementState,
   normalizeConsumptionState,
@@ -4777,7 +4779,10 @@ export default {
               ruleKey: rule.matchedKey || sku,
               playFinalize,
             },
-          }).catch(() => null);
+          }).catch((err) => {
+            console.error("[IAP] upsertIapPurchaseInDb failed in quota/grant:", err);
+            return null;
+          });
         }
 
         return jsonResponse(
@@ -5076,6 +5081,150 @@ export default {
           }
         }
 
+        const autoFinalizeEnabled =
+          body.autoFinalize !== false &&
+          body.auto_finalize !== false &&
+          body.autoConsume !== false &&
+          body.auto_consume !== false;
+
+        let finalConsumptionState = consumptionState;
+        let finalAcknowledgementState = acknowledgementState;
+        let playFinalize = {
+          attempted: false,
+          succeeded: false,
+          action: "none",
+          status: "skipped",
+          retryable: false,
+          error: null,
+        };
+        const targetLogId = grantResult?.log?.id ?? existingGrantLog?.id ?? null;
+
+        if (autoFinalizeEnabled && isCompleted && !isCanceled) {
+          const prevCons = normalizeConsumptionState(finalConsumptionState);
+          const prevAck = normalizeAcknowledgementState(finalAcknowledgementState);
+          const nowIso = new Date().toISOString();
+
+          if (productType === "subscription") {
+            if (prevAck.isAcknowledged) {
+              playFinalize = {
+                attempted: false,
+                succeeded: true,
+                action: "acknowledge",
+                status: "already_done",
+                retryable: false,
+                error: null,
+              };
+            } else {
+              try {
+                const ack = await acknowledgeGooglePlayPurchase(env, {
+                  sku,
+                  productType: "subscription",
+                  purchaseToken,
+                });
+                finalAcknowledgementState = ack.acknowledgementState;
+                playFinalize = {
+                  attempted: true,
+                  succeeded: true,
+                  action: "acknowledge",
+                  status: ack.alreadyAcknowledged ? "already_done" : "succeeded",
+                  retryable: false,
+                  error: null,
+                };
+                if (targetLogId) {
+                  await updatePurchaseLogMetaInDb(env.DB, targetLogId, {
+                    acknowledgementState: finalAcknowledgementState,
+                    acknowledgedAt: nowIso,
+                    playFinalizeStatus: playFinalize.status,
+                    playFinalizeError: null,
+                    playCheckedAt: nowIso,
+                  }).catch(() => null);
+                }
+              } catch (err) {
+                const errMsg = err instanceof Error ? err.message : String(err);
+                playFinalize = {
+                  attempted: true,
+                  succeeded: false,
+                  action: "acknowledge",
+                  status: "failed",
+                  retryable: true,
+                  error: errMsg,
+                };
+              }
+            }
+          } else {
+            if (prevCons.isConsumed && prevAck.isAcknowledged) {
+              playFinalize = {
+                attempted: false,
+                succeeded: true,
+                action: "consume",
+                status: "already_done",
+                retryable: false,
+                error: null,
+              };
+            } else {
+              let actionName = prevCons.isConsumed ? "acknowledge" : "consume";
+              try {
+                let alreadyDone = true;
+                if (!prevCons.isConsumed) {
+                  const cons = await consumeGooglePlayProductPurchase(env, {
+                    sku,
+                    purchaseToken,
+                  });
+                  finalConsumptionState = cons.consumptionState;
+                  finalAcknowledgementState = cons.acknowledgementState || finalAcknowledgementState;
+                  alreadyDone = Boolean(cons.alreadyConsumed);
+                }
+                if (!normalizeAcknowledgementState(finalAcknowledgementState).isAcknowledged) {
+                  actionName = prevCons.isConsumed ? "acknowledge" : "consume+acknowledge";
+                  const ack = await acknowledgeGooglePlayPurchase(env, {
+                    sku,
+                    productType: "inapp",
+                    purchaseToken,
+                  });
+                  finalAcknowledgementState = ack.acknowledgementState;
+                  alreadyDone = alreadyDone && Boolean(ack.alreadyAcknowledged);
+                }
+                playFinalize = {
+                  attempted: true,
+                  succeeded: true,
+                  action: actionName,
+                  status: alreadyDone ? "already_done" : "succeeded",
+                  retryable: false,
+                  error: null,
+                };
+                if (targetLogId) {
+                  await updatePurchaseLogMetaInDb(env.DB, targetLogId, {
+                    consumptionState: finalConsumptionState,
+                    acknowledgementState: finalAcknowledgementState,
+                    consumedAt: nowIso,
+                    acknowledgedAt: nowIso,
+                    playFinalizeStatus: playFinalize.status,
+                    playFinalizeError: null,
+                    playCheckedAt: nowIso,
+                  }).catch(() => null);
+                }
+              } catch (err) {
+                const errMsg = err instanceof Error ? err.message : String(err);
+                playFinalize = {
+                  attempted: true,
+                  succeeded: false,
+                  action: actionName,
+                  status: "failed",
+                  retryable: true,
+                  error: errMsg,
+                };
+              }
+            }
+          }
+        }
+
+        const finalizeFailed = playFinalize.status === "failed";
+        const savedStatus = finalizeFailed
+          ? "grant_failed"
+          : alreadyGranted || grantResult
+            ? "completed"
+            : "pending_grant";
+
         const savedPurchase = await upsertIapPurchaseInDb(env.DB, {
           userKey,
           purchaseToken,
@@ -5087,15 +5236,18 @@ export default {
           offerId,
           quantity,
           purchaseState,
-          consumptionState,
-          acknowledgementState,
+          consumptionState: finalConsumptionState,
+          acknowledgementState: finalAcknowledgementState,
           isCompleted,
-          status: alreadyGranted || grantResult ? "completed" : "pending_grant",
+          status: savedStatus,
           source,
+          lastErrorCode: finalizeFailed ? "PLAY_FINALIZE_FAILED" : null,
+          lastError: finalizeFailed ? playFinalize.error : null,
           meta: {
             apiSource: verifyResult.apiSource,
             regionCode: verifyResult.regionCode,
             testPurchase: verifyResult.testPurchase,
+            playFinalize,
             syncedAt: new Date().toISOString(),
           },
         });
@@ -5106,6 +5258,7 @@ export default {
           ok: true,
           status: "synchronized",
           alreadyGranted,
+          playFinalize,
           purchaseToken: maskPurchaseToken(purchaseToken),
           purchase: {
             sku,
@@ -5116,9 +5269,10 @@ export default {
             offerId,
             quantity,
             purchaseState,
-            consumptionState,
-            acknowledgementState,
+            consumptionState: finalConsumptionState,
+            acknowledgementState: finalAcknowledgementState,
             isCompleted,
+            status: savedPurchase?.status || savedStatus,
             syncedAt: savedPurchase?.updated_at || new Date().toISOString(),
           },
           usageLimit,
@@ -5279,6 +5433,76 @@ export default {
             ...(status === 500 ? { detail: err instanceof Error ? err.message : String(err) } : {}),
           },
           status
+        );
+      }
+    }
+
+    if (url.pathname === "/api/iap/purchases" && request.method === "GET") {
+      if (!env.DB) {
+        return jsonResponse({ ok: false, error: "D1 바인딩(DB)이 연결되어 있지 않습니다." }, 500);
+      }
+      try {
+        const auth = await resolveRequestAuth(request, env);
+        if (!auth.authenticated || !auth.sub) {
+          return jsonResponse(
+            {
+              ok: false,
+              error: auth.error || "로그인이 필요합니다. Authorization: Bearer <Supabase JWT> 헤더를 전달해 주세요.",
+            },
+            401
+          );
+        }
+
+        const rawStatus = String(url.searchParams.get("status") || "all").trim().toLowerCase();
+        const allowedStatuses = new Set([
+          "all",
+          "completed",
+          "pending_payment",
+          "pending_grant",
+          "grant_failed",
+          "canceled",
+        ]);
+        const status = allowedStatuses.has(rawStatus) ? rawStatus : "all";
+
+        const rawProductType = String(
+          url.searchParams.get("productType") ?? url.searchParams.get("product_type") ?? "all"
+        )
+          .trim()
+          .toLowerCase();
+        const productType =
+          rawProductType === "inapp" || rawProductType === "subscription" ? rawProductType : "all";
+        const includeToken = url.searchParams.get("includeToken") !== "false";
+        const limit = Math.min(100, Math.max(1, parseInt(url.searchParams.get("limit") || "50", 10) || 50));
+        const offset = Math.max(0, parseInt(url.searchParams.get("offset") || "0", 10) || 0);
+
+        const data = await listUserIapPurchasesFromDb(env.DB, {
+          userKey: auth.sub,
+          status,
+          productType,
+          includePurchaseToken: includeToken,
+          limit,
+          offset,
+        });
+
+        return jsonResponse(
+          {
+            ok: true,
+            userKey: auth.sub,
+            status,
+            productType,
+            ...data,
+          },
+          200,
+          { "Cache-Control": "no-store" }
+        );
+      } catch (err) {
+        return jsonResponse(
+          {
+            ok: false,
+            error: "구매 내역을 조회하는 중 오류가 발생했습니다.",
+            detail: err instanceof Error ? err.message : String(err),
+          },
+          500
         );
       }
     }
@@ -5856,6 +6080,18 @@ export default {
           return jsonResponse({ ok: false, error: "상품 ID(sku)를 확인할 수 없습니다." }, 400);
         }
 
+        const existingPurchase = await getIapPurchaseByTokenInDb(env.DB, purchaseToken);
+        if (existingPurchase && String(existingPurchase.user_key) !== String(auth.sub)) {
+          return jsonResponse(
+            {
+              ok: false,
+              code: "PURCHASE_TOKEN_OWNED_BY_OTHER_USER",
+              error: "다른 계정으로 반영된 결제 토큰입니다.",
+            },
+            409
+          );
+        }
+
         const result = await consumeGooglePlayProductPurchase(env, { sku, purchaseToken });
         const nowIso = new Date().toISOString();
         if (existingLog?.id) {
@@ -5863,9 +6099,44 @@ export default {
             consumptionState: result.consumptionState,
             acknowledgementState: result.acknowledgementState,
             consumedAt: nowIso,
+            playFinalizeStatus: result.alreadyConsumed ? "already_done" : "succeeded",
+            playFinalizeError: null,
             playCheckedAt: nowIso,
           });
         }
+        const savedPurchase = await upsertIapPurchaseInDb(env.DB, {
+          userKey: auth.sub,
+          purchaseToken,
+          sku: result.sku || sku,
+          productType: existingPurchase?.product_type || "inapp",
+          orderId: existingPurchase?.order_id || existingLog?.order_id || null,
+          purchaseOptionId: existingPurchase?.purchase_option_id || null,
+          basePlanId: existingPurchase?.base_plan_id || null,
+          offerId: existingPurchase?.offer_id || null,
+          quantity: existingPurchase?.quantity || 1,
+          purchaseState: "PURCHASED",
+          consumptionState: result.consumptionState,
+          acknowledgementState: result.acknowledgementState,
+          isCompleted: true,
+          status: "completed",
+          source: "consume_api",
+          lastErrorCode: null,
+          lastError: null,
+          meta: {
+            consumedAt: nowIso,
+            playFinalize: {
+              attempted: true,
+              succeeded: true,
+              action: "consume",
+              status: result.alreadyConsumed ? "already_done" : "succeeded",
+              retryable: false,
+              error: null,
+            },
+          },
+        }).catch((err) => {
+          console.error("[IAP] upsertIapPurchaseInDb failed in consume API:", err);
+          return null;
+        });
 
         return jsonResponse(
           {
@@ -5875,8 +6146,9 @@ export default {
             alreadyConsumed: result.alreadyConsumed,
             consumptionState: result.consumptionState,
             acknowledgementState: result.acknowledgementState,
-            dbUpdated: Boolean(existingLog?.id),
+            dbUpdated: Boolean(existingLog?.id || savedPurchase),
             grantLogId: existingLog?.id ? Number(existingLog.id) : null,
+            purchaseStatus: savedPurchase?.status || null,
           },
           200,
           { "Cache-Control": "no-store" }
@@ -5966,6 +6238,18 @@ export default {
           return jsonResponse({ ok: false, error: "상품 ID(sku)를 확인할 수 없습니다." }, 400);
         }
 
+        const existingPurchase = await getIapPurchaseByTokenInDb(env.DB, purchaseToken);
+        if (existingPurchase && String(existingPurchase.user_key) !== String(auth.sub)) {
+          return jsonResponse(
+            {
+              ok: false,
+              code: "PURCHASE_TOKEN_OWNED_BY_OTHER_USER",
+              error: "다른 계정으로 반영된 결제 토큰입니다.",
+            },
+            409
+          );
+        }
+
         const result = await acknowledgeGooglePlayPurchase(env, {
           sku,
           productType,
@@ -5977,9 +6261,53 @@ export default {
           await updatePurchaseLogMetaInDb(env.DB, existingLog.id, {
             acknowledgementState: result.acknowledgementState,
             acknowledgedAt: nowIso,
+            playFinalizeStatus: result.alreadyAcknowledged ? "already_done" : "succeeded",
+            playFinalizeError: null,
             playCheckedAt: nowIso,
           });
         }
+        const isInappStillUnconsumed =
+          productType !== "subscription" &&
+          !normalizeConsumptionState(existingPurchase?.consumption_state).isConsumed;
+        const nextStatus =
+          existingPurchase?.status === "canceled"
+            ? "canceled"
+            : isInappStillUnconsumed && existingPurchase?.status === "pending_grant"
+              ? "pending_grant"
+              : "completed";
+        const savedPurchase = await upsertIapPurchaseInDb(env.DB, {
+          userKey: auth.sub,
+          purchaseToken,
+          sku: result.sku || sku,
+          productType: result.productType || productType,
+          orderId: existingPurchase?.order_id || existingLog?.order_id || null,
+          purchaseOptionId: existingPurchase?.purchase_option_id || null,
+          basePlanId: existingPurchase?.base_plan_id || null,
+          offerId: existingPurchase?.offer_id || null,
+          quantity: existingPurchase?.quantity || 1,
+          purchaseState: existingPurchase?.purchase_state || "PURCHASED",
+          consumptionState: existingPurchase?.consumption_state || null,
+          acknowledgementState: result.acknowledgementState,
+          isCompleted: nextStatus !== "canceled",
+          status: nextStatus,
+          source: "acknowledge_api",
+          lastErrorCode: null,
+          lastError: null,
+          meta: {
+            acknowledgedAt: nowIso,
+            playFinalize: {
+              attempted: true,
+              succeeded: true,
+              action: "acknowledge",
+              status: result.alreadyAcknowledged ? "already_done" : "succeeded",
+              retryable: false,
+              error: null,
+            },
+          },
+        }).catch((err) => {
+          console.error("[IAP] upsertIapPurchaseInDb failed in acknowledge API:", err);
+          return null;
+        });
 
         return jsonResponse(
           {
@@ -5989,8 +6317,9 @@ export default {
             purchaseTokenMasked: maskPurchaseToken(purchaseToken),
             alreadyAcknowledged: result.alreadyAcknowledged,
             acknowledgementState: result.acknowledgementState,
-            dbUpdated: Boolean(existingLog?.id),
+            dbUpdated: Boolean(existingLog?.id || savedPurchase),
             grantLogId: existingLog?.id ? Number(existingLog.id) : null,
+            purchaseStatus: savedPurchase?.status || null,
           },
           200,
           { "Cache-Control": "no-store" }
@@ -6351,6 +6680,26 @@ export default {
                     playFinalizeError: null,
                   }).catch(() => null);
                 }
+
+                await upsertIapPurchaseInDb(env.DB, {
+                  userKey: targetUserKey,
+                  purchaseToken,
+                  sku: verified.sku || subscriptionId,
+                  productType: "subscription",
+                  orderId: verified.orderId || pendingRow?.order_id || null,
+                  purchaseOptionId: verified.purchaseOptionId || pendingRow?.purchase_option_id || null,
+                  basePlanId: verified.basePlanId || pendingRow?.base_plan_id || null,
+                  offerId: verified.offerId || pendingRow?.offer_id || null,
+                  quantity: verified.quantity || 1,
+                  purchaseState: verified.purchaseState || "PURCHASED",
+                  consumptionState: verified.consumptionState || null,
+                  acknowledgementState: ackRes?.acknowledgementState || verified.acknowledgementState || null,
+                  isCompleted: true,
+                  status: ackRes ? "completed" : "grant_failed",
+                  source: "rtdn",
+                  lastErrorCode: ackRes ? null : "PLAY_FINALIZE_FAILED",
+                  lastError: ackRes ? null : "RTDN 구독 자동 acknowledge 실패",
+                }).catch(() => null);
 
                 console.log(`[RTDN] 200 OK - Subscription granted and acknowledged for user ${targetUserKey}`);
                 return jsonResponse(
@@ -12384,12 +12733,33 @@ export default {
 
     if (url.pathname === "/api/admin/iap/rules" && request.method === "GET") {
       try {
-        const rules = await listIapProductRulesFromDb(env.DB);
+        const [rules, products] = await Promise.all([
+          listIapProductRulesFromDb(env.DB),
+          listIapProductsFromDb(env.DB, { activeOnly: false }).catch(() => []),
+        ]);
+        const catalogIndex = buildIapCatalogKeyIndex(products);
+        const hasCatalog = products.length > 0;
+        const enrichedRules = rules.map((rule) => {
+          const match = hasCatalog ? catalogIndex.get(rule.sku) || null : null;
+          return {
+            ...rule,
+            existsInCatalog: hasCatalog ? Boolean(match) : null,
+            catalogStatus: hasCatalog ? (match ? match.catalogStatus : "missing") : "unknown",
+            matchedProductSku: match ? match.matchedProductSku : null,
+            matchedBy: match ? match.matchedBy : null,
+          };
+        });
+        const unknownSkus = hasCatalog
+          ? enrichedRules.filter((r) => !r.existsInCatalog).map((r) => r.sku)
+          : [];
         return jsonResponse(
           {
             ok: true,
-            count: rules.length,
-            rules,
+            count: enrichedRules.length,
+            catalogSynced: hasCatalog,
+            unknownCount: unknownSkus.length,
+            unknownSkus,
+            rules: enrichedRules,
           },
           200,
           { "Cache-Control": "no-store" }
@@ -12906,7 +13276,28 @@ export default {
                 playCheckedAt: nowIso,
                 ...(normalizeConsumptionState(nextConsState).isConsumed ? { consumedAt: nowIso } : {}),
                 ...(normalizeAcknowledgementState(nextAckState).isAcknowledged ? { acknowledgedAt: nowIso } : {}),
+                playFinalizeStatus: didActions.length > 0 ? "succeeded" : "already_done",
+                playFinalizeError: null,
               });
+              await upsertIapPurchaseInDb(env.DB, {
+                userKey: row.user_key,
+                purchaseToken: tok,
+                sku: verified.sku || sku,
+                productType: verified.productType || row.product_type || "inapp",
+                orderId: row.order_id || verified.orderId || null,
+                purchaseOptionId: verified.purchaseOptionId || null,
+                basePlanId: verified.basePlanId || null,
+                offerId: verified.offerId || null,
+                quantity: verified.quantity || 1,
+                purchaseState: verified.purchaseState || "PURCHASED",
+                consumptionState: nextConsState ?? null,
+                acknowledgementState: nextAckState ?? null,
+                isCompleted: true,
+                status: "completed",
+                source: "admin_consume",
+                lastErrorCode: null,
+                lastError: null,
+              }).catch(() => null);
 
               if (didActions.length > 0) processedCount += 1;
               else alreadyDoneCount += 1;
@@ -12931,8 +13322,29 @@ export default {
                 acknowledgementState: cons.acknowledgementState,
                 consumedAt: nowIso,
                 acknowledgedAt: nowIso,
+                playFinalizeStatus: cons.alreadyConsumed ? "already_done" : "succeeded",
+                playFinalizeError: null,
                 playCheckedAt: nowIso,
               });
+              await upsertIapPurchaseInDb(env.DB, {
+                userKey: row.user_key,
+                purchaseToken: tok,
+                sku: cons.sku || verified.sku || sku,
+                productType: verified.productType || row.product_type || "inapp",
+                orderId: row.order_id || verified.orderId || null,
+                purchaseOptionId: verified.purchaseOptionId || null,
+                basePlanId: verified.basePlanId || null,
+                offerId: verified.offerId || null,
+                quantity: verified.quantity || 1,
+                purchaseState: verified.purchaseState || "PURCHASED",
+                consumptionState: cons.consumptionState,
+                acknowledgementState: cons.acknowledgementState,
+                isCompleted: true,
+                status: "completed",
+                source: "admin_consume",
+                lastErrorCode: null,
+                lastError: null,
+              }).catch(() => null);
               if (cons.alreadyConsumed) alreadyDoneCount += 1;
               else processedCount += 1;
               results.push({
@@ -12947,14 +13359,31 @@ export default {
             }
           } catch (err) {
             failedCount += 1;
+            const errCode = err && typeof err === "object" && err.code ? String(err.code) : "ACTION_FAILED";
+            const errMsg = err instanceof Error ? err.message : String(err);
+            if (row?.user_key) {
+              await upsertIapPurchaseInDb(env.DB, {
+                userKey: row.user_key,
+                purchaseToken: tok,
+                sku,
+                productType: row.product_type || "inapp",
+                orderId: row.order_id || null,
+                purchaseState: "PURCHASED",
+                isCompleted: true,
+                status: "grant_failed",
+                source: "admin_consume",
+                lastErrorCode: errCode,
+                lastError: errMsg,
+              }).catch(() => null);
+            }
             results.push({
               logId,
               sku,
               orderId: row?.order_id || null,
               purchaseTokenMasked: maskPurchaseToken(tok),
               status: "failed",
-              code: err && typeof err === "object" && err.code ? err.code : "ACTION_FAILED",
-              error: err instanceof Error ? err.message : String(err),
+              code: errCode,
+              error: errMsg,
             });
           }
         }
@@ -13270,6 +13699,24 @@ export default {
         const body = await request.json().catch(() => null);
         if (!body || typeof body !== "object" || Array.isArray(body)) {
           return jsonResponse({ ok: false, error: "JSON 객체 형식의 요청 본문이 필요합니다." }, 400);
+        }
+        const allowUnknownSku =
+          body.allowUnknownSku === true || body.allow_unknown_sku === true;
+        if (!allowUnknownSku) {
+          const products = await listIapProductsFromDb(env.DB, { activeOnly: false }).catch(() => []);
+          if (products.length > 0) {
+            const catalogIndex = buildIapCatalogKeyIndex(products);
+            if (!catalogIndex.has(sku)) {
+              return jsonResponse(
+                {
+                  ok: false,
+                  code: "IAP_RULE_SKU_NOT_FOUND",
+                  error: `동기화된 상품 카탈로그(iap_products)에 존재하지 않는 SKU/옵션 ID입니다: ${sku}. 먼저 Google Play 상품 동기화를 실행하거나 올바른 SKU/purchaseOptionId/basePlanId를 입력해 주세요.`,
+                },
+                400
+              );
+            }
+          }
         }
         const saved = await upsertIapProductRuleInDb(env.DB, {
           sku,

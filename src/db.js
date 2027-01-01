@@ -10432,6 +10432,86 @@ export async function deleteIapProductRuleFromDb(db, sku) {
   return Number(res?.meta?.changes ?? 0) > 0;
 }
 
+export function buildIapCatalogKeyIndex(products = []) {
+  const index = new Map();
+  const register = (key, entry) => {
+    const clean = String(key || "").trim();
+    if (!clean) return;
+    const prev = index.get(clean);
+    if (!prev || (prev.catalogStatus !== "active" && entry.catalogStatus === "active")) {
+      index.set(clean, entry);
+    }
+  };
+
+  for (const prod of Array.isArray(products) ? products : []) {
+    const sku = String(prod?.sku || "").trim();
+    if (!sku) continue;
+    const prodStatus = prod?.status === "inactive" ? "inactive" : "active";
+    register(sku, {
+      matchedProductSku: sku,
+      matchedBy: "productId",
+      catalogStatus: prodStatus,
+    });
+
+    const rawDetails = prod?.rawDetails && typeof prod.rawDetails === "object" ? prod.rawDetails : {};
+    const rawOptions = Array.isArray(rawDetails.purchaseOptions) ? rawDetails.purchaseOptions : [];
+    for (const opt of rawOptions) {
+      const optId = String(opt?.purchaseOptionId || "").trim();
+      if (!optId) continue;
+      const optState = String(opt?.state || "ACTIVE").toUpperCase();
+      const optStatus = prodStatus === "active" && optState === "ACTIVE" ? "active" : "inactive";
+      register(optId, { matchedProductSku: sku, matchedBy: "optionId", catalogStatus: optStatus });
+      register(`${sku}:${optId}`, { matchedProductSku: sku, matchedBy: "optionId", catalogStatus: optStatus });
+      const optOffers = Array.isArray(opt?.offers) ? opt.offers : [];
+      for (const offer of optOffers) {
+        const offerId = String(offer?.offerId || "").trim();
+        if (!offerId) continue;
+        const offerState = String(offer?.state || "ACTIVE").toUpperCase();
+        const offerStatus = optStatus === "active" && offerState === "ACTIVE" ? "active" : "inactive";
+        register(offerId, { matchedProductSku: sku, matchedBy: "offerId", catalogStatus: offerStatus });
+        register(`${optId}:${offerId}`, { matchedProductSku: sku, matchedBy: "optionId", catalogStatus: offerStatus });
+        register(`${sku}:${optId}:${offerId}`, { matchedProductSku: sku, matchedBy: "optionId", catalogStatus: offerStatus });
+      }
+    }
+
+    const rawPlans = Array.isArray(rawDetails.basePlans) ? rawDetails.basePlans : [];
+    for (const plan of rawPlans) {
+      const planId = String(plan?.basePlanId || "").trim();
+      if (!planId) continue;
+      const planState = String(plan?.state || "ACTIVE").toUpperCase();
+      const planStatus = prodStatus === "active" && planState === "ACTIVE" ? "active" : "inactive";
+      register(planId, { matchedProductSku: sku, matchedBy: "basePlanId", catalogStatus: planStatus });
+      register(`${sku}:${planId}`, { matchedProductSku: sku, matchedBy: "basePlanId", catalogStatus: planStatus });
+      const planOffers = Array.isArray(plan?.offers) ? plan.offers : [];
+      for (const offer of planOffers) {
+        const offerId = String(offer?.offerId || "").trim();
+        if (!offerId) continue;
+        const offerState = String(offer?.state || "ACTIVE").toUpperCase();
+        const offerStatus = planStatus === "active" && offerState === "ACTIVE" ? "active" : "inactive";
+        register(offerId, { matchedProductSku: sku, matchedBy: "offerId", catalogStatus: offerStatus });
+        register(`${planId}:${offerId}`, { matchedProductSku: sku, matchedBy: "basePlanId", catalogStatus: offerStatus });
+        register(`${sku}:${planId}:${offerId}`, { matchedProductSku: sku, matchedBy: "basePlanId", catalogStatus: offerStatus });
+      }
+    }
+
+    const rawOffers = Array.isArray(rawDetails.offers) ? rawDetails.offers : [];
+    for (const offer of rawOffers) {
+      const offerId = String(offer?.offerId || "").trim();
+      if (!offerId) continue;
+      const offerState = String(offer?.state || "ACTIVE").toUpperCase();
+      const offerStatus = prodStatus === "active" && offerState === "ACTIVE" ? "active" : "inactive";
+      register(offerId, { matchedProductSku: sku, matchedBy: "offerId", catalogStatus: offerStatus });
+      const optId = String(offer?.purchaseOptionId || offer?.basePlanId || "").trim();
+      if (optId) {
+        register(`${optId}:${offerId}`, { matchedProductSku: sku, matchedBy: "optionId", catalogStatus: offerStatus });
+        register(`${sku}:${optId}:${offerId}`, { matchedProductSku: sku, matchedBy: "optionId", catalogStatus: offerStatus });
+      }
+    }
+  }
+
+  return index;
+}
+
 export const DEFAULT_INITIAL_QUOTA_COUNT = 1;
 
 export function extractSkuTrailingCount(sku) {
@@ -11617,7 +11697,7 @@ export async function upsertIapPurchaseInDb(
          purchase_state = COALESCE(excluded.purchase_state, iap_purchases.purchase_state),
          consumption_state = COALESCE(excluded.consumption_state, iap_purchases.consumption_state),
          acknowledgement_state = COALESCE(excluded.acknowledgement_state, iap_purchases.acknowledgement_state),
-         is_completed = MAX(iap_purchases.is_completed, excluded.is_completed),
+         is_completed = CASE WHEN excluded.status = 'canceled' THEN 0 ELSE MAX(iap_purchases.is_completed, excluded.is_completed) END,
          status = excluded.status,
          source = excluded.source,
          last_error_code = excluded.last_error_code,
@@ -11663,6 +11743,137 @@ export async function getIapPurchaseByTokenInDb(db, purchaseToken) {
     .prepare("SELECT * FROM iap_purchases WHERE purchase_token = ?1 LIMIT 1")
     .bind(cleanToken)
     .first();
+}
+
+export function formatIapPurchaseRow(row, { includePurchaseToken = false } = {}) {
+  if (!row) return null;
+  const consumption = normalizeConsumptionState(row.consumption_state);
+  const acknowledgement = normalizeAcknowledgementState(row.acknowledgement_state);
+  const token = row.purchase_token ? String(row.purchase_token) : null;
+  return {
+    id: Number(row.id ?? 0),
+    userKey: String(row.user_key || ""),
+    sku: row.sku || null,
+    productType: row.product_type || "inapp",
+    orderId: row.order_id || null,
+    purchaseOptionId: row.purchase_option_id || null,
+    basePlanId: row.base_plan_id || null,
+    offerId: row.offer_id || null,
+    quantity: Math.max(1, Number(row.quantity ?? 1)),
+    purchaseState: row.purchase_state || null,
+    consumptionState: consumption.raw,
+    isConsumed: consumption.isConsumed,
+    acknowledgementState: acknowledgement.raw,
+    isAcknowledged: acknowledgement.isAcknowledged,
+    isCompleted: Boolean(Number(row.is_completed ?? 0)),
+    status: String(row.status || ""),
+    source: row.source || null,
+    lastErrorCode: row.last_error_code || null,
+    lastError: row.last_error || null,
+    ...(includePurchaseToken && token ? { purchaseToken: token } : {}),
+    purchaseTokenMasked: maskPurchaseToken(token),
+    meta: safeParseJsonObject(row.meta_json, {}),
+    lastSeenAt: row.last_seen_at || null,
+    createdAt: row.created_at || null,
+    updatedAt: row.updated_at || null,
+  };
+}
+
+export async function listUserIapPurchasesFromDb(
+  db,
+  {
+    userKey,
+    status = "all",
+    productType = "all",
+    includePurchaseToken = false,
+    limit = 50,
+    offset = 0,
+  } = {}
+) {
+  await ensureQuestionsSchema(db);
+  const cleanUser = String(userKey ?? "").trim();
+  if (!cleanUser) {
+    return {
+      total: 0,
+      count: 0,
+      limit: 50,
+      offset: 0,
+      summary: {
+        totalCount: 0,
+        completedCount: 0,
+        pendingPaymentCount: 0,
+        pendingGrantCount: 0,
+        grantFailedCount: 0,
+        canceledCount: 0,
+      },
+      purchases: [],
+    };
+  }
+
+  const safeLimit = Math.min(100, Math.max(1, Math.floor(Number(limit) || 50)));
+  const safeOffset = Math.max(0, Math.floor(Number(offset) || 0));
+  const cleanStatus = String(status || "all").trim().toLowerCase();
+  const cleanType = String(productType || "all").trim().toLowerCase();
+
+  const conditions = ["user_key = ?1"];
+  const binds = [cleanUser];
+
+  if (cleanStatus && cleanStatus !== "all") {
+    binds.push(cleanStatus);
+    conditions.push(`status = ?${binds.length}`);
+  }
+  if (cleanType === "inapp" || cleanType === "subscription") {
+    binds.push(cleanType);
+    conditions.push(`product_type = ?${binds.length}`);
+  }
+
+  const whereSql = conditions.join(" AND ");
+  const [totalRow, summaryRow, listRes] = await Promise.all([
+    db.prepare(`SELECT COUNT(*) AS cnt FROM iap_purchases WHERE ${whereSql}`).bind(...binds).first(),
+    db
+      .prepare(
+        `SELECT
+           COUNT(*) AS total_count,
+           SUM(CASE WHEN status = 'completed' THEN 1 ELSE 0 END) AS completed_count,
+           SUM(CASE WHEN status = 'pending_payment' THEN 1 ELSE 0 END) AS pending_payment_count,
+           SUM(CASE WHEN status = 'pending_grant' THEN 1 ELSE 0 END) AS pending_grant_count,
+           SUM(CASE WHEN status = 'grant_failed' THEN 1 ELSE 0 END) AS grant_failed_count,
+           SUM(CASE WHEN status = 'canceled' THEN 1 ELSE 0 END) AS canceled_count
+         FROM iap_purchases
+         WHERE user_key = ?1`
+      )
+      .bind(cleanUser)
+      .first(),
+    db
+      .prepare(
+        `SELECT * FROM iap_purchases
+         WHERE ${whereSql}
+         ORDER BY updated_at DESC, id DESC
+         LIMIT ?${binds.length + 1} OFFSET ?${binds.length + 2}`
+      )
+      .bind(...binds, safeLimit, safeOffset)
+      .all(),
+  ]);
+
+  const purchases = (listRes?.results || [])
+    .map((row) => formatIapPurchaseRow(row, { includePurchaseToken }))
+    .filter(Boolean);
+
+  return {
+    total: Number(totalRow?.cnt ?? 0),
+    count: purchases.length,
+    limit: safeLimit,
+    offset: safeOffset,
+    summary: {
+      totalCount: Number(summaryRow?.total_count ?? 0),
+      completedCount: Number(summaryRow?.completed_count ?? 0),
+      pendingPaymentCount: Number(summaryRow?.pending_payment_count ?? 0),
+      pendingGrantCount: Number(summaryRow?.pending_grant_count ?? 0),
+      grantFailedCount: Number(summaryRow?.grant_failed_count ?? 0),
+      canceledCount: Number(summaryRow?.canceled_count ?? 0),
+    },
+    purchases,
+  };
 }
 
 export async function deleteIapPurchaseByTokenInDb(db, purchaseToken) {
