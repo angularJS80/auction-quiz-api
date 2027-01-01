@@ -4,9 +4,20 @@
  * so both `/openapi.json` and `/docs` stay in sync for frontend developers.
  */
 
-export const API_VERSION = "1.89.0";
+export const API_VERSION = "1.90.0";
 
 export const API_CHANGELOG = [
+  {
+    version: "1.90.0",
+    date: "2027-01-01",
+    summary: "관리자 체크박스 일괄 정리 API(`/api/admin/iap/purchases/cleanup`) 추가 및 횟수 미지급 단독 소비(`consumeOnly`)·취소 건 소비 시도(`consumeCanceled`) 옵션 지원",
+    changes: [
+      "POST /api/admin/iap/purchases/cleanup: 체크박스로 선택한 결제(`logIds`, `pendingIds`, `purchaseIds`, `purchaseTokens`, `orderId`)를 일괄 정리. 기본값 `consumeOnly=true`로 횟수 지급 없이 Google Play `:consume`만 단독 실행하고, `consumeCanceled=true` 시 취소·환불(`CANCELED`) 건도 Play `:consume`을 먼저 시도한 뒤 Play 거부(400/404/410) 시 `dbActionOnCanceledFail`('delete' | 'mark_canceled')에 따라 D1 정리",
+      "POST /api/admin/iap/purchases/consume: `consumeOnly`(횟수 미지급 단독 소비), `consumeCanceled`(취소 건도 Play `:consume` 시도), `purchaseIds`, `purchaseTokens` 파라미터 추가 및 `already_consumed` 분기에서 `iap_purchases` 원장 동기화 보완",
+      "DELETE /api/admin/iap/purchases 및 POST /api/admin/iap/purchases/delete: `purchaseIds` 대상 지정과 `consumeOnPlay`(DB 삭제 전 Play `:consume` 실행), `consumeCanceled` 옵션 추가, 미소비 건이 Play 소비 없이 삭제될 때 `stillUnconsumedCount`/`unconsumedWarning` 반환",
+      "GET /api/admin/iap/purchases 및 GET /api/admin/iap/purchases/unconsumed: 각 항목에 `testPurchase`, `canConsume`, `consumedWithoutGrant` 및 `summary.testPurchaseCount` 포함",
+    ],
+  },
   {
     version: "1.89.0",
     date: "2027-01-01",
@@ -4313,7 +4324,7 @@ export function getOpenApiSpec(serverOrigin = "") {
           operationId: "adminListPurchaseHistory",
           summary: "[관리자] 전체 결제(구매) 내역 조회 (메인 원장 통합 조회)",
           description:
-            "전체 또는 특정 사용자(`userKey`)의 메인 구매 원장(`iap_purchases`) 전체를 기준으로 지급 로그(`user_usage_quota_logs`)를 결합하여 일관되게 조회합니다. 스토어 캐시 동기화(`query`, `item_already_owned`, `resume_sync`), 일반 결제 검증, 지급 대기(`pending_grant`), 승인 대기(`pending_payment`), 지급 완료(`completed`), 취소(`canceled`) 건을 모두 포함하며 `refreshPlay=true`를 지원합니다.",
+            "전체 또는 특정 사용자(`userKey`)의 메인 구매 원장(`iap_purchases`) 전체를 기준으로 지급 로그(`user_usage_quota_logs`)를 결합하여 일관되게 조회합니다. 스토어 캐시 동기화(`query`, `item_already_owned`, `resume_sync`), 일반 결제 검증, 지급 대기(`pending_grant`), 승인 대기(`pending_payment`), 지급 완료(`completed`), 취소(`canceled`) 건을 모두 포함하며 `testPurchase`, `canConsume`, `consumedWithoutGrant`, `summary.testPurchaseCount` 및 `refreshPlay=true`를 지원합니다.",
           security: [{ BearerAuth: [] }],
           parameters: [
             { name: "userKey", in: "query", required: false, schema: { type: "string" } },
@@ -4327,7 +4338,7 @@ export function getOpenApiSpec(serverOrigin = "") {
             { name: "offset", in: "query", required: false, schema: { type: "integer", default: 0, minimum: 0 } },
           ],
           responses: {
-            200: { description: "조회 성공 (`summary`, `hasMore`, `purchases[]`)" },
+            200: { description: "조회 성공 (`summary` with `testPurchaseCount`, `hasMore`, `purchases[]`)" },
             400: { description: "잘못된 `quotaKey` 형식" },
             401: { description: "관리자 인증 필요" },
           },
@@ -4335,16 +4346,19 @@ export function getOpenApiSpec(serverOrigin = "") {
         delete: {
           tags: ["System"],
           operationId: "adminDeletePurchaseHistory",
-          summary: "[관리자] 결제(구매) 내역 삭제 (단건/일괄)",
+          summary: "[관리자] 결제(구매) 내역 삭제 (단건/일괄, Play 소비 연동 옵션 지원)",
           description:
-            "`logIds`(또는 `id`/`logId`), `purchaseTokens`(또는 `purchaseToken`), `orderId` 조건으로 구매 내역 로그(`action='grant'`)를 삭제합니다. 기본값(`adjustQuota=false`)은 로그만 삭제하여 테스트/오류 토큰 재테스트가 가능하며, `adjustQuota=true`를 전달하면 지급된 횟수(`remaining_count`, `total_granted_count`) 및 무제한 여부(`is_unlimited`)도 함께 차감 롤백합니다. 가입 기본 지급(`initial_default`)과 사용 차감(`consume`) 로그는 보호됩니다.",
+            "`logIds`(음수 ID는 `pending_grant`), `pendingIds`, `purchaseIds`(`iap_purchases.id`), `purchaseTokens`, `orderId` 조건으로 구매 내역을 삭제합니다. `consumeOnPlay=true`를 전달하면 D1 삭제 전에 Google Play `:consume`을 먼저 시도합니다(`consumeCanceled=true` 기본값으로 취소 건도 Play 소비 시도 후 거부 시 DB 삭제는 계속 진행). `consumeOnPlay=false` 상태에서 미소비 건을 삭제하면 응답에 `stillUnconsumedCount`와 `unconsumedWarning`을 반환합니다. `adjustQuota=true`를 전달하면 지급된 횟수도 함께 차감 롤백합니다.",
           security: [{ BearerAuth: [] }],
           parameters: [
             { name: "logId", in: "query", required: false, schema: { type: "integer" } },
+            { name: "purchaseId", in: "query", required: false, schema: { type: "integer" } },
             { name: "purchaseToken", in: "query", required: false, schema: { type: "string" } },
             { name: "orderId", in: "query", required: false, schema: { type: "string" } },
             { name: "userKey", in: "query", required: false, schema: { type: "string" } },
             { name: "adjustQuota", in: "query", required: false, schema: { type: "boolean", default: false } },
+            { name: "consumeOnPlay", in: "query", required: false, schema: { type: "boolean", default: false }, description: "true면 DB 삭제 전 Google Play :consume 선행 시도" },
+            { name: "consumeCanceled", in: "query", required: false, schema: { type: "boolean", default: true }, description: "consumeOnPlay=true일 때 CANCELED 상태 건도 Play :consume 시도 여부" },
           ],
           requestBody: {
             required: false,
@@ -4355,19 +4369,23 @@ export function getOpenApiSpec(serverOrigin = "") {
                   properties: {
                     logIds: { type: "array", items: { type: "integer" } },
                     logId: { type: "integer" },
+                    pendingIds: { type: "array", items: { type: "integer" } },
+                    purchaseIds: { type: "array", items: { type: "integer" } },
                     purchaseTokens: { type: "array", items: { type: "string" } },
                     purchaseToken: { type: "string" },
                     orderId: { type: "string" },
                     userKey: { type: "string" },
                     adjustQuota: { type: "boolean", default: false },
+                    consumeOnPlay: { type: "boolean", default: false },
+                    consumeCanceled: { type: "boolean", default: true },
                   },
                 },
               },
             },
           },
           responses: {
-            200: { description: "삭제 성공 (`deletedCount`, `deletedIds`, `deletedPurchases`, `quotaAdjusted`, `adjustedQuotas`)" },
-            400: { description: "삭제 대상 조건(`logIds`, `purchaseTokens`, `orderId`) 누락" },
+            200: { description: "삭제 성공 (`deletedCount`, `deletedIds`, `deletedPurchases`, `playConsumeResults`, `stillUnconsumedCount`, `unconsumedWarning`, `quotaAdjusted`, `adjustedQuotas`)" },
+            400: { description: "삭제 대상 조건(`logIds`, `pendingIds`, `purchaseIds`, `purchaseTokens`, `orderId`) 누락" },
             401: { description: "관리자 인증 필요" },
             404: { description: "삭제할 결제 내역을 찾을 수 없음 (`PURCHASE_LOG_NOT_FOUND`)" },
           },
@@ -4389,11 +4407,15 @@ export function getOpenApiSpec(serverOrigin = "") {
                   properties: {
                     logIds: { type: "array", items: { type: "integer" } },
                     logId: { type: "integer" },
+                    pendingIds: { type: "array", items: { type: "integer" } },
+                    purchaseIds: { type: "array", items: { type: "integer" } },
                     purchaseTokens: { type: "array", items: { type: "string" } },
                     purchaseToken: { type: "string" },
                     orderId: { type: "string" },
                     userKey: { type: "string" },
                     adjustQuota: { type: "boolean", default: false },
+                    consumeOnPlay: { type: "boolean", default: false },
+                    consumeCanceled: { type: "boolean", default: true },
                   },
                 },
               },
@@ -4404,6 +4426,47 @@ export function getOpenApiSpec(serverOrigin = "") {
             400: { description: "삭제 대상 조건 누락" },
             401: { description: "관리자 인증 필요" },
             404: { description: "삭제할 결제 내역 없음" },
+          },
+        },
+      },
+      "/api/admin/iap/purchases/cleanup": {
+        post: {
+          tags: ["System"],
+          operationId: "adminCleanupPurchases",
+          summary: "[관리자] 체크박스 선택 결제 일괄 정리 (횟수 미지급 단독 소비 및 취소 건 Play 소비 시도 후 DB 정리)",
+          description:
+            "관리자 UI에서 체크박스로 선택한 결제 건(`logIds`, `pendingIds`, `purchaseIds`, `purchaseTokens`, `orderId`)을 일괄 정리합니다. 기본 동작(`consumeOnly=true`, `consumeCanceled=true`)은 이용 횟수를 지급하지 않고 Google Play `:consume`만 단독 실행하며, 이미 취소·환불(`CANCELED`)된 건도 먼저 Google Play `:consume`을 시도한 뒤 Google Play가 거부(400/404/410)하면 `dbActionOnCanceledFail`('delete' | 'mark_canceled') 설정에 따라 D1에서 안전하게 정리합니다. `PENDING` 상태 건은 자동 보호(skip)됩니다.",
+          security: [{ BearerAuth: [] }],
+          requestBody: {
+            required: false,
+            content: {
+              "application/json": {
+                schema: {
+                  type: "object",
+                  properties: {
+                    logIds: { type: "array", items: { type: "integer" }, maxItems: 50, description: "지급 로그 ID(양수) 또는 pending_grant 음수 ID" },
+                    pendingIds: { type: "array", items: { type: "integer" }, maxItems: 50 },
+                    purchaseIds: { type: "array", items: { type: "integer" }, maxItems: 50, description: "iap_purchases 테이블 PK ID" },
+                    purchaseTokens: { type: "array", items: { type: "string" }, maxItems: 50 },
+                    orderId: { type: "string" },
+                    userKey: { type: "string" },
+                    statusFilter: { type: "string", enum: ["all", "unconsumed", "pending_grant", "canceled"], default: "all", description: "명시적 ID/토큰 미지정 시 조회 대상 필터" },
+                    consumeOnly: { type: "boolean", default: true, description: "true: 이용 횟수 지급 없이 Google Play :consume만 단독 실행" },
+                    consumeCanceled: { type: "boolean", default: true, description: "true: CANCELED/환불 건도 먼저 Google Play :consume을 시도한 뒤 실패 시 DB 정리로 폴백 (별칭: attemptPlayConsumeOnCanceled, attemptCanceledConsume)" },
+                    deleteOnPlaySuccess: { type: "boolean", default: false, description: "true: Play :consume 성공 후 D1 기록까지 함께 삭제 (false면 CONSUMED 상태로 D1 동기화 유지)" },
+                    dbActionOnCanceledFail: { type: "string", enum: ["delete", "mark_canceled"], default: "delete", description: "취소 건 Play :consume 거부 시 D1 처리 방식 ('delete': DB 삭제, 'mark_canceled': status='canceled'로 유지)" },
+                    adjustQuota: { type: "boolean", default: false, description: "D1 삭제 시 이미 지급된 이용 횟수가 있다면 함께 차감 롤백할지 여부" },
+                    limit: { type: "integer", default: 20, minimum: 1, maximum: 50 },
+                    dryRun: { type: "boolean", default: false },
+                  },
+                },
+              },
+            },
+          },
+          responses: {
+            200: { description: "정리 결과 반환 (`summary`, `results[]`, `playErrors[]`, `deletedCount`, `deletedIds`, `quotaAdjusted`)" },
+            400: { description: "잘못된 옵션" },
+            401: { description: "관리자 인증 필요" },
           },
         },
       },
@@ -4430,7 +4493,7 @@ export function getOpenApiSpec(serverOrigin = "") {
           tags: ["System"],
           operationId: "adminListUnconsumedPurchases",
           summary: "[관리자] 미소비 결제 내역 조회 (미지급 건 포함)",
-          description: "전체 또는 특정 사용자(`userKey`)의 미소비 결제 내역을 조회합니다. `alreadyGranted: false` 상태의 미지급 동기화 건(`pending_grant`)도 함께 포함되며 기본값으로 `purchaseToken`은 마스킹됩니다.",
+          description: "전체 또는 특정 사용자(`userKey`)의 미소비 결제 내역을 조회합니다. `alreadyGranted: false` 상태의 미지급 동기화 건(`pending_grant`)도 함께 포함되며 각 항목에 `testPurchase`, `canConsume`, `summary.testPurchaseCount`를 제공합니다. 기본값으로 `purchaseToken`은 마스킹됩니다.",
           security: [{ BearerAuth: [] }],
           parameters: [
             { name: "userKey", in: "query", required: false, schema: { type: "string" } },
@@ -4443,7 +4506,7 @@ export function getOpenApiSpec(serverOrigin = "") {
             { name: "limit", in: "query", required: false, schema: { type: "integer", default: 50, minimum: 1, maximum: 100 } },
           ],
           responses: {
-            200: { description: "조회 성공" },
+            200: { description: "조회 성공 (`summary` with `testPurchaseCount`, `purchases[]`)" },
             401: { description: "관리자 인증 필요" },
           },
         },
@@ -4558,7 +4621,7 @@ export function getOpenApiSpec(serverOrigin = "") {
           operationId: "adminConsumeUnconsumedPurchases",
           summary: "[관리자] 미소비 결제 Google Play 일괄 소비/확정 처리",
           description:
-            "D1에 저장된 미소비 결제 건(`inapp`)을 Google Play에 실시간 상태 확인 후 `:consume` 또는 `:acknowledge` 처리하고 DB `meta_json`을 갱신합니다. `grantPending: true`를 전달하면 미지급(`pending_grant`) 건도 규칙 검증 후 먼저 횟수를 지급한 뒤 소비/확정 처리합니다.",
+            "D1에 저장된 미소비 결제 건(`inapp`)을 Google Play에 실시간 상태 확인 후 `:consume` 또는 `:acknowledge` 처리하고 DB(`iap_purchases`, `user_usage_quota_logs`)를 갱신합니다. `consumeOnly: true`는 횟수 지급 없이 소비만 단독 실행하며(`grantPending: true`와 동시 사용 불가), `consumeCanceled: true`를 전달하면 취소(`CANCELED`) 상태 건에 대해서도 먼저 Google Play `:consume`을 시도합니다. `grantPending: true`를 전달하면 미지급(`pending_grant`) 건도 규칙 검증 후 먼저 횟수를 지급한 뒤 소비/확정 처리합니다.",
           security: [{ BearerAuth: [] }],
           requestBody: {
             required: false,
@@ -4570,9 +4633,13 @@ export function getOpenApiSpec(serverOrigin = "") {
                     mode: { type: "string", enum: ["consume", "acknowledge", "both"], default: "consume", description: "both: 미확정(acknowledge) 및 미소비(consume) 상태를 모두 확인해 누락된 단계를 처리" },
                     dryRun: { type: "boolean", default: false },
                     grantPending: { type: "boolean", default: false, description: "true면 미지급(pending_grant) 건도 먼저 횟수 지급 후 소비/확정 처리" },
+                    consumeOnly: { type: "boolean", default: false, description: "true면 이용 횟수 지급 없이 Google Play 소비/확정만 단독 실행 (`grantPending: true`와 동시 지정 시 400 오류)" },
+                    consumeCanceled: { type: "boolean", default: false, description: "true면 CANCELED 상태 건도 Google Play :consume 시도 대상에 포함 (별칭: attemptCanceledConsume, includeCanceled)" },
                     userKey: { type: "string" },
                     logIds: { type: "array", items: { type: "integer" }, maxItems: 50 },
                     pendingIds: { type: "array", items: { type: "integer" }, maxItems: 50 },
+                    purchaseIds: { type: "array", items: { type: "integer" }, maxItems: 50 },
+                    purchaseTokens: { type: "array", items: { type: "string" }, maxItems: 50 },
                     limit: { type: "integer", default: 20, minimum: 1, maximum: 50 },
                   },
                 },
@@ -4581,6 +4648,7 @@ export function getOpenApiSpec(serverOrigin = "") {
           },
           responses: {
             200: { description: "일괄 처리 결과 반환 (`summary`, `results[]`)" },
+            400: { description: "잘못된 옵션 조합 (`INVALID_OPTIONS`)" },
             401: { description: "관리자 인증 필요" },
           },
         },

@@ -165,7 +165,6 @@ import {
   findGrantedPurchasesByTokensFromDb,
   getIapPurchaseByTokenInDb,
   getIapPurchaseByTokenOrOrderIdInDb,
-  getPendingIapPurchasesByIdsFromDb,
   getUserUsageQuotaFromDb,
   grantUserUsageQuotaInDb,
   listAdminPurchaseHistoryFromDb,
@@ -178,6 +177,7 @@ import {
   normalizeConsumptionState,
   normalizeIapSyncSource,
   normalizeQuotaKey,
+  resolveAdminPurchaseTargetsFromDb,
   resolveEffectiveIapProductRuleFromDb,
   resolveMinInitialQuotaCountFromDb,
   updatePendingIapPurchaseInDb,
@@ -4809,6 +4809,7 @@ export default {
             meta: {
               verificationStatus,
               ruleKey: rule.matchedKey || sku,
+              testPurchase: Boolean(verifiedPurchase?.testPurchase),
               playFinalize,
             },
           }).catch((err) => {
@@ -5517,6 +5518,7 @@ export default {
             meta: {
               apiSource: verified.apiSource,
               offerTags: verified.offerTags,
+              testPurchase: Boolean(verified.testPurchase),
               ...(usageLimit?.quotaKey ? { quotaKey: usageLimit.quotaKey } : {}),
             },
           }).catch((dbErr) => {
@@ -5741,6 +5743,7 @@ export default {
                   purchaseState: verified.purchaseState ?? null,
                   consumptionState: verified.consumptionState ?? null,
                   acknowledgementState: verified.acknowledgementState ?? null,
+                  testPurchase: Boolean(verified.testPurchase),
                   playCheckedAt: nowIso,
                   ...(consumption.isConsumed ? { consumedAt: nowIso } : {}),
                   ...(acknowledgement.isAcknowledged ? { acknowledgedAt: nowIso } : {}),
@@ -5768,6 +5771,9 @@ export default {
                       ? "completed"
                       : "pending_grant",
                 source: row.source || "unconsumed_refresh",
+                meta: {
+                  testPurchase: Boolean(verified.testPurchase),
+                },
               }).catch(() => null);
               refreshedPlayCount += 1;
             } catch (err) {
@@ -6049,6 +6055,7 @@ export default {
               meta: {
                 apiSource: verified.apiSource,
                 offerTags: verified.offerTags,
+                testPurchase: Boolean(verified.testPurchase),
                 ...(pendingMsg ? { userMessage: pendingMsg } : {}),
                 ...(usageLimit?.quotaKey ? { quotaKey: usageLimit.quotaKey } : {}),
               },
@@ -6115,6 +6122,12 @@ export default {
               grantedAt: grantedToCurrentUser ? existingLog.created_at || null : null,
               pendingSynced: Boolean(pendingRecord),
               pendingId: pendingRecord?.id ?? pendingRecord?.pendingId ?? null,
+              testPurchase: Boolean(verified.testPurchase),
+              canConsume:
+                !isPendingPurchase &&
+                !isCanceledPurchase &&
+                !consumption.isConsumed &&
+                verified.productType !== "subscription",
               needsGrant: !isPendingPurchase && !isCanceledPurchase && verified.isCompleted && !consumption.isConsumed && !alreadyGranted,
               message: pendingMsg,
               userMessage: pendingMsg,
@@ -13008,6 +13021,7 @@ export default {
                   purchaseState: verified.purchaseState ?? null,
                   consumptionState: verified.consumptionState ?? null,
                   acknowledgementState: verified.acknowledgementState ?? null,
+                  testPurchase: Boolean(verified.testPurchase),
                   playCheckedAt: nowIso,
                   ...(consumption.isConsumed ? { consumedAt: nowIso } : {}),
                   ...(acknowledgement.isAcknowledged ? { acknowledgedAt: nowIso } : {}),
@@ -13038,6 +13052,9 @@ export default {
                       ? "completed"
                       : "pending_grant",
                 source: row.source || "admin_unconsumed_refresh",
+                meta: {
+                  testPurchase: Boolean(verified.testPurchase),
+                },
               }).catch(() => null);
               refreshedPlayCount += 1;
             } catch (err) {
@@ -13103,6 +13120,25 @@ export default {
         const userKey = String(safeBody.userKey ?? safeBody.user_key ?? "").trim() || null;
         const limit = Math.min(50, Math.max(1, Math.floor(Number(safeBody.limit) || 20)));
         const grantPending = safeBody.grantPending === true || safeBody.grant_pending === true;
+        const consumeOnly = safeBody.consumeOnly === true || safeBody.consume_only === true;
+        const consumeCanceled =
+          safeBody.consumeCanceled === true ||
+          safeBody.consume_canceled === true ||
+          safeBody.attemptCanceledConsume === true ||
+          safeBody.attempt_canceled_consume === true ||
+          safeBody.includeCanceled === true;
+
+        if (grantPending && consumeOnly) {
+          return jsonResponse(
+            {
+              ok: false,
+              code: "INVALID_OPTIONS",
+              error: "grantPending과 consumeOnly는 동시에 true로 지정할 수 없습니다.",
+            },
+            400
+          );
+        }
+
         const rawIds = Array.isArray(safeBody.logIds)
           ? safeBody.logIds.map((id) => Math.floor(Number(id))).filter((n) => Number.isFinite(n) && n !== 0)
           : [];
@@ -13115,31 +13151,51 @@ export default {
               : []),
           ])
         ).slice(0, 50);
+        const purchaseIds = Array.isArray(safeBody.purchaseIds)
+          ? Array.from(
+              new Set(
+                safeBody.purchaseIds
+                  .map((id) => Math.abs(Math.floor(Number(id))))
+                  .filter((n) => Number.isFinite(n) && n > 0)
+              )
+            ).slice(0, 50)
+          : [];
+        const purchaseTokens = Array.isArray(safeBody.purchaseTokens)
+          ? Array.from(
+              new Set(
+                safeBody.purchaseTokens
+                  .map((t) => String(t ?? "").trim())
+                  .filter((t) => t.length > 0 && t.length <= 2048)
+              )
+            ).slice(0, 50)
+          : [];
 
         let targetRows = [];
-        if (logIds.length > 0 || pendingIds.length > 0) {
-          if (logIds.length > 0) {
-            const placeholders = logIds.map((_, idx) => `?${idx + 1}`).join(", ");
-            const res = await env.DB
-              .prepare(
-                `SELECT * FROM user_usage_quota_logs
-                 WHERE id IN (${placeholders}) AND action = 'grant' AND purchase_token IS NOT NULL
-                 ORDER BY id DESC`
-              )
-              .bind(...logIds)
-              .all();
-            targetRows.push(...(res?.results || []).map((r) => ({ ...r, __recordType: "quota_log" })));
-          }
-          if (pendingIds.length > 0) {
-            const pRows = await getPendingIapPurchasesByIdsFromDb(env.DB, pendingIds);
-            targetRows.push(...pRows.map((r) => ({ ...r, __recordType: "pending_grant" })));
-          }
+        if (logIds.length > 0 || pendingIds.length > 0 || purchaseIds.length > 0 || purchaseTokens.length > 0) {
+          targetRows = await resolveAdminPurchaseTargetsFromDb(env.DB, {
+            logIds,
+            pendingIds,
+            purchaseIds,
+            purchaseTokens,
+            userKey,
+            limit,
+          });
+        } else if (consumeCanceled) {
+          const listed = await listAdminPurchaseHistoryFromDb(env.DB, {
+            userKey,
+            productType: "inapp",
+            status: "canceled",
+            includePendingGrant: true,
+            includePurchaseToken: true,
+            limit,
+          });
+          targetRows = listed.rawRows;
         } else {
           const listed = await listUnconsumedPurchasesFromDb(env.DB, {
             userKey,
             productType: "inapp",
             includeConsumed: mode === "acknowledge" || mode === "both",
-            includePendingGrant: grantPending,
+            includePendingGrant: grantPending || consumeOnly,
             includePurchaseToken: true,
             limit,
           });
@@ -13154,42 +13210,48 @@ export default {
 
         for (const rawRow of targetRows) {
           let row = rawRow;
-          const isPending = row?.__recordType === "pending_grant";
+          let grantLogId =
+            row?.__grantLogId ?? (row?.__recordType === "quota_log" ? Number(row.id) : null);
+          const isPending = row?.__recordType === "pending_grant" || !grantLogId;
+          const purchaseId = row?.__purchaseId ? Number(row.__purchaseId) : isPending ? Number(row?.id ?? 0) : null;
           const tok = row?.purchase_token ? String(row.purchase_token).trim() : "";
           const sku = row?.sku ? String(row.sku).trim() : "";
-          let logId = isPending ? -Number(row?.id ?? 0) : Number(row?.id ?? 0);
-          if (!tok || !sku) {
+          let logId = grantLogId || -Number(purchaseId || row?.id || 0);
+          if (!tok || tok.startsWith("order:") || !sku) {
             skippedCount += 1;
             results.push({
               logId,
+              purchaseId,
               sku: sku || null,
               orderId: row?.order_id || null,
               purchaseTokenMasked: maskPurchaseToken(tok),
               status: "skipped",
-              reason: !tok ? "missing_purchase_token" : "missing_sku",
+              reason: !tok || tok.startsWith("order:") ? "missing_purchase_token" : "missing_sku",
             });
             continue;
           }
 
-          if (isPending) {
+          if (isPending && !consumeOnly) {
             if (!grantPending) {
               skippedCount += 1;
               results.push({
                 logId,
-                pendingId: Number(row.id),
+                purchaseId,
+                pendingId: purchaseId || Number(row.id),
                 recordType: "pending_grant",
                 sku,
                 orderId: row?.order_id || null,
                 purchaseTokenMasked: maskPurchaseToken(tok),
                 status: "skipped",
-                reason: "not_granted_yet_use_grantPending",
+                reason: "not_granted_yet_use_grantPending_or_consumeOnly",
               });
               continue;
             }
             if (dryRun) {
               results.push({
                 logId,
-                pendingId: Number(row.id),
+                purchaseId,
+                pendingId: purchaseId || Number(row.id),
                 recordType: "pending_grant",
                 sku,
                 orderId: row?.order_id || null,
@@ -13238,25 +13300,34 @@ export default {
                   ruleSource: rule.ruleSource,
                   matchedKey: rule.matchedKey || resolvedSku,
                   matchedBy: rule.matchedBy || "productId",
+                  testPurchase: Boolean(verifiedForGrant.testPurchase),
                   purchaseState: verifiedForGrant.purchaseState ?? null,
                   consumptionState: verifiedForGrant.consumptionState ?? null,
                   acknowledgementState: verifiedForGrant.acknowledgementState ?? null,
                 },
               });
               if (granted?.log?.id) {
-                logId = Number(granted.log.id);
-                row = { ...row, id: logId, product_type: verifiedForGrant.productType, __recordType: "quota_log" };
+                grantLogId = Number(granted.log.id);
+                logId = grantLogId;
+                row = {
+                  ...row,
+                  id: logId,
+                  product_type: verifiedForGrant.productType,
+                  __recordType: "quota_log",
+                  __grantLogId: grantLogId,
+                };
               }
             } catch (grantErr) {
               failedCount += 1;
               const gMsg = grantErr instanceof Error ? grantErr.message : String(grantErr);
-              await updatePendingIapPurchaseInDb(env.DB, row.id, {
+              await updatePendingIapPurchaseInDb(env.DB, purchaseId || row.id, {
                 lastErrorCode: grantErr?.code || "ADMIN_GRANT_FAILED",
                 lastError: gMsg,
               }).catch(() => null);
               results.push({
                 logId,
-                pendingId: Number(row.id),
+                purchaseId,
+                pendingId: purchaseId || Number(row.id),
                 recordType: "pending_grant",
                 sku,
                 orderId: row?.order_id || null,
@@ -13279,13 +13350,53 @@ export default {
             const consumption = normalizeConsumptionState(verified.consumptionState);
             const acknowledgement = normalizeAcknowledgementState(verified.acknowledgementState);
             const nowIso = new Date().toISOString();
+            const resolvedSku = verified.sku || sku;
+            const resolvedOrderId = row.order_id || verified.orderId || null;
+
+            const syncLedgerRow = async ({
+              status: nextStatus = "completed",
+              consumptionState: nextCons = verified.consumptionState ?? null,
+              acknowledgementState: nextAck = verified.acknowledgementState ?? null,
+              purchaseState: nextPState = verified.purchaseState ?? "PURCHASED",
+              isCompleted: nextCompleted = Boolean(verified.isCompleted),
+              lastErrorCode = null,
+              lastError = null,
+              extraMeta = {},
+            } = {}) => {
+              if (!row?.user_key) return;
+              await upsertIapPurchaseInDb(env.DB, {
+                userKey: row.user_key,
+                purchaseToken: tok,
+                sku: resolvedSku,
+                productType: verified.productType || row.product_type || "inapp",
+                orderId: resolvedOrderId,
+                purchaseOptionId: verified.purchaseOptionId || row.purchase_option_id || null,
+                basePlanId: verified.basePlanId || row.base_plan_id || null,
+                offerId: verified.offerId || row.offer_id || null,
+                quantity: verified.quantity || row.quantity || 1,
+                purchaseState: nextPState,
+                consumptionState: nextCons,
+                acknowledgementState: nextAck,
+                isCompleted: nextCompleted,
+                status: nextStatus,
+                source: consumeOnly && !grantLogId ? "admin_consume_only" : "admin_consume",
+                lastErrorCode,
+                lastError,
+                meta: {
+                  testPurchase: Boolean(verified.testPurchase),
+                  ...(consumeOnly && !grantLogId ? { consumedWithoutGrant: true } : {}),
+                  ...extraMeta,
+                },
+              }).catch(() => null);
+            };
 
             if (isPurchasePending(verified.purchaseState)) {
               skippedCount += 1;
               results.push({
                 logId,
-                sku,
-                orderId: row.order_id || verified.orderId || null,
+                purchaseId,
+                sku: resolvedSku,
+                orderId: resolvedOrderId,
                 purchaseTokenMasked: maskPurchaseToken(tok),
                 status: "skipped",
                 reason: "purchase_still_pending:PENDING",
@@ -13298,8 +13409,9 @@ export default {
               skippedCount += 1;
               results.push({
                 logId,
-                sku,
-                orderId: row.order_id || verified.orderId || null,
+                purchaseId,
+                sku: resolvedSku,
+                orderId: resolvedOrderId,
                 purchaseTokenMasked: maskPurchaseToken(tok),
                 status: "skipped",
                 reason: "subscription_not_consumable",
@@ -13308,19 +13420,27 @@ export default {
             }
 
             if (mode === "consume" && consumption.isConsumed) {
-              await updatePurchaseLogMetaInDb(env.DB, logId, {
-                purchaseState: verified.purchaseState ?? null,
-                consumptionState: verified.consumptionState ?? null,
-                acknowledgementState: verified.acknowledgementState ?? null,
-                playCheckedAt: nowIso,
-                consumedAt: nowIso,
+              if (grantLogId && grantLogId > 0) {
+                await updatePurchaseLogMetaInDb(env.DB, grantLogId, {
+                  purchaseState: verified.purchaseState ?? null,
+                  consumptionState: verified.consumptionState ?? null,
+                  acknowledgementState: verified.acknowledgementState ?? null,
+                  playCheckedAt: nowIso,
+                  consumedAt: nowIso,
+                }).catch(() => null);
+              }
+              await syncLedgerRow({
+                status: isPurchaseCanceled(verified.purchaseState) ? "canceled" : "completed",
+                extraMeta: { consumedAt: nowIso },
               });
               alreadyDoneCount += 1;
               results.push({
                 logId,
-                sku,
-                orderId: row.order_id || verified.orderId || null,
+                purchaseId,
+                sku: resolvedSku,
+                orderId: resolvedOrderId,
                 purchaseTokenMasked: maskPurchaseToken(tok),
+                quotaGranted: Boolean(grantLogId) && !consumeOnly,
                 status: "already_consumed",
                 consumptionState: verified.consumptionState,
                 acknowledgementState: verified.acknowledgementState,
@@ -13330,19 +13450,27 @@ export default {
             }
 
             if (mode === "acknowledge" && acknowledgement.isAcknowledged) {
-              await updatePurchaseLogMetaInDb(env.DB, logId, {
-                purchaseState: verified.purchaseState ?? null,
-                consumptionState: verified.consumptionState ?? null,
-                acknowledgementState: verified.acknowledgementState ?? null,
-                playCheckedAt: nowIso,
-                acknowledgedAt: nowIso,
+              if (grantLogId && grantLogId > 0) {
+                await updatePurchaseLogMetaInDb(env.DB, grantLogId, {
+                  purchaseState: verified.purchaseState ?? null,
+                  consumptionState: verified.consumptionState ?? null,
+                  acknowledgementState: verified.acknowledgementState ?? null,
+                  playCheckedAt: nowIso,
+                  acknowledgedAt: nowIso,
+                }).catch(() => null);
+              }
+              await syncLedgerRow({
+                status: isPurchaseCanceled(verified.purchaseState) ? "canceled" : "completed",
+                extraMeta: { acknowledgedAt: nowIso },
               });
               alreadyDoneCount += 1;
               results.push({
                 logId,
-                sku,
-                orderId: row.order_id || verified.orderId || null,
+                purchaseId,
+                sku: resolvedSku,
+                orderId: resolvedOrderId,
                 purchaseTokenMasked: maskPurchaseToken(tok),
+                quotaGranted: Boolean(grantLogId) && !consumeOnly,
                 status: "already_acknowledged",
                 consumptionState: verified.consumptionState,
                 acknowledgementState: verified.acknowledgementState,
@@ -13351,20 +13479,28 @@ export default {
             }
 
             if (mode === "both" && consumption.isConsumed && acknowledgement.isAcknowledged) {
-              await updatePurchaseLogMetaInDb(env.DB, logId, {
-                purchaseState: verified.purchaseState ?? null,
-                consumptionState: verified.consumptionState ?? null,
-                acknowledgementState: verified.acknowledgementState ?? null,
-                playCheckedAt: nowIso,
-                consumedAt: nowIso,
-                acknowledgedAt: nowIso,
+              if (grantLogId && grantLogId > 0) {
+                await updatePurchaseLogMetaInDb(env.DB, grantLogId, {
+                  purchaseState: verified.purchaseState ?? null,
+                  consumptionState: verified.consumptionState ?? null,
+                  acknowledgementState: verified.acknowledgementState ?? null,
+                  playCheckedAt: nowIso,
+                  consumedAt: nowIso,
+                  acknowledgedAt: nowIso,
+                }).catch(() => null);
+              }
+              await syncLedgerRow({
+                status: isPurchaseCanceled(verified.purchaseState) ? "canceled" : "completed",
+                extraMeta: { consumedAt: nowIso, acknowledgedAt: nowIso },
               });
               alreadyDoneCount += 1;
               results.push({
                 logId,
-                sku,
-                orderId: row.order_id || verified.orderId || null,
+                purchaseId,
+                sku: resolvedSku,
+                orderId: resolvedOrderId,
                 purchaseTokenMasked: maskPurchaseToken(tok),
+                quotaGranted: Boolean(grantLogId) && !consumeOnly,
                 status: "already_processed",
                 consumptionState: verified.consumptionState,
                 acknowledgementState: verified.acknowledgementState,
@@ -13373,17 +13509,106 @@ export default {
             }
 
             if (!verified.isCompleted) {
-              await updatePurchaseLogMetaInDb(env.DB, logId, {
-                purchaseState: verified.purchaseState ?? null,
-                consumptionState: verified.consumptionState ?? null,
-                acknowledgementState: verified.acknowledgementState ?? null,
-                playCheckedAt: nowIso,
-              });
+              if (
+                consumeCanceled &&
+                isPurchaseCanceled(verified.purchaseState) &&
+                verified.productType !== "subscription" &&
+                mode !== "acknowledge"
+              ) {
+                if (dryRun) {
+                  results.push({
+                    logId,
+                    purchaseId,
+                    sku: resolvedSku,
+                    orderId: resolvedOrderId,
+                    purchaseTokenMasked: maskPurchaseToken(tok),
+                    status: "would_attempt_canceled_consume",
+                    purchaseState: verified.purchaseState,
+                  });
+                  continue;
+                }
+                try {
+                  const consCanceled = await consumeGooglePlayProductPurchase(env, {
+                    sku: resolvedSku,
+                    purchaseToken: tok,
+                  });
+                  await syncLedgerRow({
+                    status: "canceled",
+                    purchaseState: "CANCELED",
+                    consumptionState: consCanceled.consumptionState,
+                    acknowledgementState: consCanceled.acknowledgementState,
+                    isCompleted: false,
+                    extraMeta: { consumedAt: nowIso, playConsumeAttemptedOnCanceled: true },
+                  });
+                  processedCount += 1;
+                  results.push({
+                    logId,
+                    purchaseId,
+                    sku: consCanceled.sku || resolvedSku,
+                    orderId: resolvedOrderId,
+                    purchaseTokenMasked: maskPurchaseToken(tok),
+                    playConsumeAttempted: true,
+                    playConsumeSucceeded: true,
+                    quotaGranted: false,
+                    status: "consumed_canceled",
+                    consumptionState: consCanceled.consumptionState,
+                    acknowledgementState: consCanceled.acknowledgementState,
+                  });
+                  continue;
+                } catch (canceledConsumeErr) {
+                  const cMsg =
+                    canceledConsumeErr instanceof Error
+                      ? canceledConsumeErr.message
+                      : String(canceledConsumeErr);
+                  await syncLedgerRow({
+                    status: "canceled",
+                    purchaseState: "CANCELED",
+                    isCompleted: false,
+                    lastErrorCode: "PURCHASE_CANCELED",
+                    lastError: cMsg,
+                    extraMeta: { playConsumeAttemptedOnCanceled: true, playConsumeError: cMsg },
+                  });
+                  failedCount += 1;
+                  results.push({
+                    logId,
+                    purchaseId,
+                    sku: resolvedSku,
+                    orderId: resolvedOrderId,
+                    purchaseTokenMasked: maskPurchaseToken(tok),
+                    playConsumeAttempted: true,
+                    playConsumeSucceeded: false,
+                    quotaGranted: false,
+                    status: "canceled_consume_failed",
+                    code: canceledConsumeErr?.code || "PURCHASE_CANCELED",
+                    error: cMsg,
+                  });
+                  continue;
+                }
+              }
+
+              if (grantLogId && grantLogId > 0) {
+                await updatePurchaseLogMetaInDb(env.DB, grantLogId, {
+                  purchaseState: verified.purchaseState ?? null,
+                  consumptionState: verified.consumptionState ?? null,
+                  acknowledgementState: verified.acknowledgementState ?? null,
+                  playCheckedAt: nowIso,
+                }).catch(() => null);
+              }
+              if (isPurchaseCanceled(verified.purchaseState)) {
+                await syncLedgerRow({
+                  status: "canceled",
+                  purchaseState: "CANCELED",
+                  isCompleted: false,
+                  lastErrorCode: "PURCHASE_CANCELED",
+                  lastError: "취소 또는 환불된 결제 건입니다.",
+                });
+              }
               skippedCount += 1;
               results.push({
                 logId,
-                sku,
-                orderId: row.order_id || verified.orderId || null,
+                purchaseId,
+                sku: resolvedSku,
+                orderId: resolvedOrderId,
                 purchaseTokenMasked: maskPurchaseToken(tok),
                 status: "skipped",
                 reason: `purchase_not_completed:${verified.purchaseState}`,
@@ -13394,11 +13619,13 @@ export default {
             if (dryRun) {
               results.push({
                 logId,
-                sku,
-                orderId: row.order_id || verified.orderId || null,
+                purchaseId,
+                sku: resolvedSku,
+                orderId: resolvedOrderId,
                 purchaseTokenMasked: maskPurchaseToken(tok),
                 status: "would_process",
                 mode,
+                consumeOnly,
                 purchaseState: verified.purchaseState,
                 consumptionState: verified.consumptionState,
                 isConsumed: consumption.isConsumed,
@@ -13410,24 +13637,33 @@ export default {
 
             if (mode === "acknowledge") {
               const ack = await acknowledgeGooglePlayPurchase(env, {
-                sku: verified.sku || sku,
+                sku: resolvedSku,
                 productType: verified.productType,
                 purchaseToken: tok,
               });
-              await updatePurchaseLogMetaInDb(env.DB, logId, {
-                purchaseState: verified.purchaseState ?? null,
-                consumptionState: verified.consumptionState ?? null,
+              if (grantLogId && grantLogId > 0) {
+                await updatePurchaseLogMetaInDb(env.DB, grantLogId, {
+                  purchaseState: verified.purchaseState ?? null,
+                  consumptionState: verified.consumptionState ?? null,
+                  acknowledgementState: ack.acknowledgementState,
+                  acknowledgedAt: nowIso,
+                  playCheckedAt: nowIso,
+                }).catch(() => null);
+              }
+              await syncLedgerRow({
                 acknowledgementState: ack.acknowledgementState,
-                acknowledgedAt: nowIso,
-                playCheckedAt: nowIso,
+                status: "completed",
+                extraMeta: { acknowledgedAt: nowIso },
               });
               if (ack.alreadyAcknowledged) alreadyDoneCount += 1;
               else processedCount += 1;
               results.push({
                 logId,
+                purchaseId,
                 sku: ack.sku,
-                orderId: row.order_id || verified.orderId || null,
+                orderId: resolvedOrderId,
                 purchaseTokenMasked: maskPurchaseToken(tok),
+                quotaGranted: Boolean(grantLogId) && !consumeOnly,
                 status: ack.alreadyAcknowledged ? "already_acknowledged" : "acknowledged",
                 acknowledgementState: ack.acknowledgementState,
               });
@@ -13438,7 +13674,7 @@ export default {
 
               if (!acknowledgement.isAcknowledged) {
                 const ack = await acknowledgeGooglePlayPurchase(env, {
-                  sku: verified.sku || sku,
+                  sku: resolvedSku,
                   productType: verified.productType,
                   purchaseToken: tok,
                 });
@@ -13448,7 +13684,7 @@ export default {
 
               if (!consumption.isConsumed && row.product_type !== "subscription") {
                 const cons = await consumeGooglePlayProductPurchase(env, {
-                  sku: verified.sku || sku,
+                  sku: resolvedSku,
                   purchaseToken: tok,
                 });
                 nextConsState = cons.consumptionState;
@@ -13456,89 +13692,74 @@ export default {
                 if (!cons.alreadyConsumed) didActions.push("consumed");
               }
 
-              await updatePurchaseLogMetaInDb(env.DB, logId, {
-                purchaseState: verified.purchaseState ?? null,
+              if (grantLogId && grantLogId > 0) {
+                await updatePurchaseLogMetaInDb(env.DB, grantLogId, {
+                  purchaseState: verified.purchaseState ?? null,
+                  consumptionState: nextConsState ?? null,
+                  acknowledgementState: nextAckState ?? null,
+                  playCheckedAt: nowIso,
+                  ...(normalizeConsumptionState(nextConsState).isConsumed ? { consumedAt: nowIso } : {}),
+                  ...(normalizeAcknowledgementState(nextAckState).isAcknowledged ? { acknowledgedAt: nowIso } : {}),
+                  playFinalizeStatus: didActions.length > 0 ? "succeeded" : "already_done",
+                  playFinalizeError: null,
+                }).catch(() => null);
+              }
+              await syncLedgerRow({
                 consumptionState: nextConsState ?? null,
                 acknowledgementState: nextAckState ?? null,
-                playCheckedAt: nowIso,
-                ...(normalizeConsumptionState(nextConsState).isConsumed ? { consumedAt: nowIso } : {}),
-                ...(normalizeAcknowledgementState(nextAckState).isAcknowledged ? { acknowledgedAt: nowIso } : {}),
-                playFinalizeStatus: didActions.length > 0 ? "succeeded" : "already_done",
-                playFinalizeError: null,
-              });
-              await upsertIapPurchaseInDb(env.DB, {
-                userKey: row.user_key,
-                purchaseToken: tok,
-                sku: verified.sku || sku,
-                productType: verified.productType || row.product_type || "inapp",
-                orderId: row.order_id || verified.orderId || null,
-                purchaseOptionId: verified.purchaseOptionId || null,
-                basePlanId: verified.basePlanId || null,
-                offerId: verified.offerId || null,
-                quantity: verified.quantity || 1,
-                purchaseState: verified.purchaseState || "PURCHASED",
-                consumptionState: nextConsState ?? null,
-                acknowledgementState: nextAckState ?? null,
-                isCompleted: true,
                 status: "completed",
-                source: "admin_consume",
-                lastErrorCode: null,
-                lastError: null,
-              }).catch(() => null);
+                extraMeta: {
+                  ...(normalizeConsumptionState(nextConsState).isConsumed ? { consumedAt: nowIso } : {}),
+                  ...(normalizeAcknowledgementState(nextAckState).isAcknowledged ? { acknowledgedAt: nowIso } : {}),
+                },
+              });
 
               if (didActions.length > 0) processedCount += 1;
               else alreadyDoneCount += 1;
 
               results.push({
                 logId,
-                sku: verified.sku || sku,
-                orderId: row.order_id || verified.orderId || null,
+                purchaseId,
+                sku: resolvedSku,
+                orderId: resolvedOrderId,
                 purchaseTokenMasked: maskPurchaseToken(tok),
+                quotaGranted: Boolean(grantLogId) && !consumeOnly,
                 status: didActions.length > 0 ? didActions.join("+") : "already_processed",
                 consumptionState: nextConsState,
                 acknowledgementState: nextAckState,
               });
             } else {
               const cons = await consumeGooglePlayProductPurchase(env, {
-                sku: verified.sku || sku,
+                sku: resolvedSku,
                 purchaseToken: tok,
               });
-              await updatePurchaseLogMetaInDb(env.DB, logId, {
-                purchaseState: verified.purchaseState ?? null,
+              if (grantLogId && grantLogId > 0) {
+                await updatePurchaseLogMetaInDb(env.DB, grantLogId, {
+                  purchaseState: verified.purchaseState ?? null,
+                  consumptionState: cons.consumptionState,
+                  acknowledgementState: cons.acknowledgementState,
+                  consumedAt: nowIso,
+                  acknowledgedAt: nowIso,
+                  playFinalizeStatus: cons.alreadyConsumed ? "already_done" : "succeeded",
+                  playFinalizeError: null,
+                  playCheckedAt: nowIso,
+                }).catch(() => null);
+              }
+              await syncLedgerRow({
                 consumptionState: cons.consumptionState,
                 acknowledgementState: cons.acknowledgementState,
-                consumedAt: nowIso,
-                acknowledgedAt: nowIso,
-                playFinalizeStatus: cons.alreadyConsumed ? "already_done" : "succeeded",
-                playFinalizeError: null,
-                playCheckedAt: nowIso,
-              });
-              await upsertIapPurchaseInDb(env.DB, {
-                userKey: row.user_key,
-                purchaseToken: tok,
-                sku: cons.sku || verified.sku || sku,
-                productType: verified.productType || row.product_type || "inapp",
-                orderId: row.order_id || verified.orderId || null,
-                purchaseOptionId: verified.purchaseOptionId || null,
-                basePlanId: verified.basePlanId || null,
-                offerId: verified.offerId || null,
-                quantity: verified.quantity || 1,
-                purchaseState: verified.purchaseState || "PURCHASED",
-                consumptionState: cons.consumptionState,
-                acknowledgementState: cons.acknowledgementState,
-                isCompleted: true,
                 status: "completed",
-                source: "admin_consume",
-                lastErrorCode: null,
-                lastError: null,
-              }).catch(() => null);
+                extraMeta: { consumedAt: nowIso, acknowledgedAt: nowIso },
+              });
               if (cons.alreadyConsumed) alreadyDoneCount += 1;
               else processedCount += 1;
               results.push({
                 logId,
-                sku: cons.sku,
-                orderId: row.order_id || verified.orderId || null,
+                purchaseId,
+                sku: cons.sku || resolvedSku,
+                orderId: resolvedOrderId,
                 purchaseTokenMasked: maskPurchaseToken(tok),
+                quotaGranted: Boolean(grantLogId) && !consumeOnly,
                 status: cons.alreadyConsumed ? "already_consumed" : "consumed",
                 consumptionState: cons.consumptionState,
                 acknowledgementState: cons.acknowledgementState,
@@ -13555,16 +13776,17 @@ export default {
                 sku,
                 productType: row.product_type || "inapp",
                 orderId: row.order_id || null,
-                purchaseState: "PURCHASED",
-                isCompleted: true,
-                status: "grant_failed",
-                source: "admin_consume",
+                purchaseState: row.purchase_state || "PURCHASED",
+                isCompleted: row.status !== "canceled",
+                status: row.status === "canceled" ? "canceled" : "grant_failed",
+                source: consumeOnly ? "admin_consume_only" : "admin_consume",
                 lastErrorCode: errCode,
                 lastError: errMsg,
               }).catch(() => null);
             }
             results.push({
               logId,
+              purchaseId,
               sku,
               orderId: row?.order_id || null,
               purchaseTokenMasked: maskPurchaseToken(tok),
@@ -13580,6 +13802,8 @@ export default {
             ok: true,
             mode,
             dryRun,
+            consumeOnly,
+            consumeCanceled,
             summary: {
               targetCount: targetRows.length,
               processedCount,
@@ -13597,6 +13821,596 @@ export default {
           {
             ok: false,
             error: "미소비 결제 일괄 처리 중 오류가 발생했습니다.",
+            detail: err instanceof Error ? err.message : String(err),
+          },
+          500
+        );
+      }
+    }
+
+    if (url.pathname === "/api/admin/iap/purchases/cleanup" && request.method === "POST") {
+      try {
+        const body = await request.json().catch(() => ({}));
+        const safeBody = body && typeof body === "object" && !Array.isArray(body) ? body : {};
+        const dryRun = safeBody.dryRun === true;
+        const userKey = String(safeBody.userKey ?? safeBody.user_key ?? "").trim() || null;
+        const limit = Math.min(50, Math.max(1, Math.floor(Number(safeBody.limit) || 20)));
+        const consumeOnly = safeBody.consumeOnly !== false && safeBody.consume_only !== false;
+        const consumeCanceled =
+          safeBody.consumeCanceled !== false &&
+          safeBody.consume_canceled !== false &&
+          safeBody.attemptPlayConsumeOnCanceled !== false &&
+          safeBody.attemptCanceledConsume !== false;
+        const deleteOnPlaySuccess =
+          safeBody.deleteOnPlaySuccess === true || safeBody.delete_on_play_success === true;
+        const rawDbAction = String(
+          safeBody.dbActionOnCanceledFail ?? safeBody.db_action_on_canceled_fail ?? "delete"
+        )
+          .trim()
+          .toLowerCase();
+        const dbActionOnCanceledFail = rawDbAction === "mark_canceled" ? "mark_canceled" : "delete";
+        const adjustQuota = safeBody.adjustQuota === true || safeBody.adjust_quota === true;
+
+        const rawIds = [
+          ...(Array.isArray(safeBody.logIds) ? safeBody.logIds : []),
+          ...(Array.isArray(safeBody.ids) ? safeBody.ids : []),
+          ...(safeBody.logId !== undefined ? [safeBody.logId] : []),
+          ...(safeBody.id !== undefined ? [safeBody.id] : []),
+        ]
+          .map((id) => Math.floor(Number(id)))
+          .filter((n) => Number.isFinite(n) && n !== 0);
+        const logIds = Array.from(new Set(rawIds.filter((n) => n > 0))).slice(0, 50);
+        const pendingIds = Array.from(
+          new Set([
+            ...rawIds.filter((n) => n < 0).map((n) => Math.abs(n)),
+            ...(Array.isArray(safeBody.pendingIds) ? safeBody.pendingIds : [])
+              .map((id) => Math.abs(Math.floor(Number(id))))
+              .filter((n) => Number.isFinite(n) && n > 0),
+          ])
+        ).slice(0, 50);
+        const purchaseIds = Array.from(
+          new Set(
+            [
+              ...(Array.isArray(safeBody.purchaseIds) ? safeBody.purchaseIds : []),
+              ...(safeBody.purchaseId !== undefined ? [safeBody.purchaseId] : []),
+            ]
+              .map((id) => Math.abs(Math.floor(Number(id))))
+              .filter((n) => Number.isFinite(n) && n > 0)
+          )
+        ).slice(0, 50);
+        const purchaseTokens = Array.from(
+          new Set(
+            [
+              ...(Array.isArray(safeBody.purchaseTokens) ? safeBody.purchaseTokens : []),
+              ...(safeBody.purchaseToken ? [safeBody.purchaseToken] : []),
+              ...(safeBody.purchase_token ? [safeBody.purchase_token] : []),
+            ]
+              .map((t) => String(t ?? "").trim())
+              .filter((t) => t.length > 0 && t.length <= 2048)
+          )
+        ).slice(0, 50);
+        const orderId = String(safeBody.orderId ?? safeBody.order_id ?? "").trim() || null;
+
+        const hasExplicitTargets =
+          logIds.length > 0 ||
+          pendingIds.length > 0 ||
+          purchaseIds.length > 0 ||
+          purchaseTokens.length > 0 ||
+          Boolean(orderId);
+
+        const rawStatusFilter = String(safeBody.statusFilter ?? safeBody.status ?? "").trim().toLowerCase();
+        const statusFilter = ["canceled", "pending_grant", "unconsumed", "grant_failed", "all"].includes(
+          rawStatusFilter
+        )
+          ? rawStatusFilter
+          : null;
+
+        if (!hasExplicitTargets && !userKey && !statusFilter) {
+          return jsonResponse(
+            {
+              ok: false,
+              code: "CLEANUP_TARGET_REQUIRED",
+              error:
+                "정리할 대상을 선택해 주세요. (logIds, pendingIds, purchaseIds, purchaseTokens, orderId, userKey 또는 statusFilter 필요)",
+            },
+            400
+          );
+        }
+
+        let targetRows = [];
+        if (hasExplicitTargets) {
+          targetRows = await resolveAdminPurchaseTargetsFromDb(env.DB, {
+            logIds,
+            pendingIds,
+            purchaseIds,
+            purchaseTokens,
+            orderId,
+            userKey,
+            limit,
+          });
+        } else {
+          const listed = await listAdminPurchaseHistoryFromDb(env.DB, {
+            userKey,
+            productType: "inapp",
+            status: statusFilter || "unconsumed",
+            includePendingGrant: true,
+            includePurchaseToken: true,
+            limit,
+          });
+          targetRows = listed.rawRows;
+        }
+
+        const results = [];
+        let consumedCount = 0;
+        let alreadyConsumedCount = 0;
+        let canceledDbCleanedCount = 0;
+        let skippedCount = 0;
+        let failedCount = 0;
+
+        for (const row of targetRows) {
+          const grantLogId =
+            row?.__grantLogId ?? (row?.__recordType === "quota_log" ? Number(row.id) : null);
+          const purchaseId = row?.__purchaseId ? Number(row.__purchaseId) : grantLogId ? null : Number(row?.id ?? 0);
+          const displayId = grantLogId || -Number(purchaseId || 0);
+          const tok = row?.purchase_token ? String(row.purchase_token).trim() : "";
+          const sku = row?.sku ? String(row.sku).trim() : "";
+          const isSyntheticToken = !tok || tok.startsWith("order:");
+          const rowCanceled =
+            row?.status === "canceled" || isPurchaseCanceled(row?.purchase_state);
+
+          const cleanupRowInDb = async (modeAction) => {
+            if (modeAction === "delete") {
+              await deletePurchaseHistoryLogsFromDb(env.DB, {
+                ...(grantLogId ? { logIds: [grantLogId] } : {}),
+                ...(purchaseId ? { purchaseIds: [purchaseId] } : {}),
+                ...(!isSyntheticToken ? { purchaseTokens: [tok] } : {}),
+                ...(row?.order_id ? { orderId: row.order_id } : {}),
+                adjustQuota,
+              });
+              return "deleted";
+            }
+            if (row?.user_key) {
+              await upsertIapPurchaseInDb(env.DB, {
+                userKey: row.user_key,
+                purchaseToken: isSyntheticToken ? null : tok,
+                sku: sku || null,
+                productType: row?.product_type || "inapp",
+                orderId: row?.order_id || null,
+                purchaseOptionId: row?.purchase_option_id || null,
+                basePlanId: row?.base_plan_id || null,
+                offerId: row?.offer_id || null,
+                quantity: row?.quantity || 1,
+                purchaseState: "CANCELED",
+                consumptionState: row?.consumption_state || null,
+                acknowledgementState: row?.acknowledgement_state || null,
+                isCompleted: false,
+                status: "canceled",
+                source: "admin_cleanup",
+                lastErrorCode: "PURCHASE_CANCELED",
+                lastError: "관리자 선택 정리로 취소 상태 확정",
+              }).catch(() => null);
+            }
+            return "marked_canceled";
+          };
+
+          if (isSyntheticToken || !sku) {
+            if (rowCanceled && !dryRun) {
+              const dbAction = await cleanupRowInDb(dbActionOnCanceledFail);
+              canceledDbCleanedCount += 1;
+              results.push({
+                id: displayId,
+                purchaseId,
+                grantLogId,
+                sku: sku || null,
+                orderId: row?.order_id || null,
+                purchaseTokenMasked: maskPurchaseToken(tok),
+                quotaGranted: false,
+                playConsumeAttempted: false,
+                playConsumeSucceeded: false,
+                dbAction,
+                status: "canceled_db_cleaned",
+              });
+            } else {
+              skippedCount += 1;
+              results.push({
+                id: displayId,
+                purchaseId,
+                grantLogId,
+                sku: sku || null,
+                orderId: row?.order_id || null,
+                purchaseTokenMasked: maskPurchaseToken(tok),
+                quotaGranted: false,
+                playConsumeAttempted: false,
+                playConsumeSucceeded: false,
+                dbAction: "none",
+                status: "skipped",
+                reason: isSyntheticToken ? "missing_purchase_token" : "missing_sku",
+              });
+            }
+            continue;
+          }
+
+          let verified = null;
+          let verifyErr = null;
+          try {
+            verified = await verifyGooglePlayPurchase(env, {
+              sku,
+              productType: row.product_type === "subscription" ? "subscription" : "inapp",
+              purchaseToken: tok,
+              requireCompleted: false,
+            });
+          } catch (err) {
+            verifyErr = err;
+          }
+
+          const resolvedSku = verified?.sku || sku;
+          const resolvedOrderId = row?.order_id || verified?.orderId || null;
+          const pType = verified?.productType || row?.product_type || "inapp";
+          const isSub = pType === "subscription";
+          const isPendingPlay = verified ? isPurchasePending(verified.purchaseState) : false;
+          const isCanceledPlay =
+            rowCanceled ||
+            Boolean(verified && isPurchaseCanceled(verified.purchaseState)) ||
+            Boolean(verifyErr?.isCanceled);
+          const testPurchaseFlag = Boolean(
+            verified?.testPurchase ?? safeParseJsonObject(row?.meta_json, {})?.testPurchase
+          );
+
+          if (isPendingPlay) {
+            skippedCount += 1;
+            results.push({
+              id: displayId,
+              purchaseId,
+              grantLogId,
+              sku: resolvedSku,
+              orderId: resolvedOrderId,
+              purchaseTokenMasked: maskPurchaseToken(tok),
+              purchaseState: "PENDING",
+              testPurchase: testPurchaseFlag,
+              quotaGranted: false,
+              playConsumeAttempted: false,
+              playConsumeSucceeded: false,
+              dbAction: "none",
+              status: "skipped",
+              reason: "purchase_still_pending:PENDING",
+            });
+            continue;
+          }
+
+          if (isSub) {
+            if (isCanceledPlay && !dryRun) {
+              const dbAction = await cleanupRowInDb(dbActionOnCanceledFail);
+              canceledDbCleanedCount += 1;
+              results.push({
+                id: displayId,
+                purchaseId,
+                grantLogId,
+                sku: resolvedSku,
+                orderId: resolvedOrderId,
+                purchaseTokenMasked: maskPurchaseToken(tok),
+                purchaseState: "CANCELED",
+                testPurchase: testPurchaseFlag,
+                quotaGranted: false,
+                playConsumeAttempted: false,
+                playConsumeSucceeded: false,
+                dbAction,
+                status: "canceled_db_cleaned",
+              });
+            } else {
+              skippedCount += 1;
+              results.push({
+                id: displayId,
+                purchaseId,
+                grantLogId,
+                sku: resolvedSku,
+                orderId: resolvedOrderId,
+                purchaseTokenMasked: maskPurchaseToken(tok),
+                testPurchase: testPurchaseFlag,
+                quotaGranted: false,
+                playConsumeAttempted: false,
+                playConsumeSucceeded: false,
+                dbAction: "none",
+                status: "skipped",
+                reason: "subscription_not_consumable",
+              });
+            }
+            continue;
+          }
+
+          const consumption = normalizeConsumptionState(verified?.consumptionState);
+          const nowIso = new Date().toISOString();
+
+          if (dryRun) {
+            results.push({
+              id: displayId,
+              purchaseId,
+              grantLogId,
+              sku: resolvedSku,
+              orderId: resolvedOrderId,
+              purchaseTokenMasked: maskPurchaseToken(tok),
+              purchaseState: verified?.purchaseState || row?.purchase_state || null,
+              isCanceled: isCanceledPlay,
+              isConsumed: consumption.isConsumed,
+              testPurchase: testPurchaseFlag,
+              quotaGranted: false,
+              willAttemptPlayConsume: !consumption.isConsumed && (!isCanceledPlay || consumeCanceled),
+              plannedDbAction: isCanceledPlay
+                ? dbActionOnCanceledFail
+                : deleteOnPlaySuccess
+                  ? "delete"
+                  : "mark_completed",
+              status: "would_cleanup",
+            });
+            continue;
+          }
+
+          if (verified && consumption.isConsumed) {
+            let dbAction = "marked_completed";
+            if (deleteOnPlaySuccess) {
+              dbAction = await cleanupRowInDb("delete");
+            } else {
+              if (grantLogId && grantLogId > 0) {
+                await updatePurchaseLogMetaInDb(env.DB, grantLogId, {
+                  purchaseState: verified.purchaseState ?? null,
+                  consumptionState: verified.consumptionState ?? null,
+                  acknowledgementState: verified.acknowledgementState ?? null,
+                  playCheckedAt: nowIso,
+                  consumedAt: nowIso,
+                }).catch(() => null);
+              }
+              if (row?.user_key) {
+                await upsertIapPurchaseInDb(env.DB, {
+                  userKey: row.user_key,
+                  purchaseToken: tok,
+                  sku: resolvedSku,
+                  productType: "inapp",
+                  orderId: resolvedOrderId,
+                  purchaseOptionId: verified.purchaseOptionId || row.purchase_option_id || null,
+                  basePlanId: verified.basePlanId || row.base_plan_id || null,
+                  offerId: verified.offerId || row.offer_id || null,
+                  quantity: verified.quantity || row.quantity || 1,
+                  purchaseState: isCanceledPlay ? "CANCELED" : verified.purchaseState || "PURCHASED",
+                  consumptionState: verified.consumptionState,
+                  acknowledgementState: verified.acknowledgementState,
+                  isCompleted: !isCanceledPlay,
+                  status: isCanceledPlay ? "canceled" : "completed",
+                  source: consumeOnly && !grantLogId ? "admin_consume_only" : "admin_cleanup",
+                  meta: {
+                    testPurchase: testPurchaseFlag,
+                    consumedAt: nowIso,
+                    ...(consumeOnly && !grantLogId ? { consumedWithoutGrant: true } : {}),
+                  },
+                }).catch(() => null);
+              }
+            }
+            alreadyConsumedCount += 1;
+            results.push({
+              id: displayId,
+              purchaseId,
+              grantLogId,
+              sku: resolvedSku,
+              orderId: resolvedOrderId,
+              purchaseTokenMasked: maskPurchaseToken(tok),
+              purchaseState: verified.purchaseState,
+              testPurchase: testPurchaseFlag,
+              quotaGranted: false,
+              playConsumeAttempted: false,
+              playConsumeSucceeded: true,
+              playError: null,
+              dbAction,
+              status: "already_consumed",
+            });
+            continue;
+          }
+
+          const shouldAttemptPlayConsume = !isCanceledPlay || consumeCanceled;
+          if (!shouldAttemptPlayConsume) {
+            const dbAction = await cleanupRowInDb(dbActionOnCanceledFail);
+            canceledDbCleanedCount += 1;
+            results.push({
+              id: displayId,
+              purchaseId,
+              grantLogId,
+              sku: resolvedSku,
+              orderId: resolvedOrderId,
+              purchaseTokenMasked: maskPurchaseToken(tok),
+              purchaseState: "CANCELED",
+              testPurchase: testPurchaseFlag,
+              quotaGranted: false,
+              playConsumeAttempted: false,
+              playConsumeSucceeded: false,
+              playError: verifyErr ? verifyErr.message : "PURCHASE_CANCELED",
+              dbAction,
+              status: "canceled_db_cleaned",
+            });
+            continue;
+          }
+
+          try {
+            const cons = await consumeGooglePlayProductPurchase(env, {
+              sku: resolvedSku,
+              purchaseToken: tok,
+            });
+            let dbAction = "marked_completed";
+            if (deleteOnPlaySuccess) {
+              dbAction = await cleanupRowInDb("delete");
+            } else {
+              if (grantLogId && grantLogId > 0) {
+                await updatePurchaseLogMetaInDb(env.DB, grantLogId, {
+                  purchaseState: verified?.purchaseState ?? row?.purchase_state ?? "PURCHASED",
+                  consumptionState: cons.consumptionState,
+                  acknowledgementState: cons.acknowledgementState,
+                  consumedAt: nowIso,
+                  acknowledgedAt: nowIso,
+                  playFinalizeStatus: cons.alreadyConsumed ? "already_done" : "succeeded",
+                  playFinalizeError: null,
+                  playCheckedAt: nowIso,
+                }).catch(() => null);
+              }
+              if (row?.user_key) {
+                await upsertIapPurchaseInDb(env.DB, {
+                  userKey: row.user_key,
+                  purchaseToken: tok,
+                  sku: cons.sku || resolvedSku,
+                  productType: "inapp",
+                  orderId: resolvedOrderId,
+                  purchaseOptionId: verified?.purchaseOptionId || row?.purchase_option_id || null,
+                  basePlanId: verified?.basePlanId || row?.base_plan_id || null,
+                  offerId: verified?.offerId || row?.offer_id || null,
+                  quantity: verified?.quantity || row?.quantity || 1,
+                  purchaseState: isCanceledPlay ? "CANCELED" : verified?.purchaseState || "PURCHASED",
+                  consumptionState: cons.consumptionState,
+                  acknowledgementState: cons.acknowledgementState,
+                  isCompleted: !isCanceledPlay,
+                  status: isCanceledPlay ? "canceled" : "completed",
+                  source: consumeOnly && !grantLogId ? "admin_consume_only" : "admin_cleanup",
+                  lastErrorCode: null,
+                  lastError: null,
+                  meta: {
+                    testPurchase: testPurchaseFlag,
+                    consumedAt: nowIso,
+                    acknowledgedAt: nowIso,
+                    ...(consumeOnly && !grantLogId ? { consumedWithoutGrant: true } : {}),
+                  },
+                }).catch(() => null);
+              }
+            }
+            if (cons.alreadyConsumed) alreadyConsumedCount += 1;
+            else consumedCount += 1;
+            results.push({
+              id: displayId,
+              purchaseId,
+              grantLogId,
+              sku: cons.sku || resolvedSku,
+              orderId: resolvedOrderId,
+              purchaseTokenMasked: maskPurchaseToken(tok),
+              purchaseState: verified?.purchaseState || row?.purchase_state || "PURCHASED",
+              testPurchase: testPurchaseFlag,
+              quotaGranted: false,
+              playConsumeAttempted: true,
+              playConsumeSucceeded: true,
+              playError: null,
+              dbAction,
+              status: cons.alreadyConsumed ? "already_consumed" : "consumed",
+              consumptionState: cons.consumptionState,
+              acknowledgementState: cons.acknowledgementState,
+            });
+          } catch (consumeErr) {
+            const cMsg = consumeErr instanceof Error ? consumeErr.message : String(consumeErr);
+            const isTerminalPlayReject =
+              isCanceledPlay ||
+              consumeErr?.status === 400 ||
+              consumeErr?.status === 404 ||
+              consumeErr?.status === 410;
+
+            if (isTerminalPlayReject) {
+              const dbAction = await cleanupRowInDb(dbActionOnCanceledFail);
+              if (dbAction === "marked_canceled" && row?.user_key) {
+                await upsertIapPurchaseInDb(env.DB, {
+                  userKey: row.user_key,
+                  purchaseToken: tok,
+                  sku: resolvedSku,
+                  productType: "inapp",
+                  orderId: resolvedOrderId,
+                  purchaseState: "CANCELED",
+                  isCompleted: false,
+                  status: "canceled",
+                  source: "admin_cleanup",
+                  lastErrorCode: "PURCHASE_CANCELED",
+                  lastError: cMsg,
+                  meta: {
+                    testPurchase: testPurchaseFlag,
+                    playConsumeAttemptedOnCanceled: true,
+                    playConsumeError: cMsg,
+                  },
+                }).catch(() => null);
+              }
+              canceledDbCleanedCount += 1;
+              results.push({
+                id: displayId,
+                purchaseId,
+                grantLogId,
+                sku: resolvedSku,
+                orderId: resolvedOrderId,
+                purchaseTokenMasked: maskPurchaseToken(tok),
+                purchaseState: verified?.purchaseState || row?.purchase_state || "CANCELED",
+                testPurchase: testPurchaseFlag,
+                quotaGranted: false,
+                playConsumeAttempted: true,
+                playConsumeSucceeded: false,
+                playError: cMsg,
+                dbAction,
+                status: "canceled_db_cleaned",
+              });
+            } else {
+              failedCount += 1;
+              if (row?.user_key) {
+                await upsertIapPurchaseInDb(env.DB, {
+                  userKey: row.user_key,
+                  purchaseToken: tok,
+                  sku: resolvedSku,
+                  productType: "inapp",
+                  orderId: resolvedOrderId,
+                  purchaseState: verified?.purchaseState || row?.purchase_state || "PURCHASED",
+                  isCompleted: Boolean(verified?.isCompleted ?? true),
+                  status: "grant_failed",
+                  source: "admin_cleanup",
+                  lastErrorCode: consumeErr?.code || "PLAY_CONSUME_FAILED",
+                  lastError: cMsg,
+                  meta: { testPurchase: testPurchaseFlag },
+                }).catch(() => null);
+              }
+              results.push({
+                id: displayId,
+                purchaseId,
+                grantLogId,
+                sku: resolvedSku,
+                orderId: resolvedOrderId,
+                purchaseTokenMasked: maskPurchaseToken(tok),
+                purchaseState: verified?.purchaseState || row?.purchase_state || null,
+                testPurchase: testPurchaseFlag,
+                quotaGranted: false,
+                playConsumeAttempted: true,
+                playConsumeSucceeded: false,
+                playError: cMsg,
+                dbAction: "none",
+                status: "failed",
+                code: consumeErr?.code || "PLAY_CONSUME_FAILED",
+                error: cMsg,
+              });
+            }
+          }
+        }
+
+        return jsonResponse(
+          {
+            ok: true,
+            dryRun,
+            options: {
+              consumeOnly,
+              consumeCanceled,
+              deleteOnPlaySuccess,
+              dbActionOnCanceledFail,
+              adjustQuota,
+            },
+            summary: {
+              targetCount: targetRows.length,
+              consumedCount,
+              alreadyConsumedCount,
+              canceledDbCleanedCount,
+              skippedCount,
+              failedCount,
+            },
+            results,
+          },
+          200,
+          { "Cache-Control": "no-store" }
+        );
+      } catch (err) {
+        return jsonResponse(
+          {
+            ok: false,
+            error: "선택 결제 내역 정리 중 오류가 발생했습니다.",
             detail: err instanceof Error ? err.message : String(err),
           },
           500
@@ -13683,6 +14497,7 @@ export default {
                   purchaseState: verified.purchaseState ?? null,
                   consumptionState: verified.consumptionState ?? null,
                   acknowledgementState: verified.acknowledgementState ?? null,
+                  testPurchase: Boolean(verified.testPurchase),
                   playCheckedAt: nowIso,
                   ...(consumption.isConsumed ? { consumedAt: nowIso } : {}),
                   ...(acknowledgement.isAcknowledged ? { acknowledgedAt: nowIso } : {}),
@@ -13713,6 +14528,9 @@ export default {
                       ? "completed"
                       : "pending_grant",
                 source: row.source || "admin_refresh",
+                meta: {
+                  testPurchase: Boolean(verified.testPurchase),
+                },
               }).catch(() => null);
               refreshedPlayCount += 1;
             } catch (err) {
@@ -13776,13 +14594,24 @@ export default {
         const body = await request.json().catch(() => ({}));
         const safeBody = body && typeof body === "object" && !Array.isArray(body) ? body : {};
         const queryLogId = url.searchParams.get("logId") ?? url.searchParams.get("id");
+        const queryPurchaseId = url.searchParams.get("purchaseId") ?? url.searchParams.get("purchase_id");
         const queryToken = url.searchParams.get("purchaseToken") ?? url.searchParams.get("purchase_token");
         const queryOrderId = url.searchParams.get("orderId") ?? url.searchParams.get("order_id");
         const queryAdjust = url.searchParams.get("adjustQuota") ?? url.searchParams.get("adjust_quota");
         const queryAll = url.searchParams.get("all") ?? url.searchParams.get("clearAll");
         const queryResetQuotas = url.searchParams.get("resetQuotas") ?? url.searchParams.get("reset_quotas");
+        const queryConsumeOnPlay = url.searchParams.get("consumeOnPlay") ?? url.searchParams.get("consume_on_play");
+        const queryConsumeCanceled = url.searchParams.get("consumeCanceled") ?? url.searchParams.get("consume_canceled");
         const all = safeBody.all === true || safeBody.clearAll === true || queryAll === "true";
         const resetQuotas = safeBody.resetQuotas === true || safeBody.reset_quotas === true || queryResetQuotas === "true";
+        const consumeOnPlay =
+          safeBody.consumeOnPlay === true ||
+          safeBody.consume_on_play === true ||
+          queryConsumeOnPlay === "true";
+        const consumeCanceled =
+          safeBody.consumeCanceled !== false &&
+          safeBody.consume_canceled !== false &&
+          queryConsumeCanceled !== "false";
 
         const logIds = [
           ...(Array.isArray(safeBody.logIds) ? safeBody.logIds : []),
@@ -13795,6 +14624,11 @@ export default {
           ...(Array.isArray(safeBody.pendingIds) ? safeBody.pendingIds : []),
           ...(safeBody.pendingId !== undefined ? [safeBody.pendingId] : []),
           ...(url.searchParams.get("pendingId") ? [url.searchParams.get("pendingId")] : []),
+        ];
+        const purchaseIds = [
+          ...(Array.isArray(safeBody.purchaseIds) ? safeBody.purchaseIds : []),
+          ...(safeBody.purchaseId !== undefined ? [safeBody.purchaseId] : []),
+          ...(queryPurchaseId ? [queryPurchaseId] : []),
         ];
         const purchaseTokens = [
           ...(Array.isArray(safeBody.purchaseTokens) ? safeBody.purchaseTokens : []),
@@ -13809,9 +14643,73 @@ export default {
           safeBody.adjust_quota === true ||
           queryAdjust === "true";
 
+        const playConsumeResults = [];
+        let playConsumedCount = 0;
+        let playConsumeFailedCount = 0;
+        let stillUnconsumedCount = 0;
+
+        const preTargets = !all
+          ? await resolveAdminPurchaseTargetsFromDb(env.DB, {
+              logIds,
+              pendingIds,
+              purchaseIds,
+              purchaseTokens,
+              orderId,
+              userKey,
+              limit: 50,
+            }).catch(() => [])
+          : [];
+
+        if (consumeOnPlay && preTargets.length > 0) {
+          for (const target of preTargets) {
+            const tok = target?.purchase_token ? String(target.purchase_token).trim() : "";
+            const sku = target?.sku ? String(target.sku).trim() : "";
+            const isSynthetic = !tok || tok.startsWith("order:");
+            if (isSynthetic || !sku || target?.product_type === "subscription") continue;
+            if (isPurchasePending(target?.purchase_state)) continue;
+            const isConsumed = normalizeConsumptionState(target?.consumption_state).isConsumed;
+            if (isConsumed) continue;
+            const isCanceled = target?.status === "canceled" || isPurchaseCanceled(target?.purchase_state);
+            if (isCanceled && !consumeCanceled) continue;
+
+            try {
+              const cons = await consumeGooglePlayProductPurchase(env, { sku, purchaseToken: tok });
+              playConsumedCount += 1;
+              playConsumeResults.push({
+                purchaseId: target.__purchaseId ?? null,
+                grantLogId: target.__grantLogId ?? null,
+                sku: cons.sku || sku,
+                purchaseTokenMasked: maskPurchaseToken(tok),
+                status: cons.alreadyConsumed ? "already_consumed" : "consumed",
+              });
+            } catch (playErr) {
+              playConsumeFailedCount += 1;
+              playConsumeResults.push({
+                purchaseId: target.__purchaseId ?? null,
+                grantLogId: target.__grantLogId ?? null,
+                sku,
+                purchaseTokenMasked: maskPurchaseToken(tok),
+                status: "consume_failed",
+                error: playErr instanceof Error ? playErr.message : String(playErr),
+              });
+            }
+          }
+        } else if (!consumeOnPlay && preTargets.length > 0) {
+          for (const target of preTargets) {
+            const tok = target?.purchase_token ? String(target.purchase_token).trim() : "";
+            const isSynthetic = !tok || tok.startsWith("order:");
+            const isCanceled = target?.status === "canceled" || isPurchaseCanceled(target?.purchase_state);
+            const isConsumed = normalizeConsumptionState(target?.consumption_state).isConsumed;
+            if (!isSynthetic && target?.product_type !== "subscription" && !isCanceled && !isConsumed) {
+              stillUnconsumedCount += 1;
+            }
+          }
+        }
+
         const result = await deletePurchaseHistoryLogsFromDb(env.DB, {
           logIds,
           pendingIds,
+          purchaseIds,
           purchaseTokens,
           orderId,
           userKey,
@@ -13834,6 +14732,23 @@ export default {
         return jsonResponse(
           {
             ok: true,
+            consumeOnPlay,
+            ...(consumeOnPlay
+              ? {
+                  playConsumeSummary: {
+                    attemptedCount: playConsumeResults.length,
+                    consumedCount: playConsumedCount,
+                    failedCount: playConsumeFailedCount,
+                  },
+                  playConsumeResults,
+                }
+              : stillUnconsumedCount > 0
+                ? {
+                    stillUnconsumedCount,
+                    unconsumedWarning:
+                      "DB 기록만 삭제되었으며 Google Play 미소비 토큰은 스토어 캐시에 남아 재유입될 수 있습니다. 함께 정리하려면 consumeOnPlay: true 또는 POST /api/admin/iap/purchases/cleanup을 사용해 주세요.",
+                  }
+                : {}),
             ...result,
           },
           200,

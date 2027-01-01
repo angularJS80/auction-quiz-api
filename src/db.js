@@ -11558,6 +11558,8 @@ function formatPurchaseLogForUnconsumed(row, { includePurchaseToken = false } = 
     playFinalizeFailedAt: meta?.playFinalizeFailedAt || null,
     playFinalizeRetryCount: Math.max(0, Number(meta?.playFinalizeRetryCount ?? 0)),
     needsRetry: meta?.playFinalizeStatus === "failed",
+    testPurchase: Boolean(meta?.testPurchase),
+    canConsume: Boolean(rawToken && row.product_type !== "subscription" && !consumption.isConsumed),
     acknowledgedAt: meta?.acknowledgedAt || null,
     consumedAt: meta?.consumedAt || null,
     createdAt: row.created_at || null,
@@ -11653,6 +11655,10 @@ function formatPendingPurchaseForAdmin(row, { includePurchaseToken = false } = {
     lastErrorCode: row.last_error_code || null,
     lastError: row.last_error || null,
     needsRetry: !isPending && !isCanceled,
+    testPurchase: Boolean(meta?.testPurchase),
+    canConsume: Boolean(
+      rawToken && row.product_type !== "subscription" && !isPending && !isCanceled && !consumption.isConsumed
+    ),
     acknowledgedAt: null,
     consumedAt: null,
     lastSeenAt: row.last_seen_at || null,
@@ -12357,6 +12363,15 @@ function formatUnifiedIapPurchaseForAdmin(
     lastErrorCode: purchaseRow.last_error_code || null,
     lastError: purchaseRow.last_error || null,
     needsRetry,
+    testPurchase: Boolean(pMeta?.testPurchase ?? gMeta?.testPurchase),
+    consumedWithoutGrant: Boolean(pMeta?.consumedWithoutGrant),
+    canConsume: Boolean(
+      rawToken &&
+        (purchaseRow.product_type || grantLogRow?.product_type || "inapp") !== "subscription" &&
+        !isPending &&
+        !isCanceled &&
+        !consumption.isConsumed
+    ),
     acknowledgedAt: gMeta?.acknowledgedAt || pMeta?.acknowledgedAt || null,
     consumedAt: gMeta?.consumedAt || pMeta?.consumedAt || null,
     lastSeenAt: purchaseRow.last_seen_at || null,
@@ -12470,6 +12485,7 @@ export async function listUnconsumedPurchasesFromDb(
   let unknownCount = 0;
   let failedCount = 0;
   let pendingGrantCount = 0;
+  let testPurchaseCount = 0;
   const formattedAll = [];
 
   for (const prow of purchaseRows) {
@@ -12482,6 +12498,7 @@ export async function listUnconsumedPurchasesFromDb(
     if (formatted.isCanceled && !includeConsumed) continue;
 
     if (!formatted.alreadyGranted) pendingGrantCount += 1;
+    if (formatted.testPurchase) testPurchaseCount += 1;
     if (formatted.isConsumed) {
       consumedCount += 1;
     } else {
@@ -12511,6 +12528,7 @@ export async function listUnconsumedPurchasesFromDb(
   for (const row of tokenlessRows) {
     const formatted = formatPurchaseLogForUnconsumed(row, { includePurchaseToken });
     if (!formatted) continue;
+    if (formatted.testPurchase) testPurchaseCount += 1;
     if (formatted.isConsumed) consumedCount += 1;
     else {
       unconsumedCount += 1;
@@ -12548,6 +12566,7 @@ export async function listUnconsumedPurchasesFromDb(
       unknownCount,
       failedCount,
       pendingGrantCount,
+      testPurchaseCount,
       returnedCount: sliced.length,
     },
   };
@@ -12709,6 +12728,7 @@ export async function listAdminPurchaseHistoryFromDb(
   let pendingPaymentCount = 0;
   let completedCount = 0;
   let canceledCount = 0;
+  let testPurchaseCount = 0;
   let examinedCount = 0;
   const matched = [];
 
@@ -12731,6 +12751,7 @@ export async function listAdminPurchaseHistoryFromDb(
     if (formatted.status === "pending_payment") pendingPaymentCount += 1;
     if (formatted.status === "completed") completedCount += 1;
     if (formatted.status === "canceled" || formatted.isCanceled) canceledCount += 1;
+    if (formatted.testPurchase) testPurchaseCount += 1;
 
     let include = true;
     if (normalizedStatus === "unconsumed") include = !formatted.isConsumed && !formatted.isCanceled;
@@ -12796,9 +12817,167 @@ export async function listAdminPurchaseHistoryFromDb(
       pendingPaymentCount,
       completedCount,
       canceledCount,
+      testPurchaseCount,
       returnedCount: sliced.length,
     },
   };
+}
+
+export async function resolveAdminPurchaseTargetsFromDb(
+  db,
+  {
+    logIds = [],
+    pendingIds = [],
+    purchaseIds = [],
+    purchaseTokens = [],
+    orderId = null,
+    userKey = null,
+    limit = 50,
+  } = {}
+) {
+  await ensureQuestionsSchema(db);
+  const safeLimit = Math.min(100, Math.max(1, Math.floor(Number(limit) || 50)));
+  const cleanUser = userKey ? String(userKey).trim() : null;
+  const parsedLogIds = (Array.isArray(logIds) ? logIds : [])
+    .map((id) => Math.floor(Number(id)))
+    .filter((n) => Number.isFinite(n) && n !== 0);
+  const cleanLogIds = Array.from(new Set(parsedLogIds.filter((n) => n > 0))).slice(0, safeLimit);
+  const cleanPurchaseIds = Array.from(
+    new Set([
+      ...parsedLogIds.filter((n) => n < 0).map((n) => Math.abs(n)),
+      ...(Array.isArray(pendingIds) ? pendingIds : [])
+        .map((id) => Math.abs(Math.floor(Number(id))))
+        .filter((n) => Number.isFinite(n) && n > 0),
+      ...(Array.isArray(purchaseIds) ? purchaseIds : [])
+        .map((id) => Math.abs(Math.floor(Number(id))))
+        .filter((n) => Number.isFinite(n) && n > 0),
+    ])
+  ).slice(0, safeLimit);
+  const cleanTokens = Array.from(
+    new Set(
+      (Array.isArray(purchaseTokens) ? purchaseTokens : [])
+        .map((t) => String(t ?? "").trim())
+        .filter((t) => t.length > 0 && t.length <= 2048)
+    )
+  ).slice(0, safeLimit);
+  const cleanOrderId = orderId ? String(orderId).trim() : null;
+
+  const grantRows = [];
+  if (cleanLogIds.length > 0) {
+    const ph = cleanLogIds.map((_, i) => `?${i + 1}`).join(", ");
+    const binds = [...cleanLogIds];
+    let sql = `SELECT * FROM user_usage_quota_logs WHERE id IN (${ph}) AND action = 'grant'`;
+    if (cleanUser) {
+      binds.push(cleanUser);
+      sql += ` AND user_key = ?${binds.length}`;
+    }
+    sql += " ORDER BY id DESC";
+    const res = await db.prepare(sql).bind(...binds).all();
+    grantRows.push(...(res?.results || []));
+  }
+
+  const allTokens = Array.from(
+    new Set([
+      ...cleanTokens,
+      ...grantRows.map((r) => (r?.purchase_token ? String(r.purchase_token).trim() : "")).filter(Boolean),
+    ])
+  );
+  const allOrderIds = Array.from(
+    new Set([
+      ...(cleanOrderId ? [cleanOrderId] : []),
+      ...grantRows.map((r) => (r?.order_id ? String(r.order_id).trim() : "")).filter(Boolean),
+    ])
+  );
+
+  const pRows = [];
+  if (cleanPurchaseIds.length > 0 || allTokens.length > 0 || allOrderIds.length > 0) {
+    const pClauses = [];
+    const pBinds = [];
+    if (cleanPurchaseIds.length > 0) {
+      const ph = cleanPurchaseIds.map((id) => {
+        pBinds.push(id);
+        return `?${pBinds.length}`;
+      });
+      pClauses.push(`id IN (${ph.join(", ")})`);
+    }
+    if (allTokens.length > 0) {
+      const ph = allTokens.map((tok) => {
+        pBinds.push(tok);
+        return `?${pBinds.length}`;
+      });
+      pClauses.push(`purchase_token IN (${ph.join(", ")})`);
+    }
+    if (allOrderIds.length > 0) {
+      const ph = allOrderIds.map((oid) => {
+        pBinds.push(oid);
+        return `?${pBinds.length}`;
+      });
+      pClauses.push(`order_id IN (${ph.join(", ")})`);
+    }
+    const pWhere = [`(${pClauses.join(" OR ")})`];
+    if (cleanUser) {
+      pBinds.push(cleanUser);
+      pWhere.push(`user_key = ?${pBinds.length}`);
+    }
+    const res = await db
+      .prepare(`SELECT * FROM iap_purchases WHERE ${pWhere.join(" AND ")} ORDER BY updated_at DESC, id DESC LIMIT ${safeLimit}`)
+      .bind(...pBinds)
+      .all();
+    pRows.push(...(res?.results || []));
+  }
+
+  const extraGrantTokens = Array.from(
+    new Set(
+      pRows
+        .map((r) => (r?.purchase_token ? String(r.purchase_token).trim() : ""))
+        .filter((t) => t && !grantRows.some((g) => String(g?.purchase_token || "").trim() === t))
+    )
+  );
+  const extraGrantMap = extraGrantTokens.length > 0 ? await findGrantedPurchasesByTokensFromDb(db, extraGrantTokens) : new Map();
+
+  const grantByToken = new Map();
+  for (const g of grantRows) {
+    const tok = g?.purchase_token ? String(g.purchase_token).trim() : "";
+    if (tok && !grantByToken.has(tok)) grantByToken.set(tok, g);
+  }
+  for (const [tok, g] of extraGrantMap.entries()) {
+    if (!grantByToken.has(tok)) grantByToken.set(tok, g);
+  }
+
+  const targets = [];
+  const seenKeys = new Set();
+
+  for (const prow of pRows) {
+    const tok = prow?.purchase_token ? String(prow.purchase_token).trim() : "";
+    const grantLog = tok ? grantByToken.get(tok) || null : null;
+    const dedupKey = tok ? `tok:${tok}` : `pid:${prow.id}`;
+    if (seenKeys.has(dedupKey)) continue;
+    seenKeys.add(dedupKey);
+    const isRealGrant = Boolean(grantLog?.id);
+    targets.push({
+      ...prow,
+      ...(grantLog && !prow.sku ? { sku: grantLog.sku } : {}),
+      __recordType: isRealGrant ? "quota_log" : "pending_grant",
+      __purchaseId: Number(prow.id),
+      __grantLogId: isRealGrant ? Number(grantLog.id) : null,
+      id: isRealGrant ? Number(grantLog.id) : Number(prow.id),
+    });
+  }
+
+  for (const g of grantRows) {
+    const tok = g?.purchase_token ? String(g.purchase_token).trim() : "";
+    const dedupKey = tok ? `tok:${tok}` : `gid:${g.id}`;
+    if (seenKeys.has(dedupKey)) continue;
+    seenKeys.add(dedupKey);
+    targets.push({
+      ...g,
+      __recordType: "quota_log",
+      __purchaseId: null,
+      __grantLogId: Number(g.id),
+    });
+  }
+
+  return targets.slice(0, safeLimit);
 }
 
 export async function deletePurchaseHistoryLogsFromDb(
@@ -12806,6 +12985,7 @@ export async function deletePurchaseHistoryLogsFromDb(
   {
     logIds = [],
     pendingIds = [],
+    purchaseIds = [],
     purchaseTokens = [],
     orderId = null,
     userKey = null,
@@ -12882,6 +13062,9 @@ export async function deletePurchaseHistoryLogsFromDb(
     new Set([
       ...parsedLogIds.filter((n) => n < 0).map((n) => Math.abs(n)),
       ...(Array.isArray(pendingIds) ? pendingIds : [])
+        .map((id) => Math.abs(Math.floor(Number(id))))
+        .filter((n) => Number.isFinite(n) && n > 0),
+      ...(Array.isArray(purchaseIds) ? purchaseIds : [])
         .map((id) => Math.abs(Math.floor(Number(id))))
         .filter((n) => Number.isFinite(n) && n > 0),
     ])
