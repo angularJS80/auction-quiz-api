@@ -4,9 +4,30 @@
  * so both `/openapi.json` and `/docs` stay in sync for frontend developers.
  */
 
-export const API_VERSION = "1.92.0";
+export const API_VERSION = "1.94.0";
 
 export const API_CHANGELOG = [
+  {
+    version: "1.94.0",
+    date: "2027-01-02",
+    summary: "SKU 지급 규칙에 `grantType: 'rtdn'` 추가 및 정기결제 요금제 자동 등록 기본값을 `rtdn`으로 전환",
+    changes: [
+      "SKU 규칙(`iap_product_rules.grant_type`) 허용값에 `'rtdn'` 추가: `'count'`, `'unlimited_days'`, `'unlimited_forever'`, `'rtdn'` 지원",
+      "`POST /api/admin/iap/sync` 및 기동 워밍업에서 정기결제(subscription) 활성 요금제(`basePlans[]`) 자동 등록·갱신 기본값을 `unlimited_days` 대신 `grant_type: 'rtdn'`(`unlimited_days: 0`)으로 전환",
+      "`grantType: 'rtdn'` 적용 시 백엔드 자체 시계 기반(`unlimited_expires_at`) 차단을 수행하지 않고, RTDN/Google Play 구독 상태(`is_unlimited = 1 / 0`)로만 무제한 권한을 제어 (`expiryTime`은 `user_subscriptions.expiry_time`에 표시·참조용으로 보관)",
+    ],
+  },
+  {
+    version: "1.93.0",
+    date: "2027-01-02",
+    summary: "상품 동기화 시 정기결제 요금제(basePlanId) 및 일회성 카운트 옵션 SKU 규칙 자동 등록·갱신, 요금제 없는 정기결제 비활성화",
+    changes: [
+      "POST /api/admin/iap/sync 및 기동 워밍업: 활성 정기결제(subscription) 상품의 각 활성 `basePlans[]` 요금제 ID(`quiz-item-pass-monthly`, `quiz_item_pass_monthly` 등)를 기준으로 `billingPeriodDuration`(ISO 8601) 및 키워드에서 기간을 추론해 `iap_product_rules`에 `grant_type: 'unlimited_days'` 규칙을 자동 등록·갱신 (`autoRegisteredRulesCount`, `autoUpdatedRulesCount`, `autoRules[]` 반환)",
+      "일회성(inapp) 활성 구매 옵션(`purchaseOptions[]`): `-숫자`뿐 아니라 `_숫자` 접미사(`[-_](\\d+)$`)도 인식해 `grant_type: 'count'` SKU 규칙을 자동 등록·갱신하며, 수동으로 수정된 관리자 규칙은 `overwriteExistingRules: true`를 지정하지 않는 한 보존",
+      "정기결제 상품에 활성 `basePlans[]`가 없거나 0개인 경우 `status: 'inactive'`로 동기화하고 사용자 구매 대상 목록(`GET /api/iap/products`, `availableProducts`)에서 자동 제외",
+      "`extractBasePlans` 응답에 `planType`(`auto_renewing` | `prepaid` | `installment`) 및 `committedPaymentsCount` 추가, 규칙 조회(`resolveEffectiveIapProductRuleFromDb`, `GET /api/admin/iap/rules`)에서 하이픈/언더바(`-`/`_`) 변형 키 호환 매칭 지원",
+    ],
+  },
   {
     version: "1.92.0",
     date: "2027-01-02",
@@ -4178,7 +4199,7 @@ export function getOpenApiSpec(serverOrigin = "") {
           operationId: "adminSyncIapProducts",
           summary: "[관리자] Google Play 콘솔 상품정보 동기화 (Google → DB + 메모리 + KV)",
           description:
-            "Google Play Developer API(`inappproducts`, `subscriptions`)에서 최신 상품 정보를 받아 D1 `iap_products`, KV 미러, 현재 인스턴스 메모리 캐시를 즉시 갱신합니다.",
+            "Google Play Developer API(`oneTimeProducts`, `inappproducts`, `subscriptions`)에서 최신 상품 정보를 받아 D1 `iap_products`, KV 미러, 현재 인스턴스 메모리 캐시를 즉시 갱신합니다. 동기화 시 활성 정기결제 `basePlans[]`(요금제 ID 기준, `grantType: 'rtdn'`)와 일회성 카운트 옵션(`-숫자`/`_숫자` 접미사, `grantType: 'count'`)의 SKU 지급 규칙을 `iap_product_rules`에 자동 등록·갱신하며, 요금제가 없는 정기결제 상품은 비활성(`inactive`) 처리됩니다.",
           security: [{ BearerAuth: [] }],
           requestBody: {
             required: false,
@@ -4189,6 +4210,11 @@ export function getOpenApiSpec(serverOrigin = "") {
                   properties: {
                     packageName: { type: "string", example: "com.example.auctionquiz" },
                     markMissingInactive: { type: "boolean", default: true },
+                    overwriteExistingRules: {
+                      type: "boolean",
+                      default: false,
+                      description: "true면 관리자가 수동 수정한 SKU 규칙도 Google Play 메타데이터 기준으로 강제 갱신",
+                    },
                     includeRaw: { type: "boolean", default: false },
                   },
                 },
@@ -4956,7 +4982,7 @@ export function getOpenApiSpec(serverOrigin = "") {
                   required: ["grantType"],
                   properties: {
                     quotaKey: { type: "string", default: "default" },
-                    grantType: { type: "string", enum: ["count", "unlimited_days", "unlimited_forever"] },
+                    grantType: { type: "string", enum: ["count", "unlimited_days", "unlimited_forever", "rtdn"] },
                     grantCount: { type: "integer", example: 10 },
                     unlimitedDays: { type: "integer", example: 30 },
                     isActive: { type: "boolean", default: true },

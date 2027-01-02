@@ -160,16 +160,32 @@ export function extractBasePlans(rawItem, { activeOnly = false } = {}) {
     const billingPeriodDuration =
       plan.autoRenewingBasePlanType?.billingPeriodDuration ||
       plan.prepaidBasePlanType?.billingPeriodDuration ||
+      plan.installmentsBasePlanType?.billingPeriodDuration ||
       null;
+    const planType = plan.installmentsBasePlanType
+      ? "installment"
+      : plan.prepaidBasePlanType
+        ? "prepaid"
+        : plan.autoRenewingBasePlanType
+          ? "auto_renewing"
+          : "standard";
+    const committedPaymentsCount =
+      plan.installmentsBasePlanType?.committedPaymentsCount !== undefined
+        ? Number(plan.installmentsBasePlanType.committedPaymentsCount)
+        : null;
 
     plans.push({
       basePlanId: String(plan.basePlanId || "").trim(),
       state,
+      planType,
       priceMicros,
       currency,
       formattedPrice: formatPrice(priceMicros, currency),
       regionCode: regionalCfg?.regionCode ? String(regionalCfg.regionCode).toUpperCase() : null,
       billingPeriodDuration,
+      ...(committedPaymentsCount !== null && Number.isFinite(committedPaymentsCount)
+        ? { committedPaymentsCount }
+        : {}),
       offerTags: normalizeOfferTags(plan.offerTags),
     });
   }
@@ -182,9 +198,12 @@ export function buildPublicUsageLimitFromRule(rule) {
   const grantType = String(rule.grantType || "count");
   const grantCount = grantType === "count" ? Math.max(0, Number(rule.grantCount ?? 0)) : 0;
   const unlimitedDays = grantType === "unlimited_days" ? Math.max(0, Number(rule.unlimitedDays ?? 0)) : 0;
-  const isUnlimited = grantType === "unlimited_days" || grantType === "unlimited_forever";
+  const isUnlimited =
+    grantType === "unlimited_days" || grantType === "unlimited_forever" || grantType === "rtdn";
   let label = "";
-  if (grantType === "unlimited_forever") {
+  if (grantType === "rtdn") {
+    label = "RTDN 구독 무제한";
+  } else if (grantType === "unlimited_forever") {
     label = "평생 무제한";
   } else if (grantType === "unlimited_days") {
     label = `${unlimitedDays}일 무제한`;
@@ -385,6 +404,9 @@ export function normalizeIapProduct(rawItem, productType = "inapp", syncedAt = n
       return !state || state === "ACTIVE";
     });
     status = hasActivePlan ? "active" : "inactive";
+  } else if (isSubscription) {
+    // Subscription products with no basePlans cannot be purchased
+    status = "inactive";
   }
 
   // Extract preferred price (KR/KRW first, then defaultPrice, then first regional price)
@@ -893,21 +915,33 @@ export async function initializeIapProductsCache(env, { forceRefreshGoogle = fal
  */
 export async function syncIapProductsFromGoogle(
   env,
-  { packageName = null, syncedBy = "admin", markMissingInactive = true } = {}
+  {
+    packageName = null,
+    syncedBy = "admin",
+    markMissingInactive = true,
+    overwriteExistingRules = false,
+  } = {}
 ) {
   const fetched = await fetchGooglePlayInAppProducts(env, { packageName });
 
   let savedToDbCount = 0;
   let inactivatedCount = 0;
+  let autoRegisteredRulesCount = 0;
+  let autoUpdatedRulesCount = 0;
+  let autoRules = [];
   let effectiveProducts = fetched.products;
 
   if (env?.DB) {
     const dbRes = await upsertIapProductsInDb(env.DB, fetched.products, {
       syncedAt: fetched.fetchedAt,
       markMissingInactive: Boolean(markMissingInactive),
+      overwriteExistingRules: Boolean(overwriteExistingRules),
     });
     savedToDbCount = dbRes.savedCount;
     inactivatedCount = dbRes.inactivatedCount;
+    autoRegisteredRulesCount = Number(dbRes.autoRegisteredRulesCount ?? 0);
+    autoUpdatedRulesCount = Number(dbRes.autoUpdatedRulesCount ?? 0);
+    autoRules = Array.isArray(dbRes.autoRules) ? dbRes.autoRules : [];
     // Reload full list from DB so inactivated historical SKUs are reflected consistently in memory
     effectiveProducts = await listIapProductsFromDb(env.DB, { activeOnly: false });
   }
@@ -936,6 +970,9 @@ export async function syncIapProductsFromGoogle(
     syncedCount: fetched.products.length,
     savedToDbCount,
     inactivatedCount,
+    autoRegisteredRulesCount,
+    autoUpdatedRulesCount,
+    autoRules,
     sources: fetched.sources,
     warnings: fetched.warnings,
     syncedAt: fetched.fetchedAt,

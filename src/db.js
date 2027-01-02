@@ -10249,18 +10249,123 @@ function formatIapProductRow(row) {
   };
 }
 
+function isAutoManagedRuleDescription(description) {
+  const s = String(description || "");
+  return s.includes("자동 등록 규칙") || s.includes("자동 갱신 규칙");
+}
+
+export function parseIsoBillingPeriodDays(isoDuration) {
+  const s = String(isoDuration || "").trim().toUpperCase();
+  if (!s) return null;
+  const m = s.match(/^P(?:(\d+)Y)?(?:(\d+)M)?(?:(\d+)W)?(?:(\d+)D)?$/);
+  if (!m) return null;
+  const years = Number(m[1] || 0);
+  const months = Number(m[2] || 0);
+  const weeks = Number(m[3] || 0);
+  const days = Number(m[4] || 0);
+  const total = years * 365 + months * 30 + weeks * 7 + days;
+  if (!Number.isFinite(total) || total <= 0) return null;
+  return Math.min(3650, Math.max(1, Math.round(total)));
+}
+
+export function inferSubscriptionBasePlanRule(basePlan, fallbackSku = "") {
+  const plan = basePlan && typeof basePlan === "object" ? basePlan : {};
+  const planId = String(plan.basePlanId || "").trim();
+  const billingPeriodDuration =
+    plan.autoRenewingBasePlanType?.billingPeriodDuration ||
+    plan.prepaidBasePlanType?.billingPeriodDuration ||
+    plan.installmentsBasePlanType?.billingPeriodDuration ||
+    null;
+
+  let planType = "standard";
+  let planTypeLabel = "정기결제";
+  if (plan.installmentsBasePlanType) {
+    planType = "installment";
+    planTypeLabel = "분할결제";
+  } else if (plan.prepaidBasePlanType) {
+    planType = "prepaid";
+    planTypeLabel = "선불";
+  } else if (plan.autoRenewingBasePlanType) {
+    planType = "auto_renewing";
+    planTypeLabel = "자동갱신";
+  }
+
+  let unlimitedDays = parseIsoBillingPeriodDays(billingPeriodDuration);
+  let source = unlimitedDays ? "billing_period_duration" : null;
+
+  if (!unlimitedDays) {
+    const tokenText = `${planId} ${String(fallbackSku || "")}`.toLowerCase();
+    const mYear = tokenText.match(/(?:^|[-_:\s])(\d+)(?:y|yr|year|years)(?:$|[-_:\s])/);
+    const mMonth = tokenText.match(/(?:^|[-_:\s])(\d+)(?:m|mo|month|months)(?:$|[-_:\s])/);
+    const mWeek = tokenText.match(/(?:^|[-_:\s])(\d+)(?:w|wk|week|weeks)(?:$|[-_:\s])/);
+    const mDay = tokenText.match(/(?:^|[-_:\s])(\d+)(?:d|day|days)(?:$|[-_:\s])/);
+    const numPeriodMatch = mYear
+      ? { unit: 365, val: Number(mYear[1]) }
+      : mMonth
+        ? { unit: 30, val: Number(mMonth[1]) }
+        : mWeek
+          ? { unit: 7, val: Number(mWeek[1]) }
+          : mDay
+            ? { unit: 1, val: Number(mDay[1]) }
+            : null;
+
+    if (numPeriodMatch && Number.isFinite(numPeriodMatch.val) && numPeriodMatch.val > 0) {
+      unlimitedDays = Math.min(3650, Math.max(1, Math.round(numPeriodMatch.val * numPeriodMatch.unit)));
+      source = "base_plan_id_duration";
+    } else if (/yearly|annual|year|연간|연정기/.test(tokenText)) {
+      unlimitedDays = 365;
+      source = "base_plan_id_keyword";
+    } else if (/semiannual|halfyear|반기/.test(tokenText)) {
+      unlimitedDays = 180;
+      source = "base_plan_id_keyword";
+    } else if (/quarterly|quarter|분기/.test(tokenText)) {
+      unlimitedDays = 90;
+      source = "base_plan_id_keyword";
+    } else if (/monthly|month|월간|월정기/.test(tokenText)) {
+      unlimitedDays = 30;
+      source = "base_plan_id_keyword";
+    } else if (/weekly|week|주간|주정기/.test(tokenText)) {
+      unlimitedDays = 7;
+      source = "base_plan_id_keyword";
+    } else if (/daily|day|일간|일정기/.test(tokenText)) {
+      unlimitedDays = 1;
+      source = "base_plan_id_keyword";
+    } else {
+      unlimitedDays = 30;
+      source = "default_subscription_30d";
+    }
+  }
+
+  return {
+    unlimitedDays,
+    planType,
+    planTypeLabel,
+    billingPeriodDuration,
+    source,
+    description: `${planTypeLabel} 요금제 자동 등록 규칙 (${planId || fallbackSku}, RTDN 제어)`,
+  };
+}
+
 export async function upsertIapProductsInDb(
   db,
   products,
-  { syncedAt = new Date().toISOString(), markMissingInactive = false } = {}
+  {
+    syncedAt = new Date().toISOString(),
+    markMissingInactive = false,
+    overwriteExistingRules = false,
+  } = {}
 ) {
   await ensureQuestionsSchema(db);
   const items = Array.isArray(products) ? products.filter((item) => item && item.sku) : [];
   const statements = [];
+  const desiredRulesBySku = new Map();
 
   for (const item of items) {
     const sku = String(item.sku).trim();
     if (!sku) continue;
+    const isSub = item.productType === "subscription" || item.purchaseType === "subscription";
+    const status = item.status === "inactive" ? "inactive" : "active";
+
     statements.push(
       db
         .prepare(
@@ -10285,8 +10390,8 @@ export async function upsertIapProductsInDb(
         )
         .bind(
           sku,
-          item.productType === "subscription" ? "subscription" : "inapp",
-          item.status === "inactive" ? "inactive" : "active",
+          isSub ? "subscription" : "inapp",
+          status,
           String(item.title || sku).trim(),
           String(item.description || "").trim(),
           Number(item.priceMicros ?? 0),
@@ -10299,10 +10404,31 @@ export async function upsertIapProductsInDb(
           String(syncedAt)
         )
     );
-    const isInappActive =
-      item.productType !== "subscription" &&
-      (item.status === "inactive" ? "inactive" : "active") === "active";
-    if (isInappActive) {
+
+    if (status === "active" && isSub) {
+      const rawPlans = Array.isArray(item.rawDetails?.basePlans) ? item.rawDetails.basePlans : [];
+      for (const plan of rawPlans) {
+        if (!plan || typeof plan !== "object") continue;
+        const planId = String(plan.basePlanId || "").trim();
+        const planState = String(plan.state || "ACTIVE").toUpperCase();
+        if (!planId || planState !== "ACTIVE") continue;
+        const inferred = inferSubscriptionBasePlanRule(plan, sku);
+        desiredRulesBySku.set(planId, {
+          sku: planId,
+          parentSku: sku,
+          productType: "subscription",
+          grantType: "rtdn",
+          grantCount: 0,
+          unlimitedDays: 0,
+          planType: inferred.planType,
+          billingPeriodDuration: inferred.billingPeriodDuration,
+          source: "subscription_base_plan",
+          description: inferred.description,
+        });
+      }
+    }
+
+    if (status === "active" && !isSub) {
       const rawOptions = Array.isArray(item.rawDetails?.purchaseOptions)
         ? item.rawDetails.purchaseOptions
         : [];
@@ -10312,29 +10438,139 @@ export async function upsertIapProductsInDb(
         if (!optId || optState !== "ACTIVE") continue;
         const optTrailing = extractOptionTrailingCount(optId);
         if (optTrailing !== null && optTrailing <= 1000000) {
-          statements.push(
-            db
-              .prepare(
-                `INSERT OR IGNORE INTO iap_product_rules (
-                   sku, quota_key, grant_type, grant_count, unlimited_days, is_active, description, updated_at
-                 ) VALUES (?1, 'default', 'count', ?2, 0, 1, ?3, datetime('now'))`
-              )
-              .bind(optId, optTrailing, `옵션 ID 접미사(-${optTrailing}) 자동 등록 규칙`)
-          );
+          desiredRulesBySku.set(optId, {
+            sku: optId,
+            parentSku: sku,
+            productType: "inapp",
+            grantType: "count",
+            grantCount: optTrailing,
+            unlimitedDays: 0,
+            source: "option_sku_suffix",
+            description: `옵션 ID 접미사(${optTrailing}) 자동 등록 규칙`,
+          });
         }
       }
+      const trailingCount = extractSkuTrailingCount(sku);
+      if (trailingCount !== null && trailingCount <= 1000000) {
+        desiredRulesBySku.set(sku, {
+          sku,
+          parentSku: sku,
+          productType: "inapp",
+          grantType: "count",
+          grantCount: trailingCount,
+          unlimitedDays: 0,
+          source: "sku_suffix",
+          description: `SKU 접미사(_${trailingCount}) 자동 등록 규칙`,
+        });
+      }
     }
-    const trailingCount = isInappActive ? extractSkuTrailingCount(sku) : null;
-    if (trailingCount !== null && trailingCount <= 1000000) {
+  }
+
+  // Reconcile desired auto-rules against existing DB rows
+  const desiredRules = Array.from(desiredRulesBySku.values());
+  const existingRuleMap = new Map();
+  if (desiredRules.length > 0) {
+    const skus = desiredRules.map((r) => r.sku);
+    const placeholders = skus.map((_, idx) => `?${idx + 1}`).join(", ");
+    try {
+      const existingRes = await db
+        .prepare(
+          `SELECT sku, quota_key, grant_type, grant_count, unlimited_days, is_active, description
+           FROM iap_product_rules
+           WHERE sku IN (${placeholders})`
+        )
+        .bind(...skus)
+        .all();
+      for (const row of existingRes?.results || []) {
+        if (row?.sku) {
+          existingRuleMap.set(String(row.sku), row);
+        }
+      }
+    } catch {
+      // ignore read failure and fall back to INSERT OR IGNORE below
+    }
+  }
+
+  let autoRegisteredRulesCount = 0;
+  let autoUpdatedRulesCount = 0;
+  const autoRules = [];
+
+  for (const r of desiredRules) {
+    const existing = existingRuleMap.get(r.sku);
+    if (!existing) {
       statements.push(
         db
           .prepare(
             `INSERT OR IGNORE INTO iap_product_rules (
                sku, quota_key, grant_type, grant_count, unlimited_days, is_active, description, updated_at
-             ) VALUES (?1, 'default', 'count', ?2, 0, 1, ?3, datetime('now'))`
+             ) VALUES (?1, 'default', ?2, ?3, ?4, 1, ?5, datetime('now'))`
           )
-          .bind(sku, trailingCount, `SKU 접미사(_${trailingCount}) 자동 등록 규칙`)
+          .bind(r.sku, r.grantType, r.grantCount, r.unlimitedDays, r.description)
       );
+      autoRegisteredRulesCount += 1;
+      autoRules.push({
+        sku: r.sku,
+        parentSku: r.parentSku,
+        productType: r.productType,
+        grantType: r.grantType,
+        grantCount: r.grantCount,
+        unlimitedDays: r.unlimitedDays,
+        ...(r.planType ? { planType: r.planType } : {}),
+        ...(r.billingPeriodDuration ? { billingPeriodDuration: r.billingPeriodDuration } : {}),
+        source: r.source,
+        action: "inserted",
+      });
+      continue;
+    }
+
+    const canAutoUpdate =
+      Boolean(overwriteExistingRules) || isAutoManagedRuleDescription(existing.description);
+    const valueChanged =
+      String(existing.grant_type) !== r.grantType ||
+      Number(existing.grant_count ?? 0) !== r.grantCount ||
+      Number(existing.unlimited_days ?? 0) !== r.unlimitedDays ||
+      String(existing.description || "") !== r.description;
+
+    if (canAutoUpdate && valueChanged) {
+      statements.push(
+        db
+          .prepare(
+            `UPDATE iap_product_rules
+             SET grant_type = ?1,
+                 grant_count = ?2,
+                 unlimited_days = ?3,
+                 description = ?4,
+                 updated_at = datetime('now')
+             WHERE sku = ?5`
+          )
+          .bind(r.grantType, r.grantCount, r.unlimitedDays, r.description, r.sku)
+      );
+      autoUpdatedRulesCount += 1;
+      autoRules.push({
+        sku: r.sku,
+        parentSku: r.parentSku,
+        productType: r.productType,
+        grantType: r.grantType,
+        grantCount: r.grantCount,
+        unlimitedDays: r.unlimitedDays,
+        ...(r.planType ? { planType: r.planType } : {}),
+        ...(r.billingPeriodDuration ? { billingPeriodDuration: r.billingPeriodDuration } : {}),
+        source: r.source,
+        action: "updated",
+      });
+    } else {
+      autoRules.push({
+        sku: r.sku,
+        parentSku: r.parentSku,
+        productType: r.productType,
+        grantType: String(existing.grant_type || r.grantType),
+        grantCount: Number(existing.grant_count ?? r.grantCount),
+        unlimitedDays: Number(existing.unlimited_days ?? r.unlimitedDays),
+        ...(r.planType ? { planType: r.planType } : {}),
+        ...(r.billingPeriodDuration ? { billingPeriodDuration: r.billingPeriodDuration } : {}),
+        source: r.source,
+        action: canAutoUpdate ? "kept" : "kept_manual",
+      });
     }
   }
 
@@ -10369,7 +10605,13 @@ export async function upsertIapProductsInDb(
     await db.batch(statements);
   }
 
-  return { savedCount: statements.length, inactivatedCount };
+  return {
+    savedCount: statements.length,
+    inactivatedCount,
+    autoRegisteredRulesCount,
+    autoUpdatedRulesCount,
+    autoRules,
+  };
 }
 
 export async function listIapProductsFromDb(db, { activeOnly = false, productType = null } = {}) {
@@ -10406,8 +10648,13 @@ export async function getIapLastSyncedAtFromDb(db) {
   return row?.last_synced_at ? String(row.last_synced_at) : null;
 }
 
-const VALID_GRANT_TYPES = new Set(["count", "unlimited_days", "unlimited_forever"]);
+const VALID_GRANT_TYPES = new Set(["count", "unlimited_days", "unlimited_forever", "rtdn"]);
 const QUOTA_KEY_REGEX = /^[a-zA-Z0-9._:-]{1,64}$/;
+
+function isUnlimitedGrantType(grantType) {
+  const t = String(grantType || "").trim();
+  return t === "unlimited_days" || t === "unlimited_forever" || t === "rtdn";
+}
 
 export function normalizeQuotaKey(rawKey) {
   const clean = String(rawKey ?? "default").trim();
@@ -10491,7 +10738,9 @@ export async function upsertIapProductRuleInDb(db, rule) {
   }
   const grantType = String(rule?.grantType ?? "count").trim();
   if (!VALID_GRANT_TYPES.has(grantType)) {
-    const err = new Error("grantType은 'count', 'unlimited_days', 'unlimited_forever' 중 하나여야 합니다.");
+    const err = new Error(
+      "grantType은 'count', 'unlimited_days', 'unlimited_forever', 'rtdn' 중 하나여야 합니다."
+    );
     err.status = 400;
     throw err;
   }
@@ -10651,10 +10900,27 @@ export function extractSkuTrailingCount(sku) {
 }
 
 export function extractOptionTrailingCount(optionId) {
-  const match = String(optionId ?? "").trim().match(/-(\d+)$/);
+  const match = String(optionId ?? "").trim().match(/[-_](\d+)$/);
   if (!match) return null;
   const n = Number(match[1]);
   return Number.isSafeInteger(n) && n > 0 ? n : null;
+}
+
+function expandSkuVariantKeys(keys) {
+  const out = [];
+  const seen = new Set();
+  const push = (k) => {
+    const clean = String(k || "").trim();
+    if (!clean || seen.has(clean)) return;
+    seen.add(clean);
+    out.push(clean);
+  };
+  for (const key of keys) {
+    push(key);
+    if (key.includes("-")) push(key.replace(/-/g, "_"));
+    if (key.includes("_")) push(key.replace(/_/g, "-"));
+  }
+  return out;
 }
 
 export async function resolveEffectiveIapProductRuleFromDb(
@@ -10671,17 +10937,18 @@ export async function resolveEffectiveIapProductRuleFromDb(
 
   // 1. When purchased product has an option (purchaseOptionId / basePlanId), look up SKU rule by optionId first
   if (cleanOptionId) {
-    const optionCandidates = [];
+    const rawOptionCandidates = [];
     if (cleanSku && cleanOfferId) {
-      optionCandidates.push(`${cleanSku}:${cleanOptionId}:${cleanOfferId}`);
+      rawOptionCandidates.push(`${cleanSku}:${cleanOptionId}:${cleanOfferId}`);
     }
     if (cleanOfferId) {
-      optionCandidates.push(`${cleanOptionId}:${cleanOfferId}`);
+      rawOptionCandidates.push(`${cleanOptionId}:${cleanOfferId}`);
     }
     if (cleanSku) {
-      optionCandidates.push(`${cleanSku}:${cleanOptionId}`);
+      rawOptionCandidates.push(`${cleanSku}:${cleanOptionId}`);
     }
-    optionCandidates.push(cleanOptionId);
+    rawOptionCandidates.push(cleanOptionId);
+    const optionCandidates = expandSkuVariantKeys(rawOptionCandidates);
 
     for (const candidateKey of optionCandidates) {
       const dbOptRule = await getIapProductRuleFromDb(db, candidateKey);
@@ -10706,7 +10973,7 @@ export async function resolveEffectiveIapProductRuleFromDb(
           grantCount: optTrailingCount,
           unlimitedDays: 0,
           isActive: true,
-          description: `옵션 ID 접미사(-${optTrailingCount}) 자동 규칙`,
+          description: `옵션 ID 접미사(${optTrailingCount}) 자동 규칙`,
           updatedAt: null,
           ruleSource: "option_sku_suffix",
           matchedKey: cleanOptionId,
@@ -10732,15 +10999,18 @@ export async function resolveEffectiveIapProductRuleFromDb(
 
   // 2. When there is no option (or optionId has no specific rule), look up by product ID (`sku`)
   if (cleanSku) {
-    const dbRule = await getIapProductRuleFromDb(db, cleanSku);
-    if (dbRule) {
-      return {
-        ...dbRule,
-        ruleSource: "db_rule",
-        matchedKey: cleanSku,
-        matchedBy: "productId",
-        blockedByInactiveRule: !dbRule.isActive,
-      };
+    const skuCandidates = expandSkuVariantKeys([cleanSku]);
+    for (const candidateKey of skuCandidates) {
+      const dbRule = await getIapProductRuleFromDb(db, candidateKey);
+      if (dbRule) {
+        return {
+          ...dbRule,
+          ruleSource: "db_rule",
+          matchedKey: candidateKey,
+          matchedBy: "productId",
+          blockedByInactiveRule: !dbRule.isActive,
+        };
+      }
     }
 
     if (!isSubscription) {
@@ -11182,8 +11452,10 @@ export async function grantUserUsageQuotaInDb(
   let nextIsUnlimited = Number(currentRow?.is_unlimited ?? 0);
   let nextExpiresAt = currentRow?.unlimited_expires_at ? String(currentRow.unlimited_expires_at) : null;
 
-  if (grantType === "unlimited_forever") {
+  if (grantType === "unlimited_forever" || grantType === "rtdn") {
     nextIsUnlimited = 1;
+    // RTDN-controlled subscriptions are revoked/extended strictly by RTDN & Play sync,
+    // not by a local clock cutoff; expiryTime is stored on user_subscriptions for display.
     nextExpiresAt = null;
   } else if (grantType === "unlimited_days") {
     nextIsUnlimited = 1;
@@ -12115,8 +12387,7 @@ export function evaluatePurchaseRefundEligibility({
     grantMeta?.grantType ||
     (grantLog && grantedCount > 0 ? "count" : null);
   const isUnlimitedGrant =
-    grantType === "unlimited_days" ||
-    grantType === "unlimited_forever" ||
+    isUnlimitedGrantType(grantType) ||
     String(purchaseRow.product_type || "").toLowerCase() === "subscription";
 
   const grantLogId = grantLog ? Number(grantLog.id ?? 0) : null;
@@ -12587,8 +12858,7 @@ export async function claimAndClawbackUserPurchaseRefundInDb(
     const grantMeta = safeParseJsonObject(grantLog.meta_json, {});
     const grantType =
       grantMeta?.grantType || (Number(grantLog.delta ?? 0) > 0 ? "count" : "count");
-    const isUnlimitedGrant =
-      grantType === "unlimited_days" || grantType === "unlimited_forever";
+    const isUnlimitedGrant = isUnlimitedGrantType(grantType);
     const deltaCount = Math.max(0, Math.floor(Number(grantLog.delta ?? 0)));
 
     if (isUnlimitedGrant) {
@@ -12598,7 +12868,7 @@ export async function claimAndClawbackUserPurchaseRefundInDb(
         if (String(g.verification_status || "") === "refunded") return false;
         const m = safeParseJsonObject(g.meta_json, {});
         if (m?.refundedAt) return false;
-        return String(m?.grantType || "").startsWith("unlimited");
+        return isUnlimitedGrantType(m?.grantType);
       });
 
       if (!otherActiveUnlimited && quotaRow && Number(quotaRow.is_unlimited ?? 0) === 1) {
@@ -14056,7 +14326,7 @@ export async function deletePurchaseHistoryLogsFromDb(
       const delta = Math.max(0, Math.floor(Number(row.delta ?? 0)));
       const meta = safeParseJsonObject(row.meta_json, {});
       if (delta > 0) acc.deductCount += delta;
-      if (String(meta?.grantType || "").startsWith("unlimited")) {
+      if (isUnlimitedGrantType(meta?.grantType)) {
         acc.hadUnlimitedGrant = true;
       }
     }
@@ -14082,7 +14352,7 @@ export async function deletePurchaseHistoryLogsFromDb(
           if (String(r?.verification_status || "") === "refunded") return false;
           const m = safeParseJsonObject(r?.meta_json, {});
           if (m?.refundedAt) return false;
-          return String(m?.grantType || "").startsWith("unlimited");
+          return isUnlimitedGrantType(m?.grantType);
         });
         if (!stillUnlimited) {
           nextIsUnlimited = 0;
@@ -14620,8 +14890,8 @@ export async function syncUserQuotaForSubscriptionChangeInDb(
     quotaKey = "default",
     isEntitled = false,
     expiryTime = null,
-    grantType = "unlimited_days",
-    unlimitedDays = 30,
+    grantType = "rtdn",
+    unlimitedDays = 0,
     grantCount = 0,
     sku = null,
     productType = "subscription",
@@ -14642,7 +14912,7 @@ export async function syncUserQuotaForSubscriptionChangeInDb(
 
   const normalizedGrantType = VALID_GRANT_TYPES.has(String(grantType || ""))
     ? String(grantType)
-    : "unlimited_days";
+    : "rtdn";
   const normalizedExpiry = normalizeSubscriptionIsoTimestamp(expiryTime);
 
   const subSummary = await listUserSubscriptionsFromDb(db, {
@@ -14691,7 +14961,7 @@ export async function syncUserQuotaForSubscriptionChangeInDb(
       };
     }
 
-    if (normalizedGrantType === "unlimited_days" || normalizedGrantType === "unlimited_forever") {
+    if (isUnlimitedGrantType(normalizedGrantType)) {
       await db
         .prepare(
           `INSERT OR IGNORE INTO user_usage_quotas (
@@ -14707,7 +14977,7 @@ export async function syncUserQuotaForSubscriptionChangeInDb(
         .first();
 
       let targetExpiresAt = null;
-      if (normalizedGrantType !== "unlimited_forever") {
+      if (normalizedGrantType !== "unlimited_forever" && normalizedGrantType !== "rtdn") {
         const candidateMs = [];
         if (normalizedExpiry) {
           const ms = Date.parse(normalizedExpiry);
@@ -14796,7 +15066,7 @@ export async function syncUserQuotaForSubscriptionChangeInDb(
     if (String(g?.verification_status || "") === "refunded") return false;
     const m = safeParseJsonObject(g?.meta_json, {});
     if (m?.refundedAt) return false;
-    return String(m?.grantType || "").startsWith("unlimited");
+    return isUnlimitedGrantType(m?.grantType);
   });
 
   if (!hasNonSubUnlimitedGrant) {

@@ -747,8 +747,8 @@ async function syncVerifiedSubscriptionRecordAndQuota(
       quotaKey,
       isEntitled,
       expiryTime: verified.expiryTime || null,
-      grantType: rule?.grantType || "unlimited_days",
-      unlimitedDays: rule?.unlimitedDays ?? 30,
+      grantType: rule?.grantType || "rtdn",
+      unlimitedDays: rule?.unlimitedDays ?? 0,
       grantCount: rule?.grantCount ?? 0,
       sku: cleanSku,
       productType: "subscription",
@@ -757,10 +757,10 @@ async function syncVerifiedSubscriptionRecordAndQuota(
       verificationStatus: verified.apiSource || "verified",
       reason: syncReason || `subscription_sync:${source}`,
       meta: {
-        ruleSource: rule?.ruleSource || "subscription_default",
+        ruleSource: rule?.ruleSource || "subscription_rtdn_default",
         matchedKey: rule?.matchedKey || cleanSku,
         matchedBy: rule?.matchedBy || "productId",
-        grantType: rule?.grantType || "unlimited_days",
+        grantType: rule?.grantType || "rtdn",
         subscriptionState: verified.subscriptionState || null,
         expiryTime: verified.expiryTime || null,
         autoRenewEnabled: verified.autoRenewEnabled ?? null,
@@ -13988,12 +13988,14 @@ export default {
         const safeBody = body && typeof body === "object" && !Array.isArray(body) ? body : {};
         const packageName = safeBody.packageName ?? safeBody.package_name ?? null;
         const markMissingInactive = safeBody.markMissingInactive !== false;
+        const overwriteExistingRules = safeBody.overwriteExistingRules === true;
         const includeRaw = safeBody.includeRaw === true;
 
         const result = await syncIapProductsFromGoogle(env, {
           packageName,
           syncedBy: adminAuth?.sub || "admin",
           markMissingInactive,
+          overwriteExistingRules,
         });
 
         return jsonResponse(
@@ -14003,6 +14005,9 @@ export default {
             syncedCount: result.syncedCount,
             savedToDbCount: result.savedToDbCount,
             inactivatedCount: result.inactivatedCount,
+            autoRegisteredRulesCount: result.autoRegisteredRulesCount,
+            autoUpdatedRulesCount: result.autoUpdatedRulesCount,
+            autoRules: result.autoRules,
             sources: result.sources,
             warnings: result.warnings,
             syncedAt: result.syncedAt,
@@ -14061,7 +14066,12 @@ export default {
         const catalogIndex = buildIapCatalogKeyIndex(products);
         const hasCatalog = products.length > 0;
         const enrichedRules = rules.map((rule) => {
-          const match = hasCatalog ? catalogIndex.get(rule.sku) || null : null;
+          const match = hasCatalog
+            ? catalogIndex.get(rule.sku) ||
+              catalogIndex.get(rule.sku.replace(/-/g, "_")) ||
+              catalogIndex.get(rule.sku.replace(/_/g, "-")) ||
+              null
+            : null;
           return {
             ...rule,
             existsInCatalog: hasCatalog ? Boolean(match) : null,
