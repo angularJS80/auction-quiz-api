@@ -151,20 +151,25 @@ import {
   isPurchaseCompleted,
   isPurchasePending,
   normalizePurchaseState,
+  refundGooglePlayPurchase,
   reloadIapMemoryCacheFromDb,
   syncIapProductsFromGoogle,
   verifyGooglePlayPurchase,
 } from "./iap.js";
 import {
   buildIapCatalogKeyIndex,
+  claimAndClawbackUserPurchaseRefundInDb,
   consumeUserUsageQuotaInDb,
   deleteIapProductRuleFromDb,
   deletePendingIapPurchaseByTokenInDb,
   deleteIapPurchaseByTokenInDb,
   deletePurchaseHistoryLogsFromDb,
+  finalizeUserPurchaseRefundInDb,
   findGrantedPurchasesByTokensFromDb,
+  findUserIapPurchaseForRefundFromDb,
   getIapPurchaseByTokenInDb,
   getIapPurchaseByTokenOrOrderIdInDb,
+  getUserPurchaseRefundEligibilityFromDb,
   getUserUsageQuotaFromDb,
   grantUserUsageQuotaInDb,
   listAdminPurchaseHistoryFromDb,
@@ -180,6 +185,7 @@ import {
   resolveAdminPurchaseTargetsFromDb,
   resolveEffectiveIapProductRuleFromDb,
   resolveMinInitialQuotaCountFromDb,
+  rollbackUserPurchaseRefundClaimInDb,
   updatePendingIapPurchaseInDb,
   updatePurchaseLogMetaInDb,
   upsertIapProductRuleInDb,
@@ -6514,6 +6520,251 @@ export default {
             ok: false,
             ...(err && typeof err === "object" && err.code ? { code: err.code } : {}),
             error: status !== 500 ? err.message : "Google Play 확정(acknowledge) 처리 중 오류가 발생했습니다.",
+            ...(status === 500 ? { detail: err instanceof Error ? err.message : String(err) } : {}),
+          },
+          status
+        );
+      }
+    }
+
+    if (
+      (url.pathname === "/api/iap/purchases/refund" ||
+        url.pathname === "/api/payments/refund" ||
+        url.pathname === "/api/usage/refund") &&
+      request.method === "POST"
+    ) {
+      if (!env.DB) {
+        return jsonResponse({ ok: false, error: "D1 바인딩(DB)이 연결되어 있지 않습니다." }, 500);
+      }
+      try {
+        const auth = await resolveRequestAuth(request, env);
+        if (!auth.authenticated || !auth.sub) {
+          return jsonResponse(
+            {
+              ok: false,
+              error: auth.error || "로그인이 필요합니다. Authorization: Bearer <Supabase JWT> 헤더를 전달해 주세요.",
+            },
+            401
+          );
+        }
+
+        const body = await request.json().catch(() => null);
+        if (!body || typeof body !== "object" || Array.isArray(body)) {
+          return jsonResponse({ ok: false, error: "JSON 객체 형식의 요청 본문이 필요합니다." }, 400);
+        }
+
+        const rawPurchaseId = body.purchaseId ?? body.id ?? null;
+        const purchaseId =
+          rawPurchaseId !== null && rawPurchaseId !== undefined && Number(rawPurchaseId) > 0
+            ? Math.floor(Number(rawPurchaseId))
+            : null;
+        const purchaseToken =
+          String(body.purchaseToken ?? body.purchase_token ?? body.token ?? "").trim() || null;
+        const orderId = String(body.orderId ?? body.order_id ?? "").trim() || null;
+        const reason =
+          String(body.reason ?? body.refundReason ?? "user_requested").trim().slice(0, 200) ||
+          "user_requested";
+
+        if (!purchaseId && !purchaseToken && !orderId) {
+          return jsonResponse(
+            {
+              ok: false,
+              code: "REFUND_TARGET_REQUIRED",
+              error: "환불 요청을 위해 purchaseId, purchaseToken, 또는 orderId 중 하나가 필요합니다.",
+            },
+            400
+          );
+        }
+
+        const lookup = await findUserIapPurchaseForRefundFromDb(env.DB, {
+          userKey: auth.sub,
+          purchaseId,
+          purchaseToken,
+          orderId,
+        });
+        if (!lookup.found) {
+          return jsonResponse(
+            {
+              ok: false,
+              code: "PURCHASE_NOT_FOUND",
+              error: "해당 구매 내역을 찾을 수 없습니다.",
+            },
+            404
+          );
+        }
+        if (lookup.forbidden || !lookup.purchaseRow) {
+          return jsonResponse(
+            {
+              ok: false,
+              code: "FORBIDDEN",
+              error: "본인의 구매 내역만 환불 요청할 수 있습니다.",
+            },
+            403
+          );
+        }
+
+        let purchaseRow = lookup.purchaseRow;
+        let resolvedOrderId = purchaseRow.order_id ? String(purchaseRow.order_id).trim() : null;
+        const rawTok = purchaseRow.purchase_token ? String(purchaseRow.purchase_token).trim() : "";
+
+        // Sync live Play state & resolve missing orderId before evaluating eligibility
+        if (rawTok && !rawTok.startsWith("order:") && purchaseRow.status !== "canceled") {
+          const liveVerified = await verifyGooglePlayPurchase(env, {
+            sku: purchaseRow.sku || null,
+            productType: purchaseRow.product_type === "subscription" ? "subscription" : "inapp",
+            purchaseToken: rawTok,
+            requireCompleted: false,
+          }).catch(() => null);
+
+          if (liveVerified) {
+            if (liveVerified.orderId && !resolvedOrderId) {
+              resolvedOrderId = String(liveVerified.orderId).trim();
+            }
+            if (isPurchaseCanceled(liveVerified.purchaseState)) {
+              await upsertIapPurchaseInDb(env.DB, {
+                userKey: auth.sub,
+                purchaseToken: rawTok,
+                sku: liveVerified.sku || purchaseRow.sku || null,
+                productType: liveVerified.productType || purchaseRow.product_type || "inapp",
+                orderId: resolvedOrderId || purchaseRow.order_id || null,
+                purchaseOptionId: liveVerified.purchaseOptionId || purchaseRow.purchase_option_id || null,
+                basePlanId: liveVerified.basePlanId || purchaseRow.base_plan_id || null,
+                offerId: liveVerified.offerId || purchaseRow.offer_id || null,
+                quantity: liveVerified.quantity || purchaseRow.quantity || 1,
+                purchaseState: liveVerified.purchaseState || "CANCELED",
+                consumptionState: liveVerified.consumptionState ?? purchaseRow.consumption_state ?? null,
+                acknowledgementState:
+                  liveVerified.acknowledgementState ?? purchaseRow.acknowledgement_state ?? null,
+                isCompleted: false,
+                status: "canceled",
+                source: purchaseRow.source || "user_refund_sync",
+                lastErrorCode: "PURCHASE_CANCELED",
+                lastError: "Already canceled/refunded on Google Play",
+              }).catch(() => null);
+
+              return jsonResponse(
+                {
+                  ok: false,
+                  code: "ALREADY_REFUNDED",
+                  error: "이미 Google Play에서 취소 또는 환불 처리된 구매 건입니다.",
+                },
+                409,
+                { "Cache-Control": "no-store" }
+              );
+            }
+            if (isPurchasePending(liveVerified.purchaseState)) {
+              return jsonResponse(
+                {
+                  ok: false,
+                  code: "PURCHASE_PENDING",
+                  error: "결제 승인 대기 중인 건은 환불할 수 없습니다.",
+                },
+                409,
+                { "Cache-Control": "no-store" }
+              );
+            }
+          }
+        }
+
+        const evalRes = await getUserPurchaseRefundEligibilityFromDb(env.DB, {
+          userKey: auth.sub,
+          purchaseRow:
+            resolvedOrderId && !purchaseRow.order_id
+              ? { ...purchaseRow, order_id: resolvedOrderId }
+              : purchaseRow,
+        });
+
+        if (!evalRes.eligibility.refundEligible) {
+          const rejectStatus =
+            evalRes.eligibility.refundIneligibleReason === "MISSING_ORDER_ID" ? 400 : 409;
+          return jsonResponse(
+            {
+              ok: false,
+              code: evalRes.eligibility.refundIneligibleReason || "REFUND_NOT_ELIGIBLE",
+              error: evalRes.eligibility.refundMessage || "환불이 불가능한 구매 건입니다.",
+              eligibility: evalRes.eligibility,
+            },
+            rejectStatus,
+            { "Cache-Control": "no-store" }
+          );
+        }
+
+        const claimRes = await claimAndClawbackUserPurchaseRefundInDb(env.DB, {
+          userKey: auth.sub,
+          purchaseId: Number(purchaseRow.id),
+          resolvedOrderId,
+        });
+        if (!claimRes.ok) {
+          return jsonResponse(
+            {
+              ok: false,
+              code: claimRes.code || "REFUND_NOT_ELIGIBLE",
+              error: claimRes.error || "환불을 처리할 수 없습니다.",
+              ...(claimRes.eligibility ? { eligibility: claimRes.eligibility } : {}),
+            },
+            claimRes.status || 409,
+            { "Cache-Control": "no-store" }
+          );
+        }
+
+        let playRefundResult = null;
+        try {
+          playRefundResult = await refundGooglePlayPurchase(env, {
+            orderId: resolvedOrderId || purchaseRow.order_id || null,
+            sku: purchaseRow.sku || null,
+            productType: purchaseRow.product_type || "inapp",
+            purchaseToken: rawTok || null,
+            revoke: true,
+          });
+        } catch (playErr) {
+          await rollbackUserPurchaseRefundClaimInDb(env.DB, claimRes.rollbackState);
+          const errStatus =
+            playErr && typeof playErr === "object" && typeof playErr.status === "number"
+              ? playErr.status
+              : 502;
+          return jsonResponse(
+            {
+              ok: false,
+              code: (playErr && typeof playErr === "object" && playErr.code) || "GOOGLE_PLAY_REFUND_FAILED",
+              error:
+                playErr instanceof Error
+                  ? playErr.message
+                  : "Google Play 환불 요청 중 오류가 발생했습니다.",
+            },
+            errStatus,
+            { "Cache-Control": "no-store" }
+          );
+        }
+
+        const finalized = await finalizeUserPurchaseRefundInDb(env.DB, {
+          rollbackState: claimRes.rollbackState,
+          playRefundResult,
+          reason,
+        });
+
+        return jsonResponse(
+          {
+            ok: true,
+            refunded: true,
+            revoked: Boolean(playRefundResult?.revoked ?? true),
+            alreadyCanceledOnPlay: Boolean(playRefundResult?.alreadyCanceled),
+            apiSource: playRefundResult?.apiSource || "orders.refund",
+            message: "환불 요청이 완료되었으며 지급된 이용 권한이 회수되었습니다.",
+            purchase: finalized.purchase,
+            quota: finalized.quota,
+            refundLog: finalized.refundLog,
+          },
+          200,
+          { "Cache-Control": "no-store" }
+        );
+      } catch (err) {
+        const status =
+          err && typeof err === "object" && typeof err.status === "number" ? err.status : 500;
+        return jsonResponse(
+          {
+            ok: false,
+            ...(err && typeof err === "object" && err.code ? { code: err.code } : {}),
+            error: status !== 500 ? err.message : "환불 요청 처리 중 오류가 발생했습니다.",
             ...(status === 500 ? { detail: err instanceof Error ? err.message : String(err) } : {}),
           },
           status

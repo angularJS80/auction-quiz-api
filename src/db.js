@@ -11961,6 +11961,220 @@ export function formatIapPurchaseRow(row, { includePurchaseToken = false } = {})
   };
 }
 
+function isPurchaseCanceledRawState(rawState) {
+  if (rawState === 1 || rawState === "1") return true;
+  const s = String(rawState ?? "").toUpperCase().trim();
+  return (
+    s === "CANCELED" ||
+    s === "CANCELLED" ||
+    s === "REFUNDED" ||
+    s === "SUBSCRIPTION_STATE_CANCELED" ||
+    s === "SUBSCRIPTION_STATE_EXPIRED"
+  );
+}
+
+function isPurchasePendingRawState(rawState) {
+  if (rawState === 2 || rawState === "2" || rawState === 4 || rawState === "4") return true;
+  const s = String(rawState ?? "").toUpperCase().trim();
+  return s === "PENDING" || s === "PAYMENT_PENDING" || s === "SUBSCRIPTION_STATE_PENDING";
+}
+
+export function evaluatePurchaseRefundEligibility({
+  purchaseRow,
+  grantLog = null,
+  quotaRow = null,
+  consumeLogs = [],
+}) {
+  if (!purchaseRow) {
+    return {
+      alreadyGranted: false,
+      grantLogId: null,
+      quotaKey: "default",
+      grantType: null,
+      grantedCount: 0,
+      isUsed: false,
+      usedCountAfterPurchase: 0,
+      refundEligible: false,
+      canRefund: false,
+      refundStatus: "ineligible",
+      refundIneligibleReason: "PURCHASE_NOT_FOUND",
+      refundMessage: "구매 내역을 찾을 수 없습니다.",
+      refundedAt: null,
+    };
+  }
+
+  const meta = safeParseJsonObject(purchaseRow.meta_json, {});
+  const grantMeta = grantLog ? safeParseJsonObject(grantLog.meta_json, {}) : {};
+  const statusVal = String(purchaseRow.status || "").trim().toLowerCase();
+  const isCanceled = statusVal === "canceled" || statusVal === "refunded" || isPurchaseCanceledRawState(purchaseRow.purchase_state);
+  const isPendingPayment = statusVal === "pending_payment" || isPurchasePendingRawState(purchaseRow.purchase_state);
+  const isRefundPending = statusVal === "refund_pending";
+  const alreadyRefunded =
+    isCanceled ||
+    Boolean(meta?.refundedAt) ||
+    Boolean(grantMeta?.refundedAt) ||
+    String(grantLog?.verification_status || "") === "refunded";
+
+  const quotaKey = String(grantLog?.quota_key || meta?.quotaKey || "default");
+  const grantedCount = grantLog ? Math.max(0, Number(grantLog.delta ?? 0)) : 0;
+  const grantType =
+    grantMeta?.grantType ||
+    (grantLog && grantedCount > 0 ? "count" : null);
+  const isUnlimitedGrant =
+    grantType === "unlimited_days" ||
+    grantType === "unlimited_forever" ||
+    String(purchaseRow.product_type || "").toLowerCase() === "subscription";
+
+  const grantLogId = grantLog ? Number(grantLog.id ?? 0) : null;
+  const postGrantConsumes =
+    grantLogId && Array.isArray(consumeLogs)
+      ? consumeLogs.filter(
+          (c) =>
+            String(c?.quota_key || "default") === quotaKey &&
+            Number(c?.id ?? 0) > grantLogId
+        )
+      : [];
+
+  const usedEventsAfterPurchase = postGrantConsumes.length;
+  const usedAmountAfterPurchase = postGrantConsumes.reduce(
+    (sum, c) => sum + Math.max(0, Math.abs(Number(c?.delta ?? 0))),
+    0
+  );
+  const currentRemaining = Math.max(0, Number(quotaRow?.remaining_count ?? 0));
+
+  let isUsed = false;
+  let usedReasonCode = null;
+  let usedMessage = null;
+
+  if (grantLog) {
+    if (isUnlimitedGrant) {
+      if (usedEventsAfterPurchase > 0) {
+        isUsed = true;
+        usedReasonCode = "ALREADY_USED";
+        usedMessage = "구매 이후 서비스를 이미 이용하여 환불할 수 없습니다.";
+      }
+    } else if (usedEventsAfterPurchase > 0 || usedAmountAfterPurchase > 0) {
+      isUsed = true;
+      usedReasonCode = "ALREADY_USED";
+      usedMessage = "구매 이후 이용 횟수를 이미 사용하여 환불할 수 없습니다.";
+    } else if (grantedCount > 0 && currentRemaining < grantedCount) {
+      isUsed = true;
+      usedReasonCode = "INSUFFICIENT_REMAINING_QUOTA";
+      usedMessage = `현재 잔여 이용 횟수(${currentRemaining}회)가 구매 지급 횟수(${grantedCount}회)보다 부족하여 환불할 수 없습니다.`;
+    }
+  }
+
+  const cleanOrderId = purchaseRow.order_id ? String(purchaseRow.order_id).trim() : "";
+  const rawToken = purchaseRow.purchase_token ? String(purchaseRow.purchase_token).trim() : "";
+  const cleanToken = rawToken && !rawToken.startsWith("order:") ? rawToken : "";
+  const isSubscription = String(purchaseRow.product_type || "").toLowerCase() === "subscription";
+  const hasRefundIdentifier = Boolean(cleanOrderId || (isSubscription && purchaseRow.sku && cleanToken));
+
+  let refundEligible = false;
+  let refundStatus = "ineligible";
+  let refundIneligibleReason = null;
+  let refundMessage = "";
+
+  if (alreadyRefunded) {
+    refundStatus = "refunded";
+    refundIneligibleReason = "ALREADY_REFUNDED";
+    refundMessage = "이미 취소 또는 환불 처리된 구매 건입니다.";
+  } else if (isRefundPending) {
+    refundStatus = "ineligible";
+    refundIneligibleReason = "REFUND_IN_PROGRESS";
+    refundMessage = "환불 요청이 현재 처리 중입니다.";
+  } else if (isPendingPayment) {
+    refundStatus = "pending_payment";
+    refundIneligibleReason = "PURCHASE_PENDING";
+    refundMessage = "결제 승인 대기 중인 건은 환불할 수 없습니다.";
+  } else if (isUsed) {
+    refundStatus = "ineligible";
+    refundIneligibleReason = usedReasonCode || "ALREADY_USED";
+    refundMessage = usedMessage || "이미 이용한 상품은 환불할 수 없습니다.";
+  } else if (!hasRefundIdentifier) {
+    refundStatus = "ineligible";
+    refundIneligibleReason = "MISSING_ORDER_ID";
+    refundMessage = "Google Play 주문 번호(orderId)가 없어 환불 요청이 불가합니다.";
+  } else {
+    refundEligible = true;
+    refundStatus = "eligible";
+    refundIneligibleReason = null;
+    refundMessage = "사용 이력이 없어 환불 요청이 가능합니다.";
+  }
+
+  return {
+    alreadyGranted: Boolean(grantLog),
+    grantLogId,
+    quotaKey,
+    grantType,
+    grantedCount,
+    isUsed,
+    usedCountAfterPurchase: usedEventsAfterPurchase,
+    refundEligible,
+    canRefund: refundEligible,
+    refundStatus,
+    refundIneligibleReason,
+    refundMessage,
+    refundedAt: meta?.refundedAt || grantMeta?.refundedAt || (isCanceled ? purchaseRow.updated_at || null : null),
+  };
+}
+
+async function loadUserQuotaContextForRefund(db, userKey) {
+  const cleanUser = String(userKey ?? "").trim();
+  const [quotasRes, grantsRes, consumesRes] = await Promise.all([
+    db.prepare("SELECT * FROM user_usage_quotas WHERE user_key = ?1").bind(cleanUser).all(),
+    db
+      .prepare(
+        `SELECT * FROM user_usage_quota_logs
+         WHERE user_key = ?1 AND action = 'grant'
+         ORDER BY id DESC`
+      )
+      .bind(cleanUser)
+      .all(),
+    db
+      .prepare(
+        `SELECT id, quota_key, delta, created_at FROM user_usage_quota_logs
+         WHERE user_key = ?1 AND action = 'consume'
+         ORDER BY id ASC`
+      )
+      .bind(cleanUser)
+      .all(),
+  ]);
+
+  const quotaMap = new Map();
+  for (const q of quotasRes?.results || []) {
+    if (q?.quota_key) {
+      quotaMap.set(String(q.quota_key), q);
+    }
+  }
+
+  const grantByToken = new Map();
+  const grantByOrderId = new Map();
+  for (const g of grantsRes?.results || []) {
+    const tok = g?.purchase_token ? String(g.purchase_token).trim() : "";
+    const oid = g?.order_id ? String(g.order_id).trim() : "";
+    if (tok && !grantByToken.has(tok)) grantByToken.set(tok, g);
+    if (oid && !grantByOrderId.has(oid)) grantByOrderId.set(oid, g);
+  }
+
+  const consumeLogs = consumesRes?.results || [];
+  return {
+    quotaMap,
+    grantByToken,
+    grantByOrderId,
+    consumeLogs,
+    allGrants: grantsRes?.results || [],
+  };
+}
+
+function matchGrantLogForPurchaseRow(row, ctx) {
+  const tok = row?.purchase_token ? String(row.purchase_token).trim() : "";
+  const oid = row?.order_id ? String(row.order_id).trim() : "";
+  if (tok && ctx.grantByToken.has(tok)) return ctx.grantByToken.get(tok);
+  if (oid && ctx.grantByOrderId.has(oid)) return ctx.grantByOrderId.get(oid);
+  return null;
+}
+
 export async function listUserIapPurchasesFromDb(
   db,
   {
@@ -11987,6 +12201,7 @@ export async function listUserIapPurchasesFromDb(
         pendingGrantCount: 0,
         grantFailedCount: 0,
         canceledCount: 0,
+        refundableCount: 0,
       },
       purchases: [],
     };
@@ -12010,7 +12225,7 @@ export async function listUserIapPurchasesFromDb(
   }
 
   const whereSql = conditions.join(" AND ");
-  const [totalRow, summaryRow, listRes] = await Promise.all([
+  const [totalRow, summaryRow, listRes, activeRowsRes, quotaCtx] = await Promise.all([
     db.prepare(`SELECT COUNT(*) AS cnt FROM iap_purchases WHERE ${whereSql}`).bind(...binds).first(),
     db
       .prepare(
@@ -12035,10 +12250,58 @@ export async function listUserIapPurchasesFromDb(
       )
       .bind(...binds, safeLimit, safeOffset)
       .all(),
+    db
+      .prepare(
+        `SELECT * FROM iap_purchases
+         WHERE user_key = ?1 AND status NOT IN ('canceled', 'refunded', 'pending_payment')
+         ORDER BY id DESC LIMIT 200`
+      )
+      .bind(cleanUser)
+      .all(),
+    loadUserQuotaContextForRefund(db, cleanUser),
   ]);
 
+  let refundableCount = 0;
+  const eligibilityById = new Map();
+  for (const activeRow of activeRowsRes?.results || []) {
+    const grantLog = matchGrantLogForPurchaseRow(activeRow, quotaCtx);
+    const qKey = String(
+      grantLog?.quota_key ||
+        safeParseJsonObject(activeRow?.meta_json, {})?.quotaKey ||
+        "default"
+    );
+    const quotaRow = quotaCtx.quotaMap.get(qKey) || null;
+    const elig = evaluatePurchaseRefundEligibility({
+      purchaseRow: activeRow,
+      grantLog,
+      quotaRow,
+      consumeLogs: quotaCtx.consumeLogs,
+    });
+    eligibilityById.set(Number(activeRow.id), elig);
+    if (elig.refundEligible) refundableCount += 1;
+  }
+
   const purchases = (listRes?.results || [])
-    .map((row) => formatIapPurchaseRow(row, { includePurchaseToken }))
+    .map((row) => {
+      const base = formatIapPurchaseRow(row, { includePurchaseToken });
+      if (!base) return null;
+      let elig = eligibilityById.get(Number(row.id));
+      if (!elig) {
+        const grantLog = matchGrantLogForPurchaseRow(row, quotaCtx);
+        const qKey = String(grantLog?.quota_key || base.meta?.quotaKey || "default");
+        const quotaRow = quotaCtx.quotaMap.get(qKey) || null;
+        elig = evaluatePurchaseRefundEligibility({
+          purchaseRow: row,
+          grantLog,
+          quotaRow,
+          consumeLogs: quotaCtx.consumeLogs,
+        });
+      }
+      return {
+        ...base,
+        ...elig,
+      };
+    })
     .filter(Boolean);
 
   return {
@@ -12053,8 +12316,438 @@ export async function listUserIapPurchasesFromDb(
       pendingGrantCount: Number(summaryRow?.pending_grant_count ?? 0),
       grantFailedCount: Number(summaryRow?.grant_failed_count ?? 0),
       canceledCount: Number(summaryRow?.canceled_count ?? 0),
+      refundableCount,
     },
     purchases,
+  };
+}
+
+export async function findUserIapPurchaseForRefundFromDb(
+  db,
+  { userKey, purchaseId = null, purchaseToken = null, orderId = null } = {}
+) {
+  await ensureQuestionsSchema(db);
+  const cleanUser = String(userKey ?? "").trim();
+  const cleanId =
+    purchaseId !== null && purchaseId !== undefined && Number(purchaseId) > 0
+      ? Math.floor(Number(purchaseId))
+      : null;
+  const cleanToken = purchaseToken ? String(purchaseToken).trim() : null;
+  const cleanOrderId = orderId ? String(orderId).trim() : null;
+
+  let row = null;
+  if (cleanId) {
+    row = await db.prepare("SELECT * FROM iap_purchases WHERE id = ?1 LIMIT 1").bind(cleanId).first();
+  } else if (cleanToken) {
+    row = await db
+      .prepare("SELECT * FROM iap_purchases WHERE purchase_token = ?1 LIMIT 1")
+      .bind(cleanToken)
+      .first();
+  } else if (cleanOrderId) {
+    row = await db
+      .prepare("SELECT * FROM iap_purchases WHERE order_id = ?1 AND user_key = ?2 ORDER BY id DESC LIMIT 1")
+      .bind(cleanOrderId, cleanUser)
+      .first();
+    if (!row) {
+      row = await db
+        .prepare("SELECT * FROM iap_purchases WHERE order_id = ?1 ORDER BY id DESC LIMIT 1")
+        .bind(cleanOrderId)
+        .first();
+    }
+  }
+
+  if (!row) {
+    return { found: false, forbidden: false, purchaseRow: null };
+  }
+  if (String(row.user_key || "") !== cleanUser) {
+    return { found: true, forbidden: true, purchaseRow: null };
+  }
+  return { found: true, forbidden: false, purchaseRow: row };
+}
+
+export async function getUserPurchaseRefundEligibilityFromDb(db, { userKey, purchaseRow }) {
+  await ensureQuestionsSchema(db);
+  const cleanUser = String(userKey ?? "").trim();
+  const quotaCtx = await loadUserQuotaContextForRefund(db, cleanUser);
+  const grantLog = matchGrantLogForPurchaseRow(purchaseRow, quotaCtx);
+  const qKey = String(
+    grantLog?.quota_key || safeParseJsonObject(purchaseRow?.meta_json, {})?.quotaKey || "default"
+  );
+  const quotaRow = quotaCtx.quotaMap.get(qKey) || null;
+  const eligibility = evaluatePurchaseRefundEligibility({
+    purchaseRow,
+    grantLog,
+    quotaRow,
+    consumeLogs: quotaCtx.consumeLogs,
+  });
+  return {
+    eligibility,
+    grantLog,
+    quota: quotaRow ? formatUserUsageQuotaRow(quotaRow) : null,
+  };
+}
+
+export async function claimAndClawbackUserPurchaseRefundInDb(
+  db,
+  { userKey, purchaseId, resolvedOrderId = null } = {}
+) {
+  await ensureQuestionsSchema(db);
+  const cleanUser = String(userKey ?? "").trim();
+  const cleanId = Math.floor(Number(purchaseId));
+  if (!cleanUser || !Number.isFinite(cleanId) || cleanId <= 0) {
+    return { ok: false, status: 400, code: "INVALID_PURCHASE_ID", error: "유효한 구매 ID가 필요합니다." };
+  }
+
+  const beforeRow = await db
+    .prepare("SELECT * FROM iap_purchases WHERE id = ?1 AND user_key = ?2 LIMIT 1")
+    .bind(cleanId, cleanUser)
+    .first();
+  if (!beforeRow) {
+    return { ok: false, status: 404, code: "PURCHASE_NOT_FOUND", error: "구매 내역을 찾을 수 없습니다." };
+  }
+
+  const previousStatus = String(beforeRow.status || "completed");
+  const lockRes = await db
+    .prepare(
+      `UPDATE iap_purchases
+       SET status = 'refund_pending',
+           order_id = COALESCE(?3, order_id),
+           updated_at = datetime('now')
+       WHERE id = ?1
+         AND user_key = ?2
+         AND status NOT IN ('canceled', 'refunded', 'refund_pending', 'pending_payment')`
+    )
+    .bind(cleanId, cleanUser, resolvedOrderId ? String(resolvedOrderId).trim() : null)
+    .run();
+
+  if (Number(lockRes?.meta?.changes ?? 0) !== 1) {
+    return {
+      ok: false,
+      status: 409,
+      code:
+        previousStatus === "canceled" || previousStatus === "refunded"
+          ? "ALREADY_REFUNDED"
+          : previousStatus === "pending_payment"
+            ? "PURCHASE_PENDING"
+            : "REFUND_IN_PROGRESS",
+      error:
+        previousStatus === "canceled" || previousStatus === "refunded"
+          ? "이미 취소 또는 환불 처리된 구매 건입니다."
+          : previousStatus === "pending_payment"
+            ? "결제 승인 대기 중인 건은 환불할 수 없습니다."
+            : "환불 요청이 이미 처리 중입니다.",
+    };
+  }
+
+  const lockedRow = await db
+    .prepare("SELECT * FROM iap_purchases WHERE id = ?1 LIMIT 1")
+    .bind(cleanId)
+    .first();
+
+  const restoreStatus = async () => {
+    await db
+      .prepare("UPDATE iap_purchases SET status = ?2, updated_at = datetime('now') WHERE id = ?1")
+      .bind(cleanId, previousStatus)
+      .run()
+      .catch(() => null);
+  };
+
+  const quotaCtx = await loadUserQuotaContextForRefund(db, cleanUser);
+  const grantLog = matchGrantLogForPurchaseRow(lockedRow, quotaCtx);
+  const qKey = String(
+    grantLog?.quota_key || safeParseJsonObject(lockedRow?.meta_json, {})?.quotaKey || "default"
+  );
+  const quotaRow = quotaCtx.quotaMap.get(qKey) || null;
+  const eligibility = evaluatePurchaseRefundEligibility({
+    purchaseRow: { ...lockedRow, status: previousStatus },
+    grantLog,
+    quotaRow,
+    consumeLogs: quotaCtx.consumeLogs,
+  });
+
+  if (!eligibility.refundEligible) {
+    await restoreStatus();
+    return {
+      ok: false,
+      status: eligibility.refundIneligibleReason === "MISSING_ORDER_ID" ? 400 : 409,
+      code: eligibility.refundIneligibleReason || "REFUND_NOT_ELIGIBLE",
+      error: eligibility.refundMessage || "환불이 불가능한 구매 건입니다.",
+      eligibility,
+    };
+  }
+
+  const rollbackState = {
+    userKey: cleanUser,
+    purchaseId: cleanId,
+    previousStatus,
+    purchaseRow: lockedRow,
+    grantLog: grantLog || null,
+    quotaKey: qKey,
+    deductedCount: 0,
+    revokedUnlimited: false,
+    prevIsUnlimited: Number(quotaRow?.is_unlimited ?? 0),
+    prevUnlimitedExpiresAt: quotaRow?.unlimited_expires_at || null,
+  };
+
+  if (grantLog) {
+    const grantMeta = safeParseJsonObject(grantLog.meta_json, {});
+    const grantType =
+      grantMeta?.grantType || (Number(grantLog.delta ?? 0) > 0 ? "count" : "count");
+    const isUnlimitedGrant =
+      grantType === "unlimited_days" || grantType === "unlimited_forever";
+    const deltaCount = Math.max(0, Math.floor(Number(grantLog.delta ?? 0)));
+
+    if (isUnlimitedGrant) {
+      const otherActiveUnlimited = quotaCtx.allGrants.some((g) => {
+        if (Number(g.id) === Number(grantLog.id)) return false;
+        if (String(g.quota_key || "default") !== qKey) return false;
+        if (String(g.verification_status || "") === "refunded") return false;
+        const m = safeParseJsonObject(g.meta_json, {});
+        if (m?.refundedAt) return false;
+        return String(m?.grantType || "").startsWith("unlimited");
+      });
+
+      if (!otherActiveUnlimited && quotaRow && Number(quotaRow.is_unlimited ?? 0) === 1) {
+        await db
+          .prepare(
+            `UPDATE user_usage_quotas
+             SET is_unlimited = 0,
+                 unlimited_expires_at = NULL,
+                 updated_at = datetime('now')
+             WHERE user_key = ?1 AND quota_key = ?2`
+          )
+          .bind(cleanUser, qKey)
+          .run();
+        rollbackState.revokedUnlimited = true;
+      }
+    } else if (deltaCount > 0) {
+      const decRes = await db
+        .prepare(
+          `UPDATE user_usage_quotas
+           SET remaining_count = remaining_count - ?3,
+               total_granted_count = MAX(0, total_granted_count - ?3),
+               updated_at = datetime('now')
+           WHERE user_key = ?1 AND quota_key = ?2 AND remaining_count >= ?3`
+        )
+        .bind(cleanUser, qKey, deltaCount)
+        .run();
+
+      if (Number(decRes?.meta?.changes ?? 0) !== 1) {
+        await restoreStatus();
+        return {
+          ok: false,
+          status: 409,
+          code: "INSUFFICIENT_REMAINING_QUOTA",
+          error: "잔여 이용 횟수가 부족하여 환불할 수 없습니다.",
+        };
+      }
+      rollbackState.deductedCount = deltaCount;
+    }
+
+    // Double check no consume log slipped in concurrently just before our update
+    const postCheckConsume = await db
+      .prepare(
+        `SELECT id FROM user_usage_quota_logs
+         WHERE user_key = ?1 AND quota_key = ?2 AND action = 'consume' AND id > ?3
+         LIMIT 1`
+      )
+      .bind(cleanUser, qKey, Number(grantLog.id))
+      .first();
+
+    if (postCheckConsume) {
+      await rollbackUserPurchaseRefundClaimInDb(db, rollbackState);
+      return {
+        ok: false,
+        status: 409,
+        code: "ALREADY_USED",
+        error: "구매 이후 이용 횟수를 이미 사용하여 환불할 수 없습니다.",
+      };
+    }
+  }
+
+  return { ok: true, rollbackState, eligibility };
+}
+
+export async function rollbackUserPurchaseRefundClaimInDb(db, rollbackState) {
+  if (!rollbackState || !rollbackState.purchaseId) return;
+  const {
+    userKey,
+    purchaseId,
+    previousStatus,
+    quotaKey,
+    deductedCount,
+    revokedUnlimited,
+    prevIsUnlimited,
+    prevUnlimitedExpiresAt,
+  } = rollbackState;
+
+  if (deductedCount > 0) {
+    await db
+      .prepare(
+        `UPDATE user_usage_quotas
+         SET remaining_count = remaining_count + ?3,
+             total_granted_count = total_granted_count + ?3,
+             updated_at = datetime('now')
+         WHERE user_key = ?1 AND quota_key = ?2`
+      )
+      .bind(userKey, quotaKey, deductedCount)
+      .run()
+      .catch(() => null);
+  }
+
+  if (revokedUnlimited) {
+    await db
+      .prepare(
+        `UPDATE user_usage_quotas
+         SET is_unlimited = ?3,
+             unlimited_expires_at = ?4,
+             updated_at = datetime('now')
+         WHERE user_key = ?1 AND quota_key = ?2`
+      )
+      .bind(userKey, quotaKey, prevIsUnlimited ? 1 : 0, prevUnlimitedExpiresAt || null)
+      .run()
+      .catch(() => null);
+  }
+
+  await db
+    .prepare("UPDATE iap_purchases SET status = ?2, updated_at = datetime('now') WHERE id = ?1")
+    .bind(purchaseId, previousStatus || "completed")
+    .run()
+    .catch(() => null);
+}
+
+export async function finalizeUserPurchaseRefundInDb(
+  db,
+  { rollbackState, playRefundResult = {}, reason = "user_requested" } = {}
+) {
+  await ensureQuestionsSchema(db);
+  const { userKey, purchaseId, purchaseRow, grantLog, quotaKey, deductedCount } = rollbackState;
+  const nowIso = new Date().toISOString();
+  const cleanReason = String(reason || "user_requested").trim().slice(0, 200) || "user_requested";
+
+  const prevMeta = safeParseJsonObject(purchaseRow?.meta_json, {});
+  const nextMeta = {
+    ...prevMeta,
+    refundedAt: nowIso,
+    refundReason: cleanReason,
+    refundedBy: "user",
+    refundApiSource: playRefundResult?.apiSource || "orders.refund",
+    refundAlreadyCanceledOnPlay: Boolean(playRefundResult?.alreadyCanceled),
+    refundQuotaClawedBack: deductedCount > 0 || Boolean(rollbackState.revokedUnlimited),
+  };
+
+  await db
+    .prepare(
+      `UPDATE iap_purchases
+       SET status = 'canceled',
+           purchase_state = 'CANCELED',
+           is_completed = 0,
+           order_id = COALESCE(?2, order_id),
+           last_error_code = 'USER_REFUNDED',
+           last_error = ?3,
+           meta_json = ?4,
+           updated_at = datetime('now')
+       WHERE id = ?1`
+    )
+    .bind(
+      purchaseId,
+      playRefundResult?.orderId || null,
+      `User refund (${cleanReason})`,
+      JSON.stringify(nextMeta)
+    )
+    .run();
+
+  let refundLog = null;
+  if (grantLog) {
+    const grantMeta = safeParseJsonObject(grantLog.meta_json, {});
+    const nextGrantMeta = {
+      ...grantMeta,
+      refundedAt: nowIso,
+      refundReason: cleanReason,
+      refundedBy: "user",
+      refundApiSource: playRefundResult?.apiSource || "orders.refund",
+    };
+
+    await db
+      .prepare(
+        `UPDATE user_usage_quota_logs
+         SET verification_status = 'refunded',
+             meta_json = ?2
+         WHERE id = ?1`
+      )
+      .bind(Number(grantLog.id), JSON.stringify(nextGrantMeta))
+      .run();
+
+    const updatedQuotaRow = await db
+      .prepare("SELECT * FROM user_usage_quotas WHERE user_key = ?1 AND quota_key = ?2 LIMIT 1")
+      .bind(userKey, quotaKey)
+      .first();
+    const balanceAfter = Math.max(0, Number(updatedQuotaRow?.remaining_count ?? 0));
+
+    // Note: keep purchase_token NULL on action='refund' row due to unique index idx_usage_quota_logs_purchase_token
+    const logRes = await db
+      .prepare(
+        `INSERT INTO user_usage_quota_logs (
+           user_key, quota_key, action, delta, balance_after, sku, product_type,
+           purchase_token, order_id, idempotency_key, verification_status, reason, meta_json, created_at
+         ) VALUES (?1, ?2, 'refund', ?3, ?4, ?5, ?6, NULL, ?7, ?8, 'refunded', ?9, ?10, datetime('now'))`
+      )
+      .bind(
+        userKey,
+        quotaKey,
+        deductedCount > 0 ? -deductedCount : 0,
+        balanceAfter,
+        purchaseRow?.sku || grantLog?.sku || null,
+        purchaseRow?.product_type || grantLog?.product_type || "inapp",
+        playRefundResult?.orderId || purchaseRow?.order_id || grantLog?.order_id || null,
+        `refund:${purchaseId}`,
+        cleanReason,
+        JSON.stringify({
+          purchaseId,
+          grantLogId: Number(grantLog.id),
+          purchaseTokenMasked: maskPurchaseToken(purchaseRow?.purchase_token),
+          refundedAt: nowIso,
+          apiSource: playRefundResult?.apiSource || "orders.refund",
+        })
+      )
+      .run()
+      .catch(() => null);
+
+    const insertedLogId = Number(logRes?.meta?.last_row_id ?? 0);
+    if (insertedLogId) {
+      const rLog = await db
+        .prepare("SELECT * FROM user_usage_quota_logs WHERE id = ?1 LIMIT 1")
+        .bind(insertedLogId)
+        .first();
+      refundLog = formatUserUsageQuotaLogRow(rLog);
+    }
+  }
+
+  const updatedPurchaseRow = await db
+    .prepare("SELECT * FROM iap_purchases WHERE id = ?1 LIMIT 1")
+    .bind(purchaseId)
+    .first();
+  const { quotas } = await getUserUsageQuotaFromDb(db, userKey, {
+    quotaKey,
+    skipInitialGrant: true,
+  });
+
+  return {
+    purchase: {
+      ...formatIapPurchaseRow(updatedPurchaseRow, { includePurchaseToken: false }),
+      alreadyGranted: Boolean(grantLog),
+      grantLogId: grantLog ? Number(grantLog.id) : null,
+      quotaKey,
+      isUsed: false,
+      refundEligible: false,
+      canRefund: false,
+      refundStatus: "refunded",
+      refundIneligibleReason: "ALREADY_REFUNDED",
+      refundMessage: "환불 요청이 완료되었습니다.",
+      refundedAt: nowIso,
+    },
+    quota: quotas[0] || null,
+    refundLog,
   };
 }
 
@@ -13247,13 +13940,15 @@ export async function deletePurchaseHistoryLogsFromDb(
       if (entry.hadUnlimitedGrant) {
         const remainingUnlimited = await db
           .prepare(
-            `SELECT id, meta_json FROM user_usage_quota_logs
+            `SELECT id, verification_status, meta_json FROM user_usage_quota_logs
              WHERE user_key = ?1 AND quota_key = ?2 AND action = 'grant'`
           )
           .bind(entry.userKey, entry.quotaKey)
           .all();
         const stillUnlimited = (remainingUnlimited?.results || []).some((r) => {
+          if (String(r?.verification_status || "") === "refunded") return false;
           const m = safeParseJsonObject(r?.meta_json, {});
+          if (m?.refundedAt) return false;
           return String(m?.grantType || "").startsWith("unlimited");
         });
         if (!stillUnlimited) {

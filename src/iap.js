@@ -1506,4 +1506,151 @@ export async function acknowledgeGooglePlayPurchase(
   throw err;
 }
 
+/**
+ * Refunds and optionally revokes a Google Play purchase (`inapp` or `subscription`).
+ * - Primary: `POST /applications/{packageName}/orders/{orderId}:refund?revoke=true`
+ * - Subscription fallback: `POST /applications/{packageName}/purchases/subscriptions/{sku}/tokens/{token}:revoke`
+ * - If Play rejects with 400/404/409/410 and a valid purchaseToken already shows CANCELED on Play,
+ *   treats it as alreadyCanceled so D1 can safely synchronize.
+ */
+export async function refundGooglePlayPurchase(
+  env,
+  {
+    orderId = null,
+    sku = null,
+    productType = "inapp",
+    purchaseToken = null,
+    revoke = true,
+    packageName = null,
+  }
+) {
+  const cleanOrderId = String(orderId ?? "").trim();
+  const cleanSku = String(sku ?? "").trim();
+  const rawToken = String(purchaseToken ?? "").trim();
+  const cleanToken = rawToken && !rawToken.startsWith("order:") ? rawToken : "";
+  const isSub = String(productType || "inapp").trim().toLowerCase() === "subscription";
+
+  if (!cleanOrderId && !(isSub && cleanSku && cleanToken)) {
+    const err = new Error("환불 처리를 위한 Google Play 주문 번호(orderId)가 없습니다.");
+    err.status = 400;
+    err.code = "MISSING_ORDER_ID";
+    throw err;
+  }
+
+  const serviceAccount = parseGoogleServiceAccount(env);
+  if (!serviceAccount) {
+    const err = new Error(
+      "Google 서비스 계정(FIREBASE_SERVICE_ACCOUNT_JSON 또는 GOOGLE_SERVICE_ACCOUNT_JSON)이 설정되어 있지 않습니다."
+    );
+    err.status = 500;
+    err.code = "GOOGLE_SERVICE_ACCOUNT_MISSING";
+    throw err;
+  }
+
+  const cleanPackageName = normalizeAndroidPackageName(packageName || env?.GOOGLE_PLAY_PACKAGE_NAME);
+  if (!cleanPackageName) {
+    const err = new Error(
+      "Android 패키지명(GOOGLE_PLAY_PACKAGE_NAME)이 설정되지 않았거나 형식이 올바르지 않습니다."
+    );
+    err.status = 500;
+    err.code = "GOOGLE_PLAY_PACKAGE_MISSING";
+    throw err;
+  }
+
+  const accessToken = await getGoogleOAuthAccessToken(serviceAccount, [ANDROID_PUBLISHER_SCOPE]);
+  const headers = {
+    Authorization: `Bearer ${accessToken}`,
+    Accept: "application/json",
+  };
+  const encodedPkg = encodeURIComponent(cleanPackageName);
+
+  let lastRes = null;
+  let lastRawText = "";
+  let lastJson = null;
+
+  if (cleanOrderId) {
+    const refundUrl = `${GOOGLE_PLAY_API_BASE}/${encodedPkg}/orders/${encodeURIComponent(cleanOrderId)}:refund?revoke=${revoke ? "true" : "false"}`;
+    const res = await fetch(refundUrl, { method: "POST", headers });
+    if (res.ok) {
+      return {
+        ok: true,
+        refunded: true,
+        revoked: Boolean(revoke),
+        alreadyCanceled: false,
+        apiSource: "orders.refund",
+        orderId: cleanOrderId,
+        purchaseState: "CANCELED",
+      };
+    }
+    lastRes = res;
+    lastRawText = await res.text().catch(() => "");
+    try {
+      lastJson = lastRawText ? JSON.parse(lastRawText) : null;
+    } catch {
+      lastJson = null;
+    }
+  }
+
+  // Subscription fallback via legacy :revoke when orderId failed or wasn't available
+  if (isSub && cleanSku && cleanToken && (!lastRes || lastRes.status === 400 || lastRes.status === 404)) {
+    const revokeUrl = `${GOOGLE_PLAY_API_BASE}/${encodedPkg}/purchases/subscriptions/${encodeURIComponent(cleanSku)}/tokens/${encodeURIComponent(cleanToken)}:revoke`;
+    const subRes = await fetch(revokeUrl, { method: "POST", headers });
+    if (subRes.ok) {
+      return {
+        ok: true,
+        refunded: true,
+        revoked: true,
+        alreadyCanceled: false,
+        apiSource: "subscriptions.revoke",
+        orderId: cleanOrderId || null,
+        purchaseState: "CANCELED",
+      };
+    }
+    if (!lastRes) {
+      lastRes = subRes;
+      lastRawText = await subRes.text().catch(() => "");
+      try {
+        lastJson = lastRawText ? JSON.parse(lastRawText) : null;
+      } catch {
+        lastJson = null;
+      }
+    }
+  }
+
+  // If Play rejected (400/404/409/410), check current purchase status on Google Play
+  if (
+    cleanToken &&
+    lastRes &&
+    (lastRes.status === 400 || lastRes.status === 404 || lastRes.status === 409 || lastRes.status === 410)
+  ) {
+    const current = await verifyGooglePlayPurchase(env, {
+      sku: cleanSku || null,
+      productType: isSub ? "subscription" : "inapp",
+      purchaseToken: cleanToken,
+      packageName: cleanPackageName,
+      requireCompleted: false,
+    }).catch(() => null);
+    if (current && isPurchaseCanceled(current.purchaseState)) {
+      return {
+        ok: true,
+        refunded: false,
+        revoked: Boolean(revoke),
+        alreadyCanceled: true,
+        apiSource: "verify_canceled_sync",
+        orderId: current.orderId || cleanOrderId || null,
+        purchaseState: current.purchaseState || "CANCELED",
+      };
+    }
+  }
+
+  const playStatus = lastRes?.status || 502;
+  const msg =
+    lastJson?.error?.message || String(lastRawText || "").slice(0, 200) || `HTTP ${playStatus}`;
+  const err = new Error(`Google Play 환불 처리 실패 (${playStatus}): ${msg}`);
+  err.status = playStatus === 400 || playStatus === 404 ? 400 : playStatus === 409 ? 409 : 502;
+  err.playStatus = playStatus;
+  err.code = "GOOGLE_PLAY_REFUND_FAILED";
+  throw err;
+}
+
 

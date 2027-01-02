@@ -4,9 +4,18 @@
  * so both `/openapi.json` and `/docs` stay in sync for frontend developers.
  */
 
-export const API_VERSION = "1.90.0";
+export const API_VERSION = "1.91.0";
 
 export const API_CHANGELOG = [
+  {
+    version: "1.91.0",
+    date: "2027-01-02",
+    summary: "사용자 구매 목록 환불 가능 여부(`refundEligible`, `isUsed`) 조회 및 미사용 결제 환불 요청 API(`POST /api/iap/purchases/refund`) 추가",
+    changes: [
+      "GET /api/iap/purchases: 각 구매 항목에 사용 여부 및 환불 가능 여부 필드(`refundEligible`, `canRefund`, `isUsed`, `usedCountAfterPurchase`, `refundStatus`, `refundIneligibleReason`, `refundMessage`, `grantedCount`, `grantType`, `quotaKey`, `alreadyGranted`, `grantLogId`, `refundedAt`)와 `summary.refundableCount` 포함",
+      "POST /api/iap/purchases/refund (별칭: `/api/payments/refund`, `/api/usage/refund`): 본인 소유 구매 건에 대해 미사용·잔여 횟수 충족 여부를 검증한 뒤 Google Play 환불/회수(`orders/{orderId}:refund?revoke=true` 또는 구독 `:revoke`)를 요청하고, 지급된 이용 권한(횟수/무제한)을 원자적으로 회수 및 환불 로그(`action='refund'`) 기록 (이미 이용한 상품은 409 `ALREADY_USED`로 차단)",
+    ],
+  },
   {
     version: "1.90.0",
     date: "2027-01-01",
@@ -4218,9 +4227,9 @@ export function getOpenApiSpec(serverOrigin = "") {
         get: {
           tags: ["System"],
           operationId: "listUserIapPurchases",
-          summary: "내 전체 구매 원장 조회 (상태 필터 없음)",
+          summary: "내 전체 구매 원장 및 환불 가능 여부 조회",
           description:
-            "로그인 사용자 본인의 `iap_purchases` 단일 구매 원장 내역을 상태 분기 없이 전체 조회합니다. 필요 시 `status`, `productType`, `limit`, `offset` 쿼리 파라미터로 필터링할 수 있습니다.",
+            "로그인 사용자 본인의 `iap_purchases` 단일 구매 원장 내역을 조회합니다. 각 구매 건마다 상품 사용 여부(`isUsed`, `usedCountAfterPurchase`) 및 잔여 이용 횟수를 기준으로 계산된 환불 가능 여부(`refundEligible`, `canRefund`, `refundStatus`, `refundIneligibleReason`, `refundMessage`, `grantedCount`, `grantType`, `quotaKey`, `refundedAt`)와 `summary.refundableCount`를 함께 반환합니다.",
           security: [{ BearerAuth: [] }],
           parameters: [
             {
@@ -4244,7 +4253,7 @@ export function getOpenApiSpec(serverOrigin = "") {
             { name: "offset", in: "query", required: false, schema: { type: "integer", default: 0, minimum: 0 } },
           ],
           responses: {
-            200: { description: "조회 성공 (`total`, `count`, `summary`, `purchases[]`)" },
+            200: { description: "조회 성공 (`total`, `count`, `summary` with `refundableCount`, `purchases[]` with `refundEligible`/`canRefund`/`isUsed`/`refundIneligibleReason`/`refundMessage`)" },
             401: { description: "로그인 필요" },
           },
         },
@@ -4574,6 +4583,41 @@ export function getOpenApiSpec(serverOrigin = "") {
             400: { description: "토큰 누락 또는 Google Play 확정 실패" },
             401: { description: "로그인 필요" },
             409: { description: "다른 계정으로 반영된 결제 토큰" },
+          },
+        },
+      },
+      "/api/iap/purchases/refund": {
+        post: {
+          tags: ["System"],
+          operationId: "requestGooglePlayPurchaseRefund",
+          summary: "구매 내역 환불 요청 (미사용 상품 검증 + Google Play 환불/회수 + 이용 권한 롤백)",
+          description:
+            "로그인 사용자가 본인 구매 목록의 결제 건(`purchaseId`, `purchaseToken`, 또는 `orderId`)에 대해 환불을 요청합니다. 구매 이후 이용 이력(`isUsed`)이 있거나 잔여 이용 횟수가 지급 횟수보다 부족하면 409(`ALREADY_USED`, `INSUFFICIENT_REMAINING_QUOTA`)로 환불이 거부됩니다. 환불 가능 건은 동시 요청/이용 경쟁을 차단한 뒤 Google Play Developer API(`orders/{orderId}:refund?revoke=true` 또는 구독 `:revoke`)로 환불을 처리하고, 지급된 이용 권한(횟수 차감 또는 무제한 해제)을 회수하며 원장을 `canceled` 상태로 갱신합니다. (`/api/payments/refund`, `/api/usage/refund` 별칭 지원)",
+          security: [{ BearerAuth: [] }],
+          requestBody: {
+            required: true,
+            content: {
+              "application/json": {
+                schema: {
+                  type: "object",
+                  properties: {
+                    purchaseId: { type: "integer", description: "iap_purchases 항목 ID (`GET /api/iap/purchases`의 `id`)" },
+                    purchaseToken: { type: "string", description: "Google Play purchaseToken (purchaseId 미지정 시)" },
+                    orderId: { type: "string", description: "Google Play 주문 번호 (purchaseId/purchaseToken 미지정 시)" },
+                    reason: { type: "string", description: "환불 사유 (선택, 최대 200자)", default: "user_requested" },
+                  },
+                },
+              },
+            },
+          },
+          responses: {
+            200: { description: "환불 요청 성공 (`refunded: true`, `purchase`, `quota`, `refundLog`)" },
+            400: { description: "대상 식별자 누락, orderId 누락(`MISSING_ORDER_ID`), 또는 Google Play 환불 거부" },
+            401: { description: "로그인 필요" },
+            403: { description: "타인 소유의 구매 내역 접근 차단 (`FORBIDDEN`)" },
+            404: { description: "구매 내역을 찾을 수 없음 (`PURCHASE_NOT_FOUND`)" },
+            409: { description: "이미 사용한 상품(`ALREADY_USED`), 잔여 횟수 부족(`INSUFFICIENT_REMAINING_QUOTA`), 이미 환불됨(`ALREADY_REFUNDED`), 승인 대기(`PURCHASE_PENDING`), 또는 처리 중(`REFUND_IN_PROGRESS`)" },
+            502: { description: "Google Play 환불 API 호출 실패 (회수된 이용 권한은 자동 복구됨)" },
           },
         },
       },
