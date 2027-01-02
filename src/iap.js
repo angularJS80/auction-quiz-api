@@ -225,6 +225,8 @@ function attachOptionRules(options, idField, optionGrantRules, fallbackRule, { p
 
 export function formatPublicIapProduct(item, { lang = null } = {}) {
   if (!item || typeof item !== "object") return null;
+  if (item.status && String(item.status).toLowerCase() !== "active") return null;
+
   const listings = item.listings && typeof item.listings === "object" ? item.listings : {};
   const requestedLang = lang ? String(lang).trim() : "";
   const localized = requestedLang ? listings[requestedLang] : null;
@@ -245,6 +247,15 @@ export function formatPublicIapProduct(item, { lang = null } = {}) {
     item.grantRule,
     { publicOnly: true }
   );
+
+  const isSubscription =
+    item.productType === "subscription" ||
+    item.purchaseType === "subscription" ||
+    (Array.isArray(rawDetails.basePlans) && rawDetails.basePlans.length > 0);
+  if (isSubscription && basePlans.length === 0) {
+    return null;
+  }
+
   const usageLimit = buildPublicUsageLimitFromRule(item.grantRule);
 
   return {
@@ -635,9 +646,23 @@ function resolveRuleFromMap(ruleMap, productSku, productType, optionId = null) {
   const cleanOpt = String(optionId || "").trim();
 
   if (cleanOpt) {
-    const candidates = cleanSku ? [`${cleanSku}:${cleanOpt}`, cleanOpt] : [cleanOpt];
+    const normSku = cleanSku.replace(/-/g, "_");
+    const normOpt = cleanOpt.replace(/-/g, "_");
+    const candidates = [
+      cleanSku ? `${cleanSku}:${cleanOpt}` : null,
+      cleanSku ? `${normSku}:${normOpt}` : null,
+      cleanOpt,
+      normOpt,
+      cleanSku ? `${cleanSku}_${cleanOpt}` : null,
+      cleanSku ? `${normSku}_${normOpt}` : null,
+    ].filter(Boolean);
+
     for (const key of candidates) {
-      const found = ruleMap.get(key);
+      const found =
+        ruleMap.get(key) ||
+        ruleMap.get(key.toLowerCase()) ||
+        ruleMap.get(key.replace(/_/g, "-")) ||
+        ruleMap.get(key.replace(/-/g, "_"));
       if (found) {
         return {
           ...found,
@@ -667,14 +692,18 @@ function resolveRuleFromMap(ruleMap, productSku, productType, optionId = null) {
   }
 
   if (cleanSku) {
-    const found = ruleMap.get(cleanSku);
-    if (found) {
-      return {
-        ...found,
-        ruleSource: "db_rule",
-        matchedKey: cleanSku,
-        matchedBy: "productId",
-      };
+    const normSku = cleanSku.replace(/-/g, "_");
+    const skuCandidates = [cleanSku, normSku, cleanSku.replace(/_/g, "-")];
+    for (const key of skuCandidates) {
+      const found = ruleMap.get(key) || ruleMap.get(key.toLowerCase());
+      if (found) {
+        return {
+          ...found,
+          ruleSource: "db_rule",
+          matchedKey: key,
+          matchedBy: "productId",
+        };
+      }
     }
     if (productType !== "subscription") {
       const trailing = extractSkuTrailingCount(cleanSku);
@@ -707,6 +736,9 @@ async function enrichIapProductsWithRules(db, products) {
       for (const r of rules) {
         if (r?.sku) {
           ruleMap.set(r.sku, { ...r, ruleSource: "db_rule" });
+          ruleMap.set(r.sku.toLowerCase(), { ...r, ruleSource: "db_rule" });
+          ruleMap.set(r.sku.replace(/-/g, "_"), { ...r, ruleSource: "db_rule" });
+          ruleMap.set(r.sku.replace(/_/g, "-"), { ...r, ruleSource: "db_rule" });
         }
       }
     } catch {
@@ -974,15 +1006,6 @@ async function callGooglePlayVerifyEndpoint(url, headers) {
 
 function parseSubscriptionV2VerifyResult(json, cleanSku, { requireCompleted = true } = {}) {
   const state = String(json?.subscriptionState || "").toUpperCase();
-  const isActive =
-    state === "SUBSCRIPTION_STATE_ACTIVE" || state === "SUBSCRIPTION_STATE_IN_GRACE_PERIOD";
-  if (requireCompleted && !isActive) {
-    const err = new Error(`구독이 활성 상태가 아닙니다. (state: ${state || "UNKNOWN"})`);
-    err.status = 402;
-    err.code = "SUBSCRIPTION_NOT_ACTIVE";
-    throw err;
-  }
-
   const rawLineItems = Array.isArray(json?.lineItems) ? json.lineItems : [];
   const lineItems = rawLineItems.map((item) => ({
     productId: item?.productId ? String(item.productId) : null,
@@ -1010,9 +1033,57 @@ function parseSubscriptionV2VerifyResult(json, cleanSku, { requireCompleted = tr
     throw err;
   }
 
+  const expiryTime = matchedItem?.expiryTime || null;
+  const expiryMs = expiryTime ? Date.parse(expiryTime) : NaN;
+  const hasFutureExpiry = !Number.isNaN(expiryMs) && expiryMs > Date.now();
+  const isPending = state === "SUBSCRIPTION_STATE_PENDING";
+  const isOnHold = state === "SUBSCRIPTION_STATE_ON_HOLD";
+  const isPaused = state === "SUBSCRIPTION_STATE_PAUSED";
+  const isInGracePeriod = state === "SUBSCRIPTION_STATE_IN_GRACE_PERIOD";
+  const willCancelAtExpiry = state === "SUBSCRIPTION_STATE_CANCELED" && hasFutureExpiry;
+  const isExpired =
+    state === "SUBSCRIPTION_STATE_EXPIRED" ||
+    (state === "SUBSCRIPTION_STATE_CANCELED" && !hasFutureExpiry);
+  const isActive =
+    state === "SUBSCRIPTION_STATE_ACTIVE" ||
+    isInGracePeriod ||
+    willCancelAtExpiry;
+  const isCanceled = !isActive && !isPending;
+
+  if (requireCompleted && !isActive) {
+    if (isPending) {
+      const err = new Error("구독 결제 승인 대기 중입니다. 완료되면 자동 반영됩니다.");
+      err.status = 200;
+      err.code = "PURCHASE_PENDING";
+      err.isPending = true;
+      err.purchaseState = state;
+      throw err;
+    }
+    const err = new Error(`구독이 활성 상태가 아닙니다. (state: ${state || "UNKNOWN"})`);
+    err.status = 402;
+    err.code = "SUBSCRIPTION_NOT_ACTIVE";
+    err.isCanceled = isCanceled;
+    err.purchaseState = state;
+    throw err;
+  }
+
+  const canceledReason =
+    json?.canceledStateContext && typeof json.canceledStateContext === "object"
+      ? Object.keys(json.canceledStateContext)[0] || null
+      : null;
+
   return {
     verified: isActive,
     isCompleted: isActive,
+    isEntitled: isActive,
+    isPending,
+    isCanceled,
+    isOnHold,
+    isPaused,
+    isInGracePeriod,
+    isExpired,
+    willCancelAtExpiry,
+    canceledReason,
     apiSource: "subscriptionsv2",
     productType: "subscription",
     sku: matchedItem?.productId || cleanSku || null,
@@ -1027,7 +1098,7 @@ function parseSubscriptionV2VerifyResult(json, cleanSku, { requireCompleted = tr
     autoRenewEnabled: matchedItem?.autoRenewEnabled ?? null,
     isPrepaid: matchedItem?.isPrepaid ?? false,
     startTime: json?.startTime || null,
-    expiryTime: matchedItem?.expiryTime || null,
+    expiryTime,
     acknowledgementState: json?.acknowledgementState || null,
     consumptionState: null,
     regionCode: json?.regionCode || null,

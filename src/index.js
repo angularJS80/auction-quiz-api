@@ -170,6 +170,7 @@ import {
   getIapPurchaseByTokenInDb,
   getIapPurchaseByTokenOrOrderIdInDb,
   getUserPurchaseRefundEligibilityFromDb,
+  getUserSubscriptionByTokenInDb,
   getUserUsageQuotaFromDb,
   grantUserUsageQuotaInDb,
   listAdminPurchaseHistoryFromDb,
@@ -177,6 +178,7 @@ import {
   listIapProductsFromDb,
   listUnconsumedPurchasesFromDb,
   listUserIapPurchasesFromDb,
+  listUserSubscriptionsFromDb,
   maskPurchaseToken,
   normalizeAcknowledgementState,
   normalizeConsumptionState,
@@ -186,11 +188,13 @@ import {
   resolveEffectiveIapProductRuleFromDb,
   resolveMinInitialQuotaCountFromDb,
   rollbackUserPurchaseRefundClaimInDb,
+  syncUserQuotaForSubscriptionChangeInDb,
   updatePendingIapPurchaseInDb,
   updatePurchaseLogMetaInDb,
   upsertIapProductRuleInDb,
   upsertPendingIapPurchaseInDb,
   upsertIapPurchaseInDb,
+  upsertUserSubscriptionInDb,
 } from "./db.js";
 
 const CORS_HEADERS = {
@@ -636,6 +640,143 @@ function parseIsoOrSqliteMs(raw) {
       ? `${s}T00:00:00.000Z`
       : `${s.replace(" ", "T")}Z`;
   return Date.parse(normalized);
+}
+
+async function checkPurchaseTokenOwnership(db, purchaseToken, userKey) {
+  const cleanToken = String(purchaseToken ?? "").trim();
+  const cleanUser = String(userKey ?? "").trim();
+  if (!db || !cleanToken || !cleanUser) {
+    return { conflict: false, ownerUserKey: null };
+  }
+  const [subRow, purchaseRow, grantMap] = await Promise.all([
+    getUserSubscriptionByTokenInDb(db, cleanToken).catch(() => null),
+    getIapPurchaseByTokenInDb(db, cleanToken).catch(() => null),
+    findGrantedPurchasesByTokensFromDb(db, [cleanToken]).catch(() => new Map()),
+  ]);
+  const grantLog = grantMap.get(cleanToken) || null;
+  if (grantLog && String(grantLog.user_key) !== cleanUser) {
+    return { conflict: true, ownerUserKey: String(grantLog.user_key), source: "quota_log" };
+  }
+  if (subRow && String(subRow.user_key) !== cleanUser) {
+    return { conflict: true, ownerUserKey: String(subRow.user_key), source: "user_subscriptions" };
+  }
+  if (
+    purchaseRow &&
+    String(purchaseRow.user_key) !== cleanUser &&
+    (purchaseRow.status === "completed" || purchaseRow.product_type === "subscription")
+  ) {
+    return { conflict: true, ownerUserKey: String(purchaseRow.user_key), source: "iap_purchases" };
+  }
+  return { conflict: false, ownerUserKey: null };
+}
+
+async function syncVerifiedSubscriptionRecordAndQuota(
+  env,
+  {
+    userKey,
+    purchaseToken,
+    verified,
+    skuFallback = null,
+    orderIdFallback = null,
+    source = "client_sync",
+    syncReason = null,
+    quotaKeyOverride = null,
+    ruleHint = null,
+    syncQuota = true,
+    extraMeta = {},
+  } = {}
+) {
+  if (!env?.DB || !userKey || !purchaseToken || !verified) {
+    return null;
+  }
+  const cleanSku = verified.sku || skuFallback || null;
+  const cleanOptionId = verified.purchaseOptionId || verified.basePlanId || null;
+  const rule =
+    ruleHint ||
+    (cleanSku || cleanOptionId
+      ? await resolveEffectiveIapProductRuleFromDb(env.DB, cleanSku, {
+          optionId: cleanOptionId,
+          offerId: verified.offerId || null,
+          productType: "subscription",
+        }).catch(() => null)
+      : null);
+
+  const quotaKey = normalizeQuotaKey(quotaKeyOverride || rule?.quotaKey || "default") || "default";
+  const isEntitled =
+    typeof verified.isEntitled === "boolean"
+      ? verified.isEntitled
+      : Boolean(verified.isCompleted);
+
+  const subUpsert = await upsertUserSubscriptionInDb(env.DB, {
+    userKey,
+    purchaseToken,
+    sku: cleanSku,
+    basePlanId: verified.basePlanId || null,
+    offerId: verified.offerId || null,
+    orderId: verified.orderId || orderIdFallback || null,
+    quotaKey,
+    subscriptionState:
+      verified.subscriptionState ||
+      (isEntitled ? "SUBSCRIPTION_STATE_ACTIVE" : "SUBSCRIPTION_STATE_EXPIRED"),
+    isSubscribed: isEntitled,
+    autoRenewEnabled: verified.autoRenewEnabled ?? false,
+    isPrepaid: Boolean(verified.isPrepaid),
+    acknowledgementState: verified.acknowledgementState ?? null,
+    startTime: verified.startTime || null,
+    expiryTime: verified.expiryTime || null,
+    canceledAt: verified.willCancelAtExpiry || !isEntitled ? new Date().toISOString() : null,
+    source,
+    meta: {
+      apiSource: verified.apiSource || "subscriptionsv2",
+      offerTags: verified.offerTags || [],
+      regionCode: verified.regionCode || null,
+      testPurchase: Boolean(verified.testPurchase),
+      willCancelAtExpiry: Boolean(verified.willCancelAtExpiry),
+      canceledReason: verified.canceledReason || null,
+      ...(syncReason ? { syncReason } : {}),
+      ...(rule ? { ruleKey: rule.matchedKey || cleanSku, ruleSource: rule.ruleSource } : {}),
+      ...extraMeta,
+    },
+  });
+
+  let quotaSync = null;
+  const ruleActive = !rule || (!rule.blockedByInactiveRule && rule.isActive !== false);
+  if (syncQuota && (ruleActive || !isEntitled)) {
+    quotaSync = await syncUserQuotaForSubscriptionChangeInDb(env.DB, {
+      userKey,
+      quotaKey,
+      isEntitled,
+      expiryTime: verified.expiryTime || null,
+      grantType: rule?.grantType || "unlimited_days",
+      unlimitedDays: rule?.unlimitedDays ?? 30,
+      grantCount: rule?.grantCount ?? 0,
+      sku: cleanSku,
+      productType: "subscription",
+      purchaseToken,
+      orderId: verified.orderId || orderIdFallback || null,
+      verificationStatus: verified.apiSource || "verified",
+      reason: syncReason || `subscription_sync:${source}`,
+      meta: {
+        ruleSource: rule?.ruleSource || "subscription_default",
+        matchedKey: rule?.matchedKey || cleanSku,
+        matchedBy: rule?.matchedBy || "productId",
+        grantType: rule?.grantType || "unlimited_days",
+        subscriptionState: verified.subscriptionState || null,
+        expiryTime: verified.expiryTime || null,
+        autoRenewEnabled: verified.autoRenewEnabled ?? null,
+        basePlanId: verified.basePlanId || null,
+        offerId: verified.offerId || null,
+      },
+    });
+  }
+
+  return {
+    subUpsert,
+    quotaSync,
+    quotaKey,
+    rule,
+    isEntitled,
+  };
 }
 
 export function filterAndSortQuestionsInMemory(questions, options = {}) {
@@ -4144,11 +4285,25 @@ export default {
         const includeProducts = url.searchParams.get("includeProducts") !== "false";
         const lang = url.searchParams.get("lang") || null;
         const logLimit = Math.min(100, Math.max(1, parseInt(url.searchParams.get("limit") || "20", 10) || 20));
-        const result = await getUserUsageQuotaFromDb(env.DB, auth.sub, {
-          quotaKey,
-          includeLogs,
-          logLimit,
-        });
+        const [result, subSummary] = await Promise.all([
+          getUserUsageQuotaFromDb(env.DB, auth.sub, {
+            quotaKey,
+            includeLogs,
+            logLimit,
+          }),
+          listUserSubscriptionsFromDb(env.DB, {
+            userKey: auth.sub,
+            quotaKey,
+            includePurchaseToken: false,
+          }).catch(() => ({
+            isSubscribed: false,
+            subscriptionStatus: "none",
+            activeSubscription: null,
+            activeSubscriptions: [],
+            subscriptions: [],
+            lastSyncedAt: null,
+          })),
+        ]);
 
         let publicProducts = [];
         if (includeProducts) {
@@ -4204,6 +4359,11 @@ export default {
           {
             ok: true,
             userKey: auth.sub,
+            isSubscribed: subSummary.isSubscribed,
+            subscriptionStatus: subSummary.subscriptionStatus,
+            subscription: subSummary.activeSubscription,
+            subscriptions: subSummary.subscriptions,
+            subscriptionLastSyncedAt: subSummary.lastSyncedAt,
             ...(quotaKey ? { quota: enrichedQuotas[0] || null } : {}),
             quotas: enrichedQuotas,
             defaultInitialQuota: defaultInitialInfo
@@ -4359,7 +4519,12 @@ export default {
         grantVerifiedPurchase = verifiedPurchase;
 
         // Handle PENDING payments (deferred payment like convenience store/bank): defer acknowledge/:consume and quota grant, save to DB in pending_payment
-        if (verifiedPurchase && isPurchasePending(verifiedPurchase.purchaseState)) {
+        const isVerifiedPending = verifiedPurchase
+          ? typeof verifiedPurchase.isPending === "boolean"
+            ? verifiedPurchase.isPending
+            : isPurchasePending(verifiedPurchase.purchaseState)
+          : false;
+        if (verifiedPurchase && isVerifiedPending) {
           const pendingMsg = "결제 승인 대기 중입니다. 완료되면 자동 반영됩니다.";
           let pendingRecord = null;
           if (purchaseToken || verifiedOrderId) {
@@ -4382,8 +4547,22 @@ export default {
               reason: syncReason,
               meta: {
                 userMessage: pendingMsg,
+                ...(verifiedPurchase.subscriptionState ? { subscriptionState: verifiedPurchase.subscriptionState } : {}),
+                ...(verifiedPurchase.expiryTime ? { expiryTime: verifiedPurchase.expiryTime } : {}),
               },
             }).catch(() => null);
+            if (productType === "subscription" && purchaseToken) {
+              await syncVerifiedSubscriptionRecordAndQuota(env, {
+                userKey: auth.sub,
+                purchaseToken,
+                verified: verifiedPurchase,
+                skuFallback: sku,
+                orderIdFallback: verifiedOrderId,
+                source: syncReason ? syncSource : "quota_grant_pending",
+                syncReason,
+                syncQuota: false,
+              }).catch(() => null);
+            }
           }
 
           console.log(`[IAP] 200 OK - PENDING purchase token ${maskPurchaseToken(purchaseToken)} for user ${auth.sub}; acknowledge/:consume deferred`);
@@ -4407,8 +4586,13 @@ export default {
           );
         }
 
-        // Handle CANCELED / REFUNDED purchases: mark terminal canceled state in iap_purchases and reject cleanly
-        if (verifiedPurchase && isPurchaseCanceled(verifiedPurchase.purchaseState)) {
+        // Handle CANCELED / REFUNDED / inactive purchases: mark terminal state in iap_purchases & user_subscriptions and reject cleanly
+        const isVerifiedCanceled = verifiedPurchase
+          ? typeof verifiedPurchase.isCanceled === "boolean"
+            ? verifiedPurchase.isCanceled
+            : isPurchaseCanceled(verifiedPurchase.purchaseState)
+          : false;
+        if (verifiedPurchase && isVerifiedCanceled) {
           if (purchaseToken || verifiedOrderId) {
             await upsertIapPurchaseInDb(env.DB, {
               userKey: auth.sub,
@@ -4429,16 +4613,38 @@ export default {
               reason: syncReason,
               lastErrorCode: "PURCHASE_CANCELED",
               lastError: "취소 또는 환불된 결제 건입니다.",
+              meta: {
+                ...(verifiedPurchase.subscriptionState ? { subscriptionState: verifiedPurchase.subscriptionState } : {}),
+                ...(verifiedPurchase.expiryTime ? { expiryTime: verifiedPurchase.expiryTime } : {}),
+              },
             }).catch(() => null);
+            if (productType === "subscription" && purchaseToken) {
+              const ownership = await checkPurchaseTokenOwnership(env.DB, purchaseToken, auth.sub);
+              if (!ownership.conflict) {
+                await syncVerifiedSubscriptionRecordAndQuota(env, {
+                  userKey: auth.sub,
+                  purchaseToken,
+                  verified: verifiedPurchase,
+                  skuFallback: sku,
+                  orderIdFallback: verifiedOrderId,
+                  source: syncReason ? syncSource : "quota_grant_canceled",
+                  syncReason,
+                }).catch(() => null);
+              }
+            }
           }
           return jsonResponse(
             {
               ok: false,
-              code: "PURCHASE_CANCELED",
+              code: productType === "subscription" ? "SUBSCRIPTION_NOT_ACTIVE" : "PURCHASE_CANCELED",
               isCanceled: true,
               isCompleted: false,
-              purchaseState: "CANCELED",
-              error: "취소 또는 환불된 결제 건입니다. 다시 확인해 주세요.",
+              purchaseState: verifiedPurchase.purchaseState || "CANCELED",
+              subscriptionState: verifiedPurchase.subscriptionState || null,
+              error:
+                productType === "subscription"
+                  ? `구독이 활성 상태가 아닙니다. (state: ${verifiedPurchase.subscriptionState || "UNKNOWN"})`
+                  : "취소 또는 환불된 결제 건입니다. 다시 확인해 주세요.",
             },
             400
           );
@@ -4791,6 +4997,8 @@ export default {
           }
         }
 
+        let savedSubscription = null;
+        let finalQuota = granted.quota;
         if (purchaseToken || verifiedOrderId) {
           const finalizeFailed = playFinalize?.status === "failed";
           await upsertIapPurchaseInDb(env.DB, {
@@ -4815,13 +5023,55 @@ export default {
             meta: {
               verificationStatus,
               ruleKey: rule.matchedKey || sku,
+              quotaKey: rule.quotaKey,
               testPurchase: Boolean(verifiedPurchase?.testPurchase),
               playFinalize,
+              ...(verifiedPurchase?.subscriptionState ? { subscriptionState: verifiedPurchase.subscriptionState } : {}),
+              ...(verifiedPurchase?.expiryTime ? { expiryTime: verifiedPurchase.expiryTime } : {}),
+              ...(verifiedPurchase?.startTime ? { startTime: verifiedPurchase.startTime } : {}),
+              ...(verifiedPurchase?.autoRenewEnabled !== undefined && verifiedPurchase?.autoRenewEnabled !== null
+                ? { autoRenewEnabled: verifiedPurchase.autoRenewEnabled }
+                : {}),
+              ...(verifiedPurchase?.isPrepaid ? { isPrepaid: true } : {}),
+              ...(verifiedPurchase?.willCancelAtExpiry ? { willCancelAtExpiry: true } : {}),
             },
           }).catch((err) => {
             console.error("[IAP] upsertIapPurchaseInDb failed in quota/grant:", err);
             return null;
           });
+
+          if (productType === "subscription" && purchaseToken) {
+            const subSyncRes = await syncVerifiedSubscriptionRecordAndQuota(env, {
+              userKey: auth.sub,
+              purchaseToken,
+              verified: verifiedPurchase || {
+                productType: "subscription",
+                sku,
+                orderId: verifiedOrderId,
+                basePlanId: resolvedOptionId,
+                offerId: resolvedOfferId,
+                subscriptionState: "SUBSCRIPTION_STATE_ACTIVE",
+                isEntitled: true,
+                isCompleted: true,
+                autoRenewEnabled: true,
+                expiryTime: expiresAtOverride,
+              },
+              skuFallback: sku,
+              orderIdFallback: verifiedOrderId,
+              source: syncSource,
+              syncReason,
+              quotaKeyOverride: rule.quotaKey,
+              ruleHint: rule,
+              syncQuota: Boolean(granted.alreadyProcessed),
+            }).catch((err) => {
+              console.error("[IAP] syncVerifiedSubscriptionRecordAndQuota failed in quota/grant:", err);
+              return null;
+            });
+            savedSubscription = subSyncRes?.subUpsert?.savedRow || null;
+            if (subSyncRes?.quotaSync?.quota) {
+              finalQuota = subSyncRes.quotaSync.quota;
+            }
+          }
         }
 
         return jsonResponse(
@@ -4855,6 +5105,7 @@ export default {
                   subscriptionState: verifiedPurchase.subscriptionState || null,
                   expiryTime: verifiedPurchase.expiryTime || null,
                   autoRenewEnabled: verifiedPurchase.autoRenewEnabled ?? null,
+                  willCancelAtExpiry: Boolean(verifiedPurchase.willCancelAtExpiry),
                   acknowledgementState: verifiedPurchase.acknowledgementState,
                   consumptionState: verifiedPurchase.consumptionState,
                   regionCode: verifiedPurchase.regionCode,
@@ -4863,7 +5114,13 @@ export default {
                   lineItems: verifiedPurchase.lineItems,
                 }
               : null,
-            quota: granted.quota,
+            ...(productType === "subscription"
+              ? {
+                  isSubscribed: Boolean(savedSubscription?.isSubscribed ?? true),
+                  subscription: savedSubscription,
+                }
+              : {}),
+            quota: finalQuota,
             log: finalLog,
           },
           200,
@@ -5013,11 +5270,16 @@ export default {
         const consumptionState = verifyResult.consumptionState || null;
         const acknowledgementState = verifyResult.acknowledgementState || null;
         const isCompleted = Boolean(verifyResult.isCompleted);
-        const isCanceled = verifyResult.isCanceled || purchaseState === "CANCELED" || purchaseState === "REFUNDED";
+        const isCanceled =
+          typeof verifyResult.isCanceled === "boolean"
+            ? verifyResult.isCanceled
+            : purchaseState === "CANCELED" || purchaseState === "REFUNDED";
 
         if (isCanceled) {
+          const ownership = await checkPurchaseTokenOwnership(env.DB, purchaseToken, userKey);
+          const ownerForLedger = ownership.conflict && ownership.ownerUserKey ? ownership.ownerUserKey : userKey;
           await upsertIapPurchaseInDb(env.DB, {
-            userKey,
+            userKey: ownerForLedger,
             purchaseToken,
             sku,
             productType,
@@ -5035,20 +5297,50 @@ export default {
             reason: syncReason,
             lastErrorCode: "PURCHASE_CANCELED",
             lastError: "Purchase was canceled or refunded by Google Play.",
+            meta: {
+              ...(verifyResult.subscriptionState ? { subscriptionState: verifyResult.subscriptionState } : {}),
+              ...(verifyResult.expiryTime ? { expiryTime: verifyResult.expiryTime } : {}),
+            },
           });
+
+          let subSyncCanceled = null;
+          if (productType === "subscription" && !ownership.conflict) {
+            subSyncCanceled = await syncVerifiedSubscriptionRecordAndQuota(env, {
+              userKey,
+              purchaseToken,
+              verified: verifyResult,
+              skuFallback: sku,
+              orderIdFallback: orderId,
+              source,
+              syncReason,
+            }).catch(() => null);
+          }
 
           return jsonResponse({
             ok: true,
             status: "canceled",
-            message: "취소되었거나 환불된 결제 토큰입니다. 지급 대상에서 제외되었습니다.",
+            message:
+              productType === "subscription"
+                ? "만료되었거나 취소/중지된 구독 토큰입니다. 구독 상태가 비활성으로 동기화되었습니다."
+                : "취소되었거나 환불된 결제 토큰입니다. 지급 대상에서 제외되었습니다.",
             purchaseToken: maskPurchaseToken(purchaseToken),
             sku,
             productType,
-            purchaseState: "CANCELED",
+            purchaseState: verifyResult.subscriptionState || "CANCELED",
+            ...(productType === "subscription"
+              ? {
+                  isSubscribed: Boolean(subSyncCanceled?.subUpsert?.savedRow?.isSubscribed),
+                  subscription: subSyncCanceled?.subUpsert?.savedRow || null,
+                }
+              : {}),
           });
         }
 
-        if (verifyResult.isPending) {
+        const isPendingSync =
+          typeof verifyResult.isPending === "boolean"
+            ? verifyResult.isPending
+            : isPurchasePending(purchaseState);
+        if (isPendingSync) {
           await upsertIapPurchaseInDb(env.DB, {
             userKey,
             purchaseToken,
@@ -5067,6 +5359,18 @@ export default {
             source,
             reason: syncReason,
           });
+          if (productType === "subscription") {
+            await syncVerifiedSubscriptionRecordAndQuota(env, {
+              userKey,
+              purchaseToken,
+              verified: verifyResult,
+              skuFallback: sku,
+              orderIdFallback: orderId,
+              source,
+              syncReason,
+              syncQuota: false,
+            }).catch(() => null);
+          }
 
           return jsonResponse({
             ok: true,
@@ -5086,12 +5390,8 @@ export default {
         });
         const existingGrantMap = await findGrantedPurchasesByTokensFromDb(env.DB, [purchaseToken]);
         const existingGrantLog = existingGrantMap.get(purchaseToken) || null;
-        if (
-          (existingGrantLog && String(existingGrantLog.user_key) !== String(userKey)) ||
-          (existingPurchase &&
-            existingPurchase.status === "completed" &&
-            String(existingPurchase.user_key) !== String(userKey))
-        ) {
+        const ownership = await checkPurchaseTokenOwnership(env.DB, purchaseToken, userKey);
+        if (ownership.conflict) {
           return jsonResponse(
             {
               ok: false,
@@ -5105,15 +5405,17 @@ export default {
 
         let grantResult = null;
         let usageLimit = null;
+        let resolvedSyncRule = null;
+
+        const rule = await resolveEffectiveIapProductRuleFromDb(env.DB, sku, {
+          optionId: purchaseOptionId || basePlanId || null,
+          offerId,
+          productType,
+        });
+        resolvedSyncRule = rule;
+        usageLimit = buildPublicUsageLimitFromRule(rule);
 
         if (!alreadyGranted && isCompleted) {
-          const rule = await resolveEffectiveIapProductRuleFromDb(env.DB, sku, {
-            optionId: purchaseOptionId || basePlanId || null,
-            offerId,
-            productType,
-          });
-          usageLimit = buildPublicUsageLimitFromRule(rule);
-
           if (rule && !rule.blockedByInactiveRule && rule.isActive !== false) {
             const grantType = String(rule.grantType || "count");
             const grantCount = Math.max(0, Number(rule.grantCount ?? 0));
@@ -5315,10 +5617,38 @@ export default {
             testPurchase: verifyResult.testPurchase,
             playFinalize,
             syncedAt: new Date().toISOString(),
+            ...(usageLimit?.quotaKey ? { quotaKey: usageLimit.quotaKey } : {}),
+            ...(verifyResult.subscriptionState ? { subscriptionState: verifyResult.subscriptionState } : {}),
+            ...(verifyResult.expiryTime ? { expiryTime: verifyResult.expiryTime } : {}),
+            ...(verifyResult.startTime ? { startTime: verifyResult.startTime } : {}),
+            ...(verifyResult.autoRenewEnabled !== undefined && verifyResult.autoRenewEnabled !== null
+              ? { autoRenewEnabled: verifyResult.autoRenewEnabled }
+              : {}),
+            ...(verifyResult.isPrepaid ? { isPrepaid: true } : {}),
+            ...(verifyResult.willCancelAtExpiry ? { willCancelAtExpiry: true } : {}),
           },
         });
 
-        const currentQuota = await getUserUsageQuotaFromDb(env.DB, userKey, { quotaKey: "default" });
+        let savedSubscriptionSync = null;
+        if (productType === "subscription") {
+          savedSubscriptionSync = await syncVerifiedSubscriptionRecordAndQuota(env, {
+            userKey,
+            purchaseToken,
+            verified: {
+              ...verifyResult,
+              acknowledgementState: finalAcknowledgementState,
+            },
+            skuFallback: sku,
+            orderIdFallback: orderId,
+            source,
+            syncReason,
+            ruleHint: resolvedSyncRule,
+            syncQuota: true,
+          }).catch(() => null);
+        }
+
+        const targetQuotaKey = resolvedSyncRule?.quotaKey || savedSubscriptionSync?.quotaKey || "default";
+        const currentQuota = await getUserUsageQuotaFromDb(env.DB, userKey, { quotaKey: targetQuotaKey });
 
         return jsonResponse({
           ok: true,
@@ -5335,6 +5665,10 @@ export default {
             offerId,
             quantity,
             purchaseState,
+            subscriptionState: verifyResult.subscriptionState || null,
+            expiryTime: verifyResult.expiryTime || null,
+            autoRenewEnabled: verifyResult.autoRenewEnabled ?? null,
+            willCancelAtExpiry: Boolean(verifyResult.willCancelAtExpiry),
             consumptionState: finalConsumptionState,
             acknowledgementState: finalAcknowledgementState,
             isCompleted,
@@ -5343,6 +5677,13 @@ export default {
             reason: syncReason,
             syncedAt: savedPurchase?.updated_at || new Date().toISOString(),
           },
+          ...(productType === "subscription"
+            ? {
+                isSubscribed: Boolean(savedSubscriptionSync?.subUpsert?.savedRow?.isSubscribed),
+                subscriptionChanged: Boolean(savedSubscriptionSync?.subUpsert?.changed),
+                subscription: savedSubscriptionSync?.subUpsert?.savedRow || null,
+              }
+            : {}),
           usageLimit,
           grantResult,
           quota: currentQuota,
@@ -5476,20 +5817,28 @@ export default {
         const usageLimit = buildPublicUsageLimitFromRule(rule);
 
         let savedPurchaseRecord = null;
+        let savedSubscriptionRecord = null;
         if (env.DB) {
-          const [grantMap, existingPurchase] = await Promise.all([
+          const [grantMap, existingPurchase, ownership] = await Promise.all([
             findGrantedPurchasesByTokensFromDb(env.DB, [purchaseToken]).catch(() => new Map()),
             getIapPurchaseByTokenOrOrderIdInDb(env.DB, {
               purchaseToken,
               orderId: resolvedOrderId,
               userKey: auth.sub,
             }).catch(() => null),
+            checkPurchaseTokenOwnership(env.DB, purchaseToken, auth.sub),
           ]);
           const existingGrantLog = grantMap.get(purchaseToken) || null;
           const cons = normalizeConsumptionState(verified.consumptionState);
           const ack = normalizeAcknowledgementState(verified.acknowledgementState);
-          const isCanceledVerify = isPurchaseCanceled(verified.purchaseState);
-          const isPendingVerify = isPurchasePending(verified.purchaseState);
+          const isCanceledVerify =
+            typeof verified.isCanceled === "boolean"
+              ? verified.isCanceled
+              : isPurchaseCanceled(verified.purchaseState);
+          const isPendingVerify =
+            typeof verified.isPending === "boolean"
+              ? verified.isPending
+              : isPurchasePending(verified.purchaseState);
           const isDoneOnPlay =
             verified.productType === "subscription"
               ? ack.isAcknowledged
@@ -5502,8 +5851,9 @@ export default {
                 ? "completed"
                 : "pending_grant";
 
+          const ledgerOwner = ownership.conflict && ownership.ownerUserKey ? ownership.ownerUserKey : auth.sub;
           savedPurchaseRecord = await upsertIapPurchaseInDb(env.DB, {
-            userKey: auth.sub,
+            userKey: ledgerOwner,
             purchaseToken,
             sku: resolvedSku,
             productType: verified.productType || (productType === "subscription" ? "subscription" : "inapp"),
@@ -5526,11 +5876,36 @@ export default {
               offerTags: verified.offerTags,
               testPurchase: Boolean(verified.testPurchase),
               ...(usageLimit?.quotaKey ? { quotaKey: usageLimit.quotaKey } : {}),
+              ...(verified.subscriptionState ? { subscriptionState: verified.subscriptionState } : {}),
+              ...(verified.expiryTime ? { expiryTime: verified.expiryTime } : {}),
+              ...(verified.startTime ? { startTime: verified.startTime } : {}),
+              ...(verified.autoRenewEnabled !== undefined && verified.autoRenewEnabled !== null
+                ? { autoRenewEnabled: verified.autoRenewEnabled }
+                : {}),
+              ...(verified.isPrepaid ? { isPrepaid: true } : {}),
+              ...(verified.willCancelAtExpiry ? { willCancelAtExpiry: true } : {}),
             },
           }).catch((dbErr) => {
             console.error("[IAP] upsertIapPurchaseInDb failed in verify API:", dbErr);
             return null;
           });
+
+          if (verified.productType === "subscription" && !ownership.conflict) {
+            const subSyncRes = await syncVerifiedSubscriptionRecordAndQuota(env, {
+              userKey: auth.sub,
+              purchaseToken,
+              verified,
+              skuFallback: resolvedSku,
+              orderIdFallback: resolvedOrderId,
+              source: syncSource,
+              syncReason,
+              ruleHint: rule,
+            }).catch((dbErr) => {
+              console.error("[IAP] syncVerifiedSubscriptionRecordAndQuota failed in verify API:", dbErr);
+              return null;
+            });
+            savedSubscriptionRecord = subSyncRes?.subUpsert?.savedRow || null;
+          }
         }
 
         return jsonResponse(
@@ -5552,6 +5927,7 @@ export default {
             expiryTime: verified.expiryTime || null,
             startTime: verified.startTime || null,
             autoRenewEnabled: verified.autoRenewEnabled ?? null,
+            willCancelAtExpiry: Boolean(verified.willCancelAtExpiry),
             isPrepaid: verified.isPrepaid ?? false,
             acknowledgementState: verified.acknowledgementState,
             consumptionState: verified.consumptionState,
@@ -5572,6 +5948,12 @@ export default {
               : null,
             grantRule: usageLimit,
             usageLimit,
+            ...(verified.productType === "subscription"
+              ? {
+                  isSubscribed: Boolean(savedSubscriptionRecord?.isSubscribed ?? verified.isEntitled),
+                  subscription: savedSubscriptionRecord,
+                }
+              : {}),
             purchaseRecord: savedPurchaseRecord
               ? {
                   id: Number(savedPurchaseRecord.id),
@@ -6017,8 +6399,14 @@ export default {
             }
 
             const acknowledgement = normalizeAcknowledgementState(verified.acknowledgementState);
-            const isPendingPurchase = isPurchasePending(verified.purchaseState);
-            const isCanceledPurchase = isPurchaseCanceled(verified.purchaseState);
+            const isPendingPurchase =
+              typeof verified.isPending === "boolean"
+                ? verified.isPending
+                : isPurchasePending(verified.purchaseState);
+            const isCanceledPurchase =
+              typeof verified.isCanceled === "boolean"
+                ? verified.isCanceled
+                : isPurchaseCanceled(verified.purchaseState);
             const pendingMsg = isPendingPurchase ? "결제 승인 대기 중입니다. 완료되면 자동 반영됩니다." : null;
             const logMeta = safeParseJsonObject(existingLog?.meta_json, {});
             const isPlayDone =
@@ -6064,11 +6452,34 @@ export default {
                 testPurchase: Boolean(verified.testPurchase),
                 ...(pendingMsg ? { userMessage: pendingMsg } : {}),
                 ...(usageLimit?.quotaKey ? { quotaKey: usageLimit.quotaKey } : {}),
+                ...(verified.subscriptionState ? { subscriptionState: verified.subscriptionState } : {}),
+                ...(verified.expiryTime ? { expiryTime: verified.expiryTime } : {}),
+                ...(verified.startTime ? { startTime: verified.startTime } : {}),
+                ...(verified.autoRenewEnabled !== undefined && verified.autoRenewEnabled !== null
+                  ? { autoRenewEnabled: verified.autoRenewEnabled }
+                  : {}),
+                ...(verified.isPrepaid ? { isPrepaid: true } : {}),
+                ...(verified.willCancelAtExpiry ? { willCancelAtExpiry: true } : {}),
               },
             }).catch((dbErr) => {
               console.error("[IAP] upsertIapPurchaseInDb failed in unconsumed POST:", dbErr);
               return null;
             });
+
+            if (verified.productType === "subscription" && !grantedToOtherUser) {
+              const ownership = await checkPurchaseTokenOwnership(env.DB, entry.purchaseToken, auth.sub);
+              if (!ownership.conflict) {
+                await syncVerifiedSubscriptionRecordAndQuota(env, {
+                  userKey: auth.sub,
+                  purchaseToken: entry.purchaseToken,
+                  verified,
+                  skuFallback: resolvedSku,
+                  orderIdFallback: resolvedOrderId,
+                  source: entry.source,
+                  syncReason: entry.reason,
+                }).catch(() => null);
+              }
+            }
 
             if (isCanceledPurchase && !includeConsumed) {
               continue;
@@ -6497,6 +6908,20 @@ export default {
           return null;
         });
 
+        if (productType === "subscription") {
+          await env.DB
+            .prepare(
+              `UPDATE user_subscriptions
+               SET acknowledgement_state = ?2,
+                   last_synced_at = datetime('now'),
+                   updated_at = datetime('now')
+               WHERE purchase_token = ?1 AND user_key = ?3`
+            )
+            .bind(purchaseToken, result.acknowledgementState || "ACKNOWLEDGEMENT_STATE_ACKNOWLEDGED", auth.sub)
+            .run()
+            .catch(() => null);
+        }
+
         return jsonResponse(
           {
             ok: true,
@@ -6773,6 +7198,456 @@ export default {
     }
 
     if (
+      (url.pathname === "/api/iap/subscriptions" ||
+        url.pathname === "/api/payments/subscriptions" ||
+        url.pathname === "/api/usage/subscriptions") &&
+      request.method === "GET"
+    ) {
+      if (!env.DB) {
+        return jsonResponse({ ok: false, error: "D1 바인딩(DB)이 연결되어 있지 않습니다." }, 500);
+      }
+      try {
+        const auth = await resolveRequestAuth(request, env);
+        if (!auth.authenticated || !auth.sub) {
+          return jsonResponse(
+            {
+              ok: false,
+              error: auth.error || "구독 상태 조회에는 로그인이 필요합니다. Authorization: Bearer <Supabase JWT> 헤더를 전달해 주세요.",
+            },
+            401
+          );
+        }
+
+        const rawQuotaKey = url.searchParams.get("quotaKey") ?? url.searchParams.get("quota_key") ?? "";
+        const quotaKey = rawQuotaKey ? normalizeQuotaKey(rawQuotaKey) : null;
+        if (rawQuotaKey && !quotaKey) {
+          return jsonResponse(
+            { ok: false, error: "quotaKey 형식이 올바르지 않습니다. (영문/숫자/._:- 1~64자)" },
+            400
+          );
+        }
+
+        const includePurchaseToken =
+          url.searchParams.get("includeToken") === "true" ||
+          url.searchParams.get("includePurchaseToken") === "true";
+        const refreshPlay = url.searchParams.get("refreshPlay") === "true";
+
+        let refreshedFromPlay = false;
+        const changes = [];
+
+        if (refreshPlay) {
+          const initialList = await listUserSubscriptionsFromDb(env.DB, {
+            userKey: auth.sub,
+            quotaKey,
+            includePurchaseToken: true,
+          });
+          refreshedFromPlay = true;
+          for (const sub of initialList.subscriptions.slice(0, 20)) {
+            if (!sub.purchaseToken) continue;
+            try {
+              const verified = await verifyGooglePlayPurchase(env, {
+                sku: sub.sku,
+                productType: "subscription",
+                purchaseToken: sub.purchaseToken,
+                requireCompleted: false,
+              });
+              const syncRes = await syncVerifiedSubscriptionRecordAndQuota(env, {
+                userKey: auth.sub,
+                purchaseToken: sub.purchaseToken,
+                verified,
+                skuFallback: sub.sku,
+                orderIdFallback: sub.orderId,
+                source: "refresh_play_get",
+                syncReason: "subscriptions_get_refresh",
+                quotaKeyOverride: quotaKey || sub.quotaKey || null,
+              });
+              if (syncRes?.subUpsert?.changed) {
+                changes.push({
+                  sku: syncRes.subUpsert.savedRow?.sku || sub.sku,
+                  changeType: syncRes.subUpsert.changeType,
+                  changeReasons: syncRes.subUpsert.changeReasons,
+                  subscription: syncRes.subUpsert.savedRow,
+                });
+              }
+            } catch (err) {
+              console.warn("[IAP] subscriptions GET refreshPlay verify failed:", err?.message || err);
+            }
+          }
+        }
+
+        const [subSummary, quotaResult] = await Promise.all([
+          listUserSubscriptionsFromDb(env.DB, {
+            userKey: auth.sub,
+            quotaKey,
+            includePurchaseToken,
+          }),
+          getUserUsageQuotaFromDb(env.DB, auth.sub, {
+            quotaKey,
+            skipInitialGrant: true,
+          }),
+        ]);
+
+        return jsonResponse(
+          {
+            ok: true,
+            userKey: auth.sub,
+            isSubscribed: subSummary.isSubscribed,
+            subscriptionStatus: subSummary.subscriptionStatus,
+            subscription: subSummary.activeSubscription,
+            activeSubscriptions: subSummary.activeSubscriptions,
+            subscriptions: subSummary.subscriptions,
+            lastSyncedAt: subSummary.lastSyncedAt,
+            refreshedFromPlay,
+            changed: changes.length > 0,
+            changes,
+            quotas: quotaResult.quotas,
+          },
+          200,
+          { "Cache-Control": "no-store" }
+        );
+      } catch (err) {
+        return jsonResponse(
+          {
+            ok: false,
+            error: "구독 상태 조회 중 오류가 발생했습니다.",
+            detail: err instanceof Error ? err.message : String(err),
+          },
+          500
+        );
+      }
+    }
+
+    if (
+      (url.pathname === "/api/iap/subscriptions/sync" ||
+        url.pathname === "/api/payments/subscriptions/sync" ||
+        url.pathname === "/api/usage/subscriptions/sync") &&
+      request.method === "POST"
+    ) {
+      if (!env.DB) {
+        return jsonResponse({ ok: false, error: "D1 바인딩(DB)이 연결되어 있지 않습니다." }, 500);
+      }
+      try {
+        const auth = await resolveRequestAuth(request, env);
+        if (!auth.authenticated || !auth.sub) {
+          return jsonResponse(
+            {
+              ok: false,
+              error: auth.error || "구독 동기화에는 로그인이 필요합니다. Authorization: Bearer <Supabase JWT> 헤더를 전달해 주세요.",
+            },
+            401
+          );
+        }
+
+        const body = await request.json().catch(() => null);
+        if (!body || typeof body !== "object" || Array.isArray(body)) {
+          return jsonResponse({ ok: false, error: "JSON 객체 형식의 요청 본문이 필요합니다." }, 400);
+        }
+
+        const hasArrayInput = Array.isArray(body.purchases) || Array.isArray(body.purchaseTokens);
+        const reconcileMissing =
+          hasArrayInput ? body.reconcileMissing !== false : body.reconcileMissing === true;
+        const autoAcknowledge = body.autoAcknowledge !== false && body.auto_acknowledge !== false;
+        const includePurchaseToken =
+          body.includeToken === true || body.includePurchaseToken === true;
+        const syncReason = String(body.reason ?? body.syncReason ?? body.sync_reason ?? "").trim() || null;
+        const syncSource = normalizeIapSyncSource(body.source, syncReason, "app_launch_sync");
+
+        const rawEntries = [];
+        if (Array.isArray(body.purchases)) {
+          for (const item of body.purchases) {
+            if (typeof item === "string") {
+              rawEntries.push({ purchaseToken: item });
+            } else if (item && typeof item === "object") {
+              rawEntries.push(item);
+            }
+          }
+        }
+        if (Array.isArray(body.purchaseTokens)) {
+          for (const tok of body.purchaseTokens) {
+            if (typeof tok === "string") {
+              rawEntries.push({ purchaseToken: tok });
+            }
+          }
+        }
+        const singleToken = String(body.purchaseToken ?? body.purchase_token ?? "").trim();
+        if (singleToken) {
+          rawEntries.push({
+            purchaseToken: singleToken,
+            sku: body.sku ?? body.productId ?? body.product_id ?? null,
+            orderId: body.orderId ?? body.order_id ?? null,
+            basePlanId: body.basePlanId ?? body.base_plan_id ?? null,
+            offerId: body.offerId ?? body.offer_id ?? null,
+          });
+        }
+
+        if (!hasArrayInput && rawEntries.length === 0) {
+          return jsonResponse(
+            {
+              ok: false,
+              code: "SUBSCRIPTION_SYNC_INPUT_REQUIRED",
+              error: "동기화할 purchases 배열, purchaseTokens 배열, 또는 purchaseToken이 필요합니다.",
+            },
+            400
+          );
+        }
+
+        const dedupedMap = new Map();
+        for (const item of rawEntries) {
+          const tok = String(item?.purchaseToken ?? item?.purchase_token ?? "").trim();
+          if (!tok || tok.length > 2048) continue;
+          if (!dedupedMap.has(tok)) {
+            dedupedMap.set(tok, {
+              purchaseToken: tok,
+              sku: String(item?.sku ?? item?.productId ?? item?.product_id ?? "").trim() || null,
+              orderId: String(item?.orderId ?? item?.order_id ?? "").trim() || null,
+            });
+          }
+        }
+
+        if (dedupedMap.size > 50) {
+          return jsonResponse(
+            {
+              ok: false,
+              code: "TOO_MANY_SUBSCRIPTION_TOKENS",
+              error: "한 번에 최대 50개의 구독 토큰만 동기화할 수 있습니다.",
+            },
+            400
+          );
+        }
+
+        const submittedEntries = Array.from(dedupedMap.values());
+        const existingBeforeList = await listUserSubscriptionsFromDb(env.DB, {
+          userKey: auth.sub,
+          includePurchaseToken: true,
+        });
+
+        const results = [];
+        const changes = [];
+        let verifiedCount = 0;
+        let reconciledCount = 0;
+        let failedCount = 0;
+
+        const processSubscriptionToken = async ({ purchaseToken, sku = null, orderId = null, mode = "submitted" }) => {
+          const ownership = await checkPurchaseTokenOwnership(env.DB, purchaseToken, auth.sub);
+          if (ownership.conflict) {
+            if (!hasArrayInput && submittedEntries.length === 1) {
+              const err = new Error("다른 계정으로 이미 등록된 구독 결제 토큰입니다.");
+              err.status = 409;
+              err.code = "PURCHASE_TOKEN_OWNED_BY_OTHER_USER";
+              throw err;
+            }
+            failedCount += 1;
+            results.push({
+              ok: false,
+              mode,
+              sku,
+              purchaseTokenMasked: maskPurchaseToken(purchaseToken),
+              grantedToOtherUser: true,
+              code: "PURCHASE_TOKEN_OWNED_BY_OTHER_USER",
+              error: "다른 계정으로 이미 등록된 구독 결제 토큰입니다.",
+            });
+            return;
+          }
+
+          try {
+            const verified = await verifyGooglePlayPurchase(env, {
+              sku,
+              productType: "subscription",
+              purchaseToken,
+              requireCompleted: false,
+            });
+
+            const resolvedSku = verified.sku || sku || null;
+            const resolvedOrderId = verified.orderId || orderId || null;
+            let finalAckState = verified.acknowledgementState || null;
+            let acknowledgedNow = false;
+
+            if (
+              autoAcknowledge &&
+              verified.isEntitled &&
+              !normalizeAcknowledgementState(finalAckState).isAcknowledged &&
+              resolvedSku
+            ) {
+              try {
+                const ack = await acknowledgeGooglePlayPurchase(env, {
+                  sku: resolvedSku,
+                  productType: "subscription",
+                  purchaseToken,
+                });
+                finalAckState = ack.acknowledgementState;
+                acknowledgedNow = !ack.alreadyAcknowledged;
+              } catch (ackErr) {
+                console.warn("[IAP] subscriptions/sync autoAcknowledge failed:", ackErr?.message || ackErr);
+              }
+            }
+
+            const syncRes = await syncVerifiedSubscriptionRecordAndQuota(env, {
+              userKey: auth.sub,
+              purchaseToken,
+              verified: {
+                ...verified,
+                acknowledgementState: finalAckState,
+              },
+              skuFallback: resolvedSku,
+              orderIdFallback: resolvedOrderId,
+              source: syncSource,
+              syncReason: syncReason || (mode === "reconciled" ? "reconcile_missing" : null),
+            });
+
+            const ledgerStatus = verified.isCanceled
+              ? "canceled"
+              : verified.isPending
+                ? "pending_payment"
+                : "completed";
+            await upsertIapPurchaseInDb(env.DB, {
+              userKey: auth.sub,
+              purchaseToken,
+              sku: resolvedSku,
+              productType: "subscription",
+              orderId: resolvedOrderId,
+              basePlanId: verified.basePlanId || null,
+              offerId: verified.offerId || null,
+              quantity: 1,
+              purchaseState: verified.isCanceled
+                ? "CANCELED"
+                : verified.isPending
+                  ? "PENDING"
+                  : verified.purchaseState || "SUBSCRIPTION_STATE_ACTIVE",
+              acknowledgementState: finalAckState,
+              isCompleted: Boolean(verified.isEntitled),
+              status: ledgerStatus,
+              source: syncSource,
+              reason: syncReason,
+              lastErrorCode: verified.isCanceled ? "SUBSCRIPTION_INACTIVE" : null,
+              lastError: verified.isCanceled ? `Subscription state: ${verified.subscriptionState}` : null,
+              meta: {
+                apiSource: verified.apiSource,
+                testPurchase: Boolean(verified.testPurchase),
+                quotaKey: syncRes?.quotaKey || "default",
+                subscriptionState: verified.subscriptionState || null,
+                expiryTime: verified.expiryTime || null,
+                startTime: verified.startTime || null,
+                autoRenewEnabled: verified.autoRenewEnabled ?? null,
+                isPrepaid: Boolean(verified.isPrepaid),
+                willCancelAtExpiry: Boolean(verified.willCancelAtExpiry),
+              },
+            }).catch(() => null);
+
+            if (mode === "reconciled") reconciledCount += 1;
+            else verifiedCount += 1;
+
+            const savedSub = syncRes?.subUpsert?.savedRow || null;
+            if (syncRes?.subUpsert?.changed) {
+              changes.push({
+                mode,
+                sku: resolvedSku,
+                changeType: syncRes.subUpsert.changeType,
+                changeReasons: syncRes.subUpsert.changeReasons,
+                previous: syncRes.subUpsert.previousRow,
+                current: savedSub,
+              });
+            }
+
+            results.push({
+              ok: true,
+              mode,
+              sku: resolvedSku,
+              orderId: resolvedOrderId,
+              purchaseTokenMasked: maskPurchaseToken(purchaseToken),
+              changed: Boolean(syncRes?.subUpsert?.changed),
+              changeType: syncRes?.subUpsert?.changeType || "unchanged",
+              acknowledgedNow,
+              quotaAction: syncRes?.quotaSync?.action || "unchanged",
+              subscription: savedSub,
+            });
+          } catch (verifyErr) {
+            failedCount += 1;
+            results.push({
+              ok: false,
+              mode,
+              sku,
+              purchaseTokenMasked: maskPurchaseToken(purchaseToken),
+              code: verifyErr?.code || "SUBSCRIPTION_VERIFY_FAILED",
+              error: verifyErr instanceof Error ? verifyErr.message : String(verifyErr),
+            });
+          }
+        };
+
+        for (const entry of submittedEntries) {
+          await processSubscriptionToken({
+            purchaseToken: entry.purchaseToken,
+            sku: entry.sku,
+            orderId: entry.orderId,
+            mode: "submitted",
+          });
+        }
+
+        if (reconcileMissing) {
+          const submittedTokens = new Set(submittedEntries.map((e) => e.purchaseToken));
+          const missingActiveSubs = existingBeforeList.subscriptions.filter(
+            (s) => s.isSubscribed && s.purchaseToken && !submittedTokens.has(s.purchaseToken)
+          );
+          for (const missingSub of missingActiveSubs) {
+            await processSubscriptionToken({
+              purchaseToken: missingSub.purchaseToken,
+              sku: missingSub.sku,
+              orderId: missingSub.orderId,
+              mode: "reconciled",
+            });
+          }
+        }
+
+        const [finalSummary, finalQuotas] = await Promise.all([
+          listUserSubscriptionsFromDb(env.DB, {
+            userKey: auth.sub,
+            includePurchaseToken,
+          }),
+          getUserUsageQuotaFromDb(env.DB, auth.sub, {
+            skipInitialGrant: true,
+          }),
+        ]);
+
+        return jsonResponse(
+          {
+            ok: true,
+            userKey: auth.sub,
+            changed: changes.length > 0,
+            changes,
+            isSubscribed: finalSummary.isSubscribed,
+            subscriptionStatus: finalSummary.subscriptionStatus,
+            subscription: finalSummary.activeSubscription,
+            activeSubscriptions: finalSummary.activeSubscriptions,
+            subscriptions: finalSummary.subscriptions,
+            lastSyncedAt: finalSummary.lastSyncedAt,
+            summary: {
+              submittedCount: submittedEntries.length,
+              verifiedCount,
+              reconciledCount,
+              changedCount: changes.length,
+              failedCount,
+            },
+            results,
+            quotas: finalQuotas.quotas,
+          },
+          200,
+          { "Cache-Control": "no-store" }
+        );
+      } catch (err) {
+        const status =
+          err && typeof err === "object" && typeof err.status === "number" ? err.status : 500;
+        return jsonResponse(
+          {
+            ok: false,
+            ...(err && typeof err === "object" && err.code ? { code: err.code } : {}),
+            error: status !== 500 ? err.message : "구독 상태 동기화 중 오류가 발생했습니다.",
+            ...(status === 500 ? { detail: err instanceof Error ? err.message : String(err) } : {}),
+          },
+          status
+        );
+      }
+    }
+
+    if (
       (url.pathname === "/api/iap/rtdn" ||
         url.pathname === "/api/iap/webhook" ||
         url.pathname === "/api/webhooks/google-play") &&
@@ -7038,7 +7913,7 @@ export default {
           );
         }
 
-        // 4. Handle Subscription Notification
+        // 4. Handle Subscription Notification (RECOVERED=1, RENEWED=2, CANCELED=3, PURCHASED=4, ON_HOLD=5, IN_GRACE_PERIOD=6, RESTARTED=7, PRICE_CHANGE_CONFIRMED=8, DEFERRED=9, PAUSED=10, PAUSE_SCHEDULE_CHANGED=11, REVOKED=12, EXPIRED=13, PENDING_PURCHASE_CANCELED=20)
         if (subNotif) {
           const notificationType = Number(subNotif.notificationType);
           const purchaseToken = String(subNotif.purchaseToken || "").trim();
@@ -7049,103 +7924,116 @@ export default {
           }
 
           let targetUserKey = null;
+          const existingSubRow = await getUserSubscriptionByTokenInDb(env.DB, purchaseToken).catch(() => null);
           const pendingRow = await env.DB
             .prepare("SELECT * FROM iap_purchases WHERE purchase_token = ?1 LIMIT 1")
             .bind(purchaseToken)
             .first();
-          if (pendingRow?.user_key) {
+
+          if (existingSubRow?.user_key) {
+            targetUserKey = existingSubRow.user_key;
+          } else if (pendingRow?.user_key) {
             targetUserKey = pendingRow.user_key;
           } else {
             const prevLog = await env.DB
-              .prepare("SELECT user_key FROM user_usage_quota_logs WHERE purchase_token = ?1 OR sku = ?2 ORDER BY id DESC LIMIT 1")
-              .bind(purchaseToken, subscriptionId || "")
+              .prepare("SELECT user_key FROM user_usage_quota_logs WHERE purchase_token = ?1 ORDER BY id DESC LIMIT 1")
+              .bind(purchaseToken)
               .first();
             if (prevLog?.user_key) targetUserKey = prevLog.user_key;
           }
 
-          if (notificationType === 1 || notificationType === 2 || notificationType === 4) {
-            const verified = await verifyGooglePlayPurchase(env, {
-              sku: subscriptionId,
-              productType: "subscription",
-              purchaseToken,
-              requireCompleted: false,
-            }).catch(() => null);
+          const verified = await verifyGooglePlayPurchase(env, {
+            sku: subscriptionId || existingSubRow?.sku || pendingRow?.sku || null,
+            productType: "subscription",
+            purchaseToken,
+            requireCompleted: false,
+          }).catch(() => null);
 
-            if (verified && verified.isCompleted && targetUserKey) {
-              const rule = await resolveEffectiveIapProductRuleFromDb(env.DB, verified.sku || subscriptionId, {
-                optionId: verified.basePlanId || null,
-                offerId: verified.offerId || null,
+          if (verified && targetUserKey) {
+            const resolvedSku = verified.sku || subscriptionId || existingSubRow?.sku || pendingRow?.sku || null;
+            let finalAckState = verified.acknowledgementState || null;
+            if (verified.isEntitled && !normalizeAcknowledgementState(finalAckState).isAcknowledged && resolvedSku) {
+              const ackRes = await acknowledgeGooglePlayPurchase(env, {
+                sku: resolvedSku,
                 productType: "subscription",
-              });
-
-              if (rule && rule.isActive) {
-                const granted = await grantUserUsageQuotaInDb(env.DB, {
-                  userKey: targetUserKey,
-                  quotaKey: rule.quotaKey,
-                  grantType: rule.grantType,
-                  grantCount: rule.grantCount,
-                  unlimitedDays: rule.unlimitedDays,
-                  sku: verified.sku || subscriptionId,
-                  productType: "subscription",
-                  purchaseToken,
-                  orderId: verified.orderId || null,
-                  verificationStatus: "verified",
-                  reason: `rtdn_subscription:${rule.matchedKey || subscriptionId}`,
-                  expiresAtOverride: verified.expiryTime || null,
-                  meta: {
-                    rtdnSource: "subscriptionNotification",
-                    notificationType,
-                    playCheckedAt: new Date().toISOString(),
-                  },
-                });
-
-                const ackRes = await acknowledgeGooglePlayPurchase(env, {
-                  sku: verified.sku || subscriptionId,
-                  productType: "subscription",
-                  purchaseToken,
-                }).catch(() => null);
-
-                if (granted.log?.id && ackRes) {
-                  await updatePurchaseLogMetaInDb(env.DB, granted.log.id, {
-                    acknowledgementState: ackRes.acknowledgementState,
-                    acknowledgedAt: new Date().toISOString(),
-                    playFinalizeStatus: "succeeded",
-                    playFinalizeError: null,
-                  }).catch(() => null);
-                }
-
-                await upsertIapPurchaseInDb(env.DB, {
-                  userKey: targetUserKey,
-                  purchaseToken,
-                  sku: verified.sku || subscriptionId,
-                  productType: "subscription",
-                  orderId: verified.orderId || pendingRow?.order_id || null,
-                  purchaseOptionId: verified.purchaseOptionId || pendingRow?.purchase_option_id || null,
-                  basePlanId: verified.basePlanId || pendingRow?.base_plan_id || null,
-                  offerId: verified.offerId || pendingRow?.offer_id || null,
-                  quantity: verified.quantity || 1,
-                  purchaseState: verified.purchaseState || "PURCHASED",
-                  consumptionState: verified.consumptionState || null,
-                  acknowledgementState: ackRes?.acknowledgementState || verified.acknowledgementState || null,
-                  isCompleted: true,
-                  status: ackRes ? "completed" : "grant_failed",
-                  source: "rtdn",
-                  lastErrorCode: ackRes ? null : "PLAY_FINALIZE_FAILED",
-                  lastError: ackRes ? null : "RTDN 구독 자동 acknowledge 실패",
-                }).catch(() => null);
-
-                console.log(`[RTDN] 200 OK - Subscription granted and acknowledged for user ${targetUserKey}`);
-                return jsonResponse(
-                  {
-                    ok: true,
-                    status: "subscription_granted_and_acknowledged",
-                    userKey: targetUserKey,
-                    orderId: verified.orderId,
-                  },
-                  200
-                );
+                purchaseToken,
+              }).catch(() => null);
+              if (ackRes?.acknowledgementState) {
+                finalAckState = ackRes.acknowledgementState;
               }
             }
+
+            const syncRes = await syncVerifiedSubscriptionRecordAndQuota(env, {
+              userKey: targetUserKey,
+              purchaseToken,
+              verified: {
+                ...verified,
+                acknowledgementState: finalAckState,
+              },
+              skuFallback: resolvedSku,
+              orderIdFallback: pendingRow?.order_id || existingSubRow?.order_id || null,
+              source: "rtdn",
+              syncReason: `rtdn_subscription_type_${notificationType}`,
+            }).catch((err) => {
+              console.error("[RTDN] syncVerifiedSubscriptionRecordAndQuota error:", err);
+              return null;
+            });
+
+            const ledgerStatus = verified.isCanceled
+              ? "canceled"
+              : verified.isPending
+                ? "pending_payment"
+                : "completed";
+            await upsertIapPurchaseInDb(env.DB, {
+              userKey: targetUserKey,
+              purchaseToken,
+              sku: resolvedSku,
+              productType: "subscription",
+              orderId: verified.orderId || pendingRow?.order_id || null,
+              purchaseOptionId: verified.purchaseOptionId || pendingRow?.purchase_option_id || null,
+              basePlanId: verified.basePlanId || pendingRow?.base_plan_id || null,
+              offerId: verified.offerId || pendingRow?.offer_id || null,
+              quantity: verified.quantity || 1,
+              purchaseState: verified.isCanceled
+                ? "CANCELED"
+                : verified.isPending
+                  ? "PENDING"
+                  : verified.purchaseState || "SUBSCRIPTION_STATE_ACTIVE",
+              consumptionState: verified.consumptionState || null,
+              acknowledgementState: finalAckState,
+              isCompleted: Boolean(verified.isEntitled),
+              status: ledgerStatus,
+              source: "rtdn",
+              reason: `rtdn_type_${notificationType}`,
+              lastErrorCode: verified.isCanceled ? "SUBSCRIPTION_INACTIVE" : null,
+              lastError: verified.isCanceled ? `RTDN subscription state: ${verified.subscriptionState}` : null,
+              meta: {
+                rtdnSource: "subscriptionNotification",
+                notificationType,
+                subscriptionState: verified.subscriptionState || null,
+                expiryTime: verified.expiryTime || null,
+                startTime: verified.startTime || null,
+                autoRenewEnabled: verified.autoRenewEnabled ?? null,
+                isPrepaid: Boolean(verified.isPrepaid),
+                willCancelAtExpiry: Boolean(verified.willCancelAtExpiry),
+              },
+            }).catch(() => null);
+
+            console.log(
+              `[RTDN] 200 OK - Subscription notificationType=${notificationType} synced for user ${targetUserKey} (state=${verified.subscriptionState}, isSubscribed=${Boolean(syncRes?.subUpsert?.savedRow?.isSubscribed)})`
+            );
+            return jsonResponse(
+              {
+                ok: true,
+                status: "subscription_notification_synced",
+                notificationType,
+                userKey: targetUserKey,
+                subscriptionState: verified.subscriptionState || null,
+                isSubscribed: Boolean(syncRes?.subUpsert?.savedRow?.isSubscribed),
+                orderId: verified.orderId,
+              },
+              200
+            );
           }
 
           return jsonResponse({ ok: true, status: "subscription_notification_handled", notificationType }, 200);

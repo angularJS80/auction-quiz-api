@@ -4,9 +4,21 @@
  * so both `/openapi.json` and `/docs` stay in sync for frontend developers.
  */
 
-export const API_VERSION = "1.91.0";
+export const API_VERSION = "1.92.0";
 
 export const API_CHANGELOG = [
+  {
+    version: "1.92.0",
+    date: "2027-01-02",
+    summary: "사용자별 구독 상태(`user_subscriptions`) 서버 영속 저장, 앱 실행 시 구독 변경 감지 동기화 API(`GET /api/iap/subscriptions`, `POST /api/iap/subscriptions/sync`) 및 갱신/해지/만료 권한 자동 연동",
+    changes: [
+      "신규 `user_subscriptions` 테이블 및 기존 구독 원장 자동 백필: `POST /api/iap/quota/grant`, `/api/iap/verify`, `/api/iap/purchases/sync`, `/api/iap/purchases/unconsumed`, `/api/iap/rtdn`, `/api/iap/subscriptions/sync` 등 모든 검증·결제·알림 경로에서 사용자별 구독 여부(`isSubscribed`), Google Play 상태(`SUBSCRIPTION_STATE_*`), `willCancelAtExpiry`, `autoRenewEnabled`, `expiryTime`을 DB에 저장·갱신",
+      "GET /api/iap/quota (별칭 `/api/usage/quota`): 응답에 저장된 구독 상태(`isSubscribed`, `subscriptionStatus`, `subscription`, `subscriptions[]`, `subscriptionLastSyncedAt`)를 함께 반환하여 웹이 별도 호출 없이도 백엔드 기준 구독 상태를 즉시 비교 가능",
+      "GET /api/iap/subscriptions (별칭 `/api/payments/subscriptions`, `/api/usage/subscriptions`): DB에 저장된 사용자 구독 현황 조회 및 `?refreshPlay=true` 실시간 Play 재검증 지원",
+      "POST /api/iap/subscriptions/sync (별칭 `/api/payments/subscriptions/sync`, `/api/usage/subscriptions/sync`): 안드로이드 앱 실행 단계에서 조회한 활성 구독 목록(`purchases[]`, 빈 배열 `[]` 포함) 또는 단일 `purchaseToken`을 받아 Google Play `subscriptionsv2.get`으로 서버 재검증 후 `user_subscriptions` 및 `user_usage_quotas`(갱신 만료일 연장, 만료/보류/일시정지 시 무제한 해제, 해지 예정은 만료일까지 유지)를 동기화하고 `changed`, `changes[]` 반환",
+      "RTDN 및 `purchases/sync` 구독 수명주기 보강: 해지 예정(`SUBSCRIPTION_STATE_CANCELED` + 미래 `expiryTime`)을 즉시 취소로 오인하지 않고 만료일까지 권한 유지, 동일 토큰 갱신 시 `unlimited_expires_at` 연장, `ON_HOLD`/`PAUSED`/`REVOKED`/`EXPIRED` 수신 시 무제한 권한 자동 회수",
+    ],
+  },
   {
     version: "1.91.0",
     date: "2027-01-02",
@@ -4206,9 +4218,9 @@ export function getOpenApiSpec(serverOrigin = "") {
         get: {
           tags: ["System"],
           operationId: "getUserUsageQuota",
-          summary: "내 이용 횟수·무제한 권한 및 구매 가능 상품 제한 횟수 조회",
+          summary: "내 이용 횟수·무제한 권한·저장된 구독 상태 및 구매 가능 상품 제한 횟수 조회",
           description:
-            "로그인 사용자의 잔여/누적 이용 횟수(`quotas[]`)와 함께 각 영역의 초기 무료 횟수(`initialLimitCount`), 구매 가능한 이용상품 목록(`products[]`, `availableProducts[]`) 및 상품별 제한 횟수(`usageLimit`)를 반환합니다. (`/api/usage/quota` 별칭 지원)",
+            "로그인 사용자의 잔여/누적 이용 횟수(`quotas[]`)와 DB에 저장된 최신 구독 여부(`isSubscribed`, `subscriptionStatus`, `subscription`, `subscriptions[]`, `subscriptionLastSyncedAt`), 각 영역의 초기 무료 횟수(`initialLimitCount`), 구매 가능한 이용상품 목록(`products[]`, `availableProducts[]`) 및 상품별 제한 횟수(`usageLimit`)를 반환합니다. (`/api/usage/quota` 별칭 지원)",
           security: [{ BearerAuth: [] }],
           parameters: [
             { name: "quotaKey", in: "query", required: false, schema: { type: "string", example: "default" } },
@@ -4218,8 +4230,86 @@ export function getOpenApiSpec(serverOrigin = "") {
             { name: "limit", in: "query", required: false, schema: { type: "integer", default: 20 } },
           ],
           responses: {
-            200: { description: "조회 성공" },
+            200: { description: "조회 성공 (`isSubscribed`, `subscriptionStatus`, `subscription`, `quotas[]` 포함)" },
             401: { description: "로그인 필요" },
+          },
+        },
+      },
+      "/api/iap/subscriptions": {
+        get: {
+          tags: ["System"],
+          operationId: "getUserSubscriptions",
+          summary: "DB에 저장된 내 구독 상태 조회 (선택적 Play 실시간 재검증)",
+          description:
+            "백엔드 `user_subscriptions` 테이블에 이미 저장된 로그인 사용자의 구독 상태(`isSubscribed`, `subscriptionStatus`: `none | active | canceled_active | in_grace_period | on_hold | paused | pending | expired`, `subscription`, `activeSubscriptions[]`, `subscriptions[]`, `lastSyncedAt`)와 현재 `quotas[]`를 반환합니다. 앱 실행 시 안드로이드가 조회한 구독 내역과 웹이 비교할 때 기준으로 사용할 수 있으며, `?refreshPlay=true` 전달 시 저장된 토큰을 Google Play `subscriptionsv2.get`으로 즉시 재조회하여 변경사항을 반영합니다. (`/api/payments/subscriptions`, `/api/usage/subscriptions` 별칭 지원)",
+          security: [{ BearerAuth: [] }],
+          parameters: [
+            { name: "quotaKey", in: "query", required: false, schema: { type: "string", example: "default" } },
+            { name: "refreshPlay", in: "query", required: false, schema: { type: "boolean", default: false } },
+            { name: "includeToken", in: "query", required: false, schema: { type: "boolean", default: false } },
+          ],
+          responses: {
+            200: { description: "구독 상태 조회 성공 (`isSubscribed`, `subscriptionStatus`, `subscription`, `subscriptions[]`, `changed`, `changes[]`, `quotas[]`)" },
+            401: { description: "로그인 필요" },
+          },
+        },
+      },
+      "/api/iap/subscriptions/sync": {
+        post: {
+          tags: ["System"],
+          operationId: "syncUserSubscriptions",
+          summary: "앱 실행 시 감지된 구독 상태 변경 동기화 (Play 검증 + DB/권한 반영)",
+          description:
+            "안드로이드 앱 실행 단계에서 조회한 구독 구매 목록(`purchases[]` 또는 `purchaseTokens[]`)이나 변경이 감지된 단일 `purchaseToken`을 받아 Google Play `subscriptionsv2.get`으로 서버 재검증 후 `user_subscriptions`, `iap_purchases`, `user_usage_quotas`를 한 번에 동기화합니다. 활성 구독이 0건으로 변한 경우 빈 배열 `purchases: []`를 보내면 `reconcileMissing=true`(배열 입력 시 기본값)가 동작해 백엔드에 저장돼 있던 기존 활성 토큰을 Play API로 재확인한 뒤 만료·일시정지·보류·회수 시 `isSubscribed=false` 및 무제한 권한 해제를 반영합니다. 해지 예약(`SUBSCRIPTION_STATE_CANCELED` + 미래 `expiryTime`)은 `subscriptionStatus: 'canceled_active'`, `willCancelAtExpiry: true`로 만료 시각까지 권한을 유지하고, 미확정(`acknowledgementState != ACKNOWLEDGED`) 활성 구독은 자동 `acknowledge`를 수행합니다. (`/api/payments/subscriptions/sync`, `/api/usage/subscriptions/sync` 별칭 지원)",
+          security: [{ BearerAuth: [] }],
+          requestBody: {
+            required: true,
+            content: {
+              "application/json": {
+                schema: {
+                  type: "object",
+                  properties: {
+                    purchases: {
+                      type: "array",
+                      maxItems: 50,
+                      description: "안드로이드 queryPurchasesAsync(SUBS) 결과 배열 (활성 구독 없음 시 빈 배열 [] 전달 가능)",
+                      items: {
+                        type: "object",
+                        required: ["purchaseToken"],
+                        properties: {
+                          purchaseToken: { type: "string" },
+                          sku: { type: "string" },
+                          productId: { type: "string" },
+                          orderId: { type: "string" },
+                        },
+                      },
+                    },
+                    purchaseTokens: {
+                      type: "array",
+                      maxItems: 50,
+                      items: { type: "string" },
+                    },
+                    purchaseToken: { type: "string", description: "단일 구독 토큰 동기화 시 사용" },
+                    sku: { type: "string" },
+                    orderId: { type: "string" },
+                    reconcileMissing: {
+                      type: "boolean",
+                      description: "배열(`purchases`/`purchaseTokens`) 전달 시 기본 true. 제출 목록에 없는 기존 DB 활성 토큰을 Google Play로 재검증해 만료/해지를 반영",
+                    },
+                    autoAcknowledge: { type: "boolean", default: true },
+                    includeToken: { type: "boolean", default: false },
+                    source: { type: "string", example: "app_launch_sync" },
+                    reason: { type: "string", example: "web_state_change_detected" },
+                  },
+                },
+              },
+            },
+          },
+          responses: {
+            200: { description: "구독 동기화 완료 (`changed`, `changes[]`, `isSubscribed`, `subscriptionStatus`, `subscription`, `subscriptions[]`, `summary`, `results[]`, `quotas[]`)" },
+            400: { description: "요청 형식 오류 또는 토큰 50건 초과" },
+            401: { description: "로그인 필요" },
+            409: { description: "다른 계정에 이미 귀속된 구독 결제 토큰 (`PURCHASE_TOKEN_OWNED_BY_OTHER_USER`)" },
           },
         },
       },
@@ -4701,9 +4791,9 @@ export function getOpenApiSpec(serverOrigin = "") {
         post: {
           tags: ["System"],
           operationId: "syncGooglePlayPurchaseToken",
-          summary: "Google Play purchaseToken 기반 단일 구매 원장 동기화 및 멱등 지급 API",
+          summary: "Google Play purchaseToken 기반 단일 구매/구독 원장 동기화 및 멱등 지급 API",
           description:
-            "프론트엔드/앱 캐시에서 읽은 미전송 `purchaseToken`을 입력받아 Google Play Developer API로 실제 상태를 실시간 조회하고, `iap_purchases` 단일 구매 원장 테이블에 upsert/동기화합니다. 이미 처리된 토큰은 중복 지급 없이 상태만 갱신(멱등)하며, 취소/환불 상태인 경우 지급 대기나 재지급 없이 종료 상태(`canceled`)로 확정합니다. (`/api/iap/purchase/sync`, `/api/payments/sync` 별칭 지원)",
+            "프론트엔드/앱 캐시에서 읽은 미전송 `purchaseToken`을 입력받아 Google Play Developer API로 실제 상태를 실시간 조회하고, `iap_purchases` 단일 구매 원장 및 구독(`productType=subscription`)인 경우 `user_subscriptions` 테이블까지 함께 upsert/동기화합니다. 구독 갱신 시 `unlimited_expires_at`을 연장하고, 해지 예약(`SUBSCRIPTION_STATE_CANCELED` + 미래 만료시각)은 만료일까지 구독 권한을 유지하며, 만료/보류/일시정지/취소 상태인 경우 비활성(`canceled`)으로 동기화합니다. (`/api/iap/purchase/sync`, `/api/payments/sync` 별칭 지원)",
           security: [{ BearerAuth: [] }],
           requestBody: {
             required: true,

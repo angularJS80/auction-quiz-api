@@ -528,6 +528,90 @@ WHERE action = 'grant'
   AND purchase_token IS NOT NULL
   AND TRIM(purchase_token) != ''`;
 
+export const USER_SUBSCRIPTIONS_TABLE_SQL = `
+CREATE TABLE IF NOT EXISTS user_subscriptions (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  user_key TEXT NOT NULL,
+  purchase_token TEXT NOT NULL UNIQUE,
+  sku TEXT,
+  base_plan_id TEXT,
+  offer_id TEXT,
+  order_id TEXT,
+  quota_key TEXT NOT NULL DEFAULT 'default',
+  subscription_state TEXT NOT NULL DEFAULT 'SUBSCRIPTION_STATE_UNSPECIFIED',
+  is_subscribed INTEGER NOT NULL DEFAULT 0,
+  auto_renew_enabled INTEGER NOT NULL DEFAULT 0,
+  is_prepaid INTEGER NOT NULL DEFAULT 0,
+  acknowledgement_state TEXT,
+  start_time TEXT,
+  expiry_time TEXT,
+  canceled_at TEXT,
+  source TEXT NOT NULL DEFAULT 'client_purchase',
+  meta_json TEXT NOT NULL DEFAULT '{}',
+  last_synced_at TEXT NOT NULL DEFAULT (datetime('now')),
+  created_at TEXT NOT NULL DEFAULT (datetime('now')),
+  updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+)`;
+
+export const USER_SUBSCRIPTIONS_USER_INDEX_SQL = `
+CREATE INDEX IF NOT EXISTS idx_user_subscriptions_user_active
+ON user_subscriptions (user_key, is_subscribed DESC, updated_at DESC)`;
+
+export const USER_SUBSCRIPTIONS_TOKEN_INDEX_SQL = `
+CREATE INDEX IF NOT EXISTS idx_user_subscriptions_token
+ON user_subscriptions (purchase_token)`;
+
+export const USER_SUBSCRIPTIONS_BACKFILL_SQL = `
+INSERT OR IGNORE INTO user_subscriptions (
+  user_key, purchase_token, sku, base_plan_id, offer_id, order_id, quota_key,
+  subscription_state, is_subscribed, auto_renew_enabled, is_prepaid,
+  acknowledgement_state, start_time, expiry_time, canceled_at,
+  source, meta_json, last_synced_at, created_at, updated_at
+)
+SELECT
+  user_key,
+  TRIM(purchase_token),
+  sku,
+  COALESCE(base_plan_id, json_extract(meta_json, '$.basePlanId')),
+  COALESCE(offer_id, json_extract(meta_json, '$.offerId')),
+  order_id,
+  COALESCE(NULLIF(TRIM(json_extract(meta_json, '$.quotaKey')), ''), 'default'),
+  COALESCE(
+    NULLIF(TRIM(json_extract(meta_json, '$.subscriptionState')), ''),
+    CASE
+      WHEN status IN ('canceled', 'refunded') THEN 'SUBSCRIPTION_STATE_CANCELED'
+      WHEN status = 'pending_payment' THEN 'SUBSCRIPTION_STATE_PENDING'
+      ELSE 'SUBSCRIPTION_STATE_ACTIVE'
+    END
+  ),
+  CASE
+    WHEN status IN ('canceled', 'refunded', 'pending_payment') THEN 0
+    WHEN UPPER(COALESCE(json_extract(meta_json, '$.subscriptionState'), '')) IN ('SUBSCRIPTION_STATE_EXPIRED', 'SUBSCRIPTION_STATE_ON_HOLD', 'SUBSCRIPTION_STATE_PAUSED', 'SUBSCRIPTION_STATE_PENDING') THEN 0
+    WHEN json_extract(meta_json, '$.expiryTime') IS NOT NULL AND julianday(json_extract(meta_json, '$.expiryTime')) <= julianday('now') THEN 0
+    ELSE 1
+  END,
+  CASE
+    WHEN COALESCE(json_extract(meta_json, '$.autoRenewEnabled'), 0) IN (1, '1', 'true') THEN 1
+    ELSE 0
+  END,
+  CASE
+    WHEN COALESCE(json_extract(meta_json, '$.isPrepaid'), 0) IN (1, '1', 'true') THEN 1
+    ELSE 0
+  END,
+  acknowledgement_state,
+  json_extract(meta_json, '$.startTime'),
+  json_extract(meta_json, '$.expiryTime'),
+  CASE WHEN status IN ('canceled', 'refunded') THEN updated_at ELSE NULL END,
+  COALESCE(NULLIF(TRIM(source), ''), 'iap_purchases_backfill'),
+  meta_json,
+  COALESCE(last_seen_at, updated_at, created_at),
+  created_at,
+  updated_at
+FROM iap_purchases
+WHERE product_type = 'subscription'
+  AND purchase_token IS NOT NULL
+  AND TRIM(purchase_token) != ''`;
+
 
 export const USER_FCM_TOKENS_TABLE_SQL = `
 CREATE TABLE IF NOT EXISTS user_fcm_tokens (
@@ -1401,6 +1485,10 @@ export async function ensureQuestionsSchema(db, options = {}) {
         db.prepare(IAP_PURCHASES_TOKEN_INDEX_SQL),
         db.prepare(IAP_PURCHASES_ORDER_ID_INDEX_SQL),
         db.prepare(IAP_PURCHASES_BACKFILL_SQL),
+        db.prepare(USER_SUBSCRIPTIONS_TABLE_SQL),
+        db.prepare(USER_SUBSCRIPTIONS_USER_INDEX_SQL),
+        db.prepare(USER_SUBSCRIPTIONS_TOKEN_INDEX_SQL),
+        db.prepare(USER_SUBSCRIPTIONS_BACKFILL_SQL),
         db.prepare("DROP TABLE IF EXISTS iap_pending_purchases"),
         db.prepare(USER_FCM_TOKENS_TABLE_SQL),
         db.prepare(USER_FCM_TOKENS_USER_INDEX_SQL),
@@ -11932,6 +12020,8 @@ export function formatIapPurchaseRow(row, { includePurchaseToken = false } = {})
   const consumption = normalizeConsumptionState(row.consumption_state);
   const acknowledgement = normalizeAcknowledgementState(row.acknowledgement_state);
   const token = row.purchase_token ? String(row.purchase_token) : null;
+  const meta = safeParseJsonObject(row.meta_json, {});
+  const isFromRtdn = row.source === "rtdn" || Boolean(meta.rtdnProcessed);
   return {
     id: Number(row.id ?? 0),
     userKey: String(row.user_key || ""),
@@ -11950,11 +12040,15 @@ export function formatIapPurchaseRow(row, { includePurchaseToken = false } = {})
     isCompleted: Boolean(Number(row.is_completed ?? 0)),
     status: String(row.status || ""),
     source: row.source || null,
+    isFromRtdn,
+    rtdnProcessed: isFromRtdn,
+    rtdnSource: meta.rtdnSource || (row.source === "rtdn" ? "webhook" : null),
+    rtdnAt: meta.rtdnAt || row.updated_at || null,
     lastErrorCode: row.last_error_code || null,
     lastError: row.last_error || null,
     ...(includePurchaseToken && token ? { purchaseToken: token } : {}),
     purchaseTokenMasked: maskPurchaseToken(token),
-    meta: safeParseJsonObject(row.meta_json, {}),
+    meta,
     lastSeenAt: row.last_seen_at || null,
     createdAt: row.created_at || null,
     updatedAt: row.updated_at || null,
@@ -12656,6 +12750,26 @@ export async function finalizeUserPurchaseRefundInDb(
       JSON.stringify(nextMeta)
     )
     .run();
+
+  if (
+    String(purchaseRow?.product_type || "").trim().toLowerCase() === "subscription" &&
+    purchaseRow?.purchase_token
+  ) {
+    await db
+      .prepare(
+        `UPDATE user_subscriptions
+         SET subscription_state = 'SUBSCRIPTION_STATE_EXPIRED',
+             is_subscribed = 0,
+             auto_renew_enabled = 0,
+             canceled_at = COALESCE(canceled_at, datetime('now')),
+             last_synced_at = datetime('now'),
+             updated_at = datetime('now')
+         WHERE purchase_token = ?1`
+      )
+      .bind(String(purchaseRow.purchase_token).trim())
+      .run()
+      .catch(() => null);
+  }
 
   let refundLog = null;
   if (grantLog) {
@@ -13699,6 +13813,7 @@ export async function deletePurchaseHistoryLogsFromDb(
     let lRes;
     if (cleanUserKey) {
       pRes = await db.prepare("DELETE FROM iap_purchases WHERE user_key = ?1").bind(cleanUserKey).run();
+      await db.prepare("DELETE FROM user_subscriptions WHERE user_key = ?1").bind(cleanUserKey).run().catch(() => null);
       lRes = await db
         .prepare(
           clearAllLogs
@@ -13709,6 +13824,7 @@ export async function deletePurchaseHistoryLogsFromDb(
         .run();
     } else {
       pRes = await db.prepare("DELETE FROM iap_purchases").run();
+      await db.prepare("DELETE FROM user_subscriptions").run().catch(() => null);
       lRes = await db
         .prepare(
           clearAllLogs
@@ -13908,6 +14024,23 @@ export async function deletePurchaseHistoryLogsFromDb(
       .run();
   }
 
+  const allDeletedTokens = Array.from(
+    new Set([
+      ...linkedTokens,
+      ...pendingRowsToDelete
+        .map((r) => (r?.purchase_token ? String(r.purchase_token).trim() : ""))
+        .filter(Boolean),
+    ])
+  );
+  if (allDeletedTokens.length > 0) {
+    const sPh = allDeletedTokens.map((_, idx) => `?${idx + 1}`).join(", ");
+    await db
+      .prepare(`DELETE FROM user_subscriptions WHERE purchase_token IN (${sPh})`)
+      .bind(...allDeletedTokens)
+      .run()
+      .catch(() => null);
+  }
+
   const adjustedQuotas = [];
   if (adjustQuota && rowsToDelete.length > 0) {
     const perUserQuota = new Map();
@@ -13994,6 +14127,709 @@ export async function deletePurchaseHistoryLogsFromDb(
     adjustedQuotas,
   };
 }
+
+function normalizeSubscriptionIsoTimestamp(value) {
+  if (!value) return null;
+  const ms = Date.parse(String(value));
+  if (Number.isNaN(ms)) return null;
+  return new Date(ms).toISOString();
+}
+
+export function deriveSubscriptionLifecycleStatus({
+  subscriptionState = null,
+  isSubscribedFlag = null,
+  expiryTime = null,
+} = {}) {
+  const state = String(subscriptionState || "SUBSCRIPTION_STATE_UNSPECIFIED")
+    .trim()
+    .toUpperCase();
+  const normalizedExpiry = normalizeSubscriptionIsoTimestamp(expiryTime);
+  const expiryMs = normalizedExpiry ? Date.parse(normalizedExpiry) : NaN;
+  const nowMs = Date.now();
+  const hasExpiry = !Number.isNaN(expiryMs);
+  const isExpiredByTime = hasExpiry && expiryMs <= nowMs;
+  const hasFutureExpiry = hasExpiry && expiryMs > nowMs;
+
+  if (state === "SUBSCRIPTION_STATE_ACTIVE") {
+    if (isExpiredByTime) {
+      return {
+        subscriptionState: "SUBSCRIPTION_STATE_EXPIRED",
+        subscriptionStatus: "expired",
+        isSubscribed: false,
+        willCancelAtExpiry: false,
+        isExpired: true,
+        isOnHold: false,
+        isPaused: false,
+        isInGracePeriod: false,
+        isPending: false,
+      };
+    }
+    return {
+      subscriptionState: state,
+      subscriptionStatus: "active",
+      isSubscribed: true,
+      willCancelAtExpiry: false,
+      isExpired: false,
+      isOnHold: false,
+      isPaused: false,
+      isInGracePeriod: false,
+      isPending: false,
+    };
+  }
+
+  if (state === "SUBSCRIPTION_STATE_IN_GRACE_PERIOD") {
+    if (isExpiredByTime) {
+      return {
+        subscriptionState: "SUBSCRIPTION_STATE_EXPIRED",
+        subscriptionStatus: "expired",
+        isSubscribed: false,
+        willCancelAtExpiry: false,
+        isExpired: true,
+        isOnHold: false,
+        isPaused: false,
+        isInGracePeriod: false,
+        isPending: false,
+      };
+    }
+    return {
+      subscriptionState: state,
+      subscriptionStatus: "in_grace_period",
+      isSubscribed: true,
+      willCancelAtExpiry: false,
+      isExpired: false,
+      isOnHold: false,
+      isPaused: false,
+      isInGracePeriod: true,
+      isPending: false,
+    };
+  }
+
+  if (state === "SUBSCRIPTION_STATE_CANCELED") {
+    const stillActiveUntilExpiry = hasFutureExpiry || (!hasExpiry && Boolean(isSubscribedFlag));
+    if (stillActiveUntilExpiry) {
+      return {
+        subscriptionState: state,
+        subscriptionStatus: "canceled_active",
+        isSubscribed: true,
+        willCancelAtExpiry: true,
+        isExpired: false,
+        isOnHold: false,
+        isPaused: false,
+        isInGracePeriod: false,
+        isPending: false,
+      };
+    }
+    return {
+      subscriptionState: "SUBSCRIPTION_STATE_EXPIRED",
+      subscriptionStatus: "expired",
+      isSubscribed: false,
+      willCancelAtExpiry: false,
+      isExpired: true,
+      isOnHold: false,
+      isPaused: false,
+      isInGracePeriod: false,
+      isPending: false,
+    };
+  }
+
+  if (state === "SUBSCRIPTION_STATE_ON_HOLD") {
+    return {
+      subscriptionState: state,
+      subscriptionStatus: "on_hold",
+      isSubscribed: false,
+      willCancelAtExpiry: false,
+      isExpired: false,
+      isOnHold: true,
+      isPaused: false,
+      isInGracePeriod: false,
+      isPending: false,
+    };
+  }
+
+  if (state === "SUBSCRIPTION_STATE_PAUSED") {
+    return {
+      subscriptionState: state,
+      subscriptionStatus: "paused",
+      isSubscribed: false,
+      willCancelAtExpiry: false,
+      isExpired: false,
+      isOnHold: false,
+      isPaused: true,
+      isInGracePeriod: false,
+      isPending: false,
+    };
+  }
+
+  if (state === "SUBSCRIPTION_STATE_PENDING") {
+    return {
+      subscriptionState: state,
+      subscriptionStatus: "pending",
+      isSubscribed: false,
+      willCancelAtExpiry: false,
+      isExpired: false,
+      isOnHold: false,
+      isPaused: false,
+      isInGracePeriod: false,
+      isPending: true,
+    };
+  }
+
+  if (state === "SUBSCRIPTION_STATE_EXPIRED" || isExpiredByTime) {
+    return {
+      subscriptionState: "SUBSCRIPTION_STATE_EXPIRED",
+      subscriptionStatus: "expired",
+      isSubscribed: false,
+      willCancelAtExpiry: false,
+      isExpired: true,
+      isOnHold: false,
+      isPaused: false,
+      isInGracePeriod: false,
+      isPending: false,
+    };
+  }
+
+  const subscribedFallback = Boolean(isSubscribedFlag) && !isExpiredByTime;
+  return {
+    subscriptionState: state || "SUBSCRIPTION_STATE_UNSPECIFIED",
+    subscriptionStatus: subscribedFallback ? "active" : "inactive",
+    isSubscribed: subscribedFallback,
+    willCancelAtExpiry: false,
+    isExpired: !subscribedFallback,
+    isOnHold: false,
+    isPaused: false,
+    isInGracePeriod: false,
+    isPending: false,
+  };
+}
+
+export function formatUserSubscriptionRow(row, { includePurchaseToken = false } = {}) {
+  if (!row) return null;
+  const derived = deriveSubscriptionLifecycleStatus({
+    subscriptionState: row.subscription_state,
+    isSubscribedFlag: Boolean(Number(row.is_subscribed ?? 0)),
+    expiryTime: row.expiry_time || null,
+  });
+  const ack = normalizeAcknowledgementState(row.acknowledgement_state);
+  const token = row.purchase_token ? String(row.purchase_token).trim() : null;
+  const meta = safeParseJsonObject(row.meta_json, {});
+  const isFromRtdn = row.source === "rtdn" || Boolean(meta.rtdnProcessed);
+  return {
+    id: Number(row.id ?? 0),
+    userKey: String(row.user_key || ""),
+    sku: row.sku || null,
+    basePlanId: row.base_plan_id || null,
+    offerId: row.offer_id || null,
+    orderId: row.order_id || null,
+    quotaKey: String(row.quota_key || "default"),
+    subscriptionState: derived.subscriptionState,
+    subscriptionStatus: derived.subscriptionStatus,
+    isSubscribed: derived.isSubscribed,
+    willCancelAtExpiry: derived.willCancelAtExpiry,
+    isExpired: derived.isExpired,
+    isOnHold: derived.isOnHold,
+    isPaused: derived.isPaused,
+    isInGracePeriod: derived.isInGracePeriod,
+    isPending: derived.isPending,
+    autoRenewEnabled: Boolean(Number(row.auto_renew_enabled ?? 0)),
+    isPrepaid: Boolean(Number(row.is_prepaid ?? 0)),
+    acknowledgementState: ack.raw,
+    isAcknowledged: ack.isAcknowledged,
+    startTime: row.start_time || null,
+    expiryTime: row.expiry_time || null,
+    canceledAt: row.canceled_at || null,
+    source: row.source || null,
+    isFromRtdn,
+    rtdnProcessed: isFromRtdn,
+    rtdnSource: meta.rtdnSource || (row.source === "rtdn" ? "webhook" : null),
+    rtdnAt: meta.rtdnAt || row.updated_at || null,
+    ...(includePurchaseToken && token ? { purchaseToken: token } : {}),
+    purchaseTokenMasked: maskPurchaseToken(token),
+    meta,
+    lastSyncedAt: row.last_synced_at || null,
+    createdAt: row.created_at || null,
+    updatedAt: row.updated_at || null,
+  };
+}
+
+export async function getUserSubscriptionByTokenInDb(db, purchaseToken) {
+  await ensureQuestionsSchema(db);
+  const cleanToken = String(purchaseToken ?? "").trim();
+  if (!cleanToken) return null;
+  return await db
+    .prepare("SELECT * FROM user_subscriptions WHERE purchase_token = ?1 LIMIT 1")
+    .bind(cleanToken)
+    .first();
+}
+
+export async function upsertUserSubscriptionInDb(
+  db,
+  {
+    userKey,
+    purchaseToken,
+    sku = null,
+    basePlanId = null,
+    offerId = null,
+    orderId = null,
+    quotaKey = "default",
+    subscriptionState = "SUBSCRIPTION_STATE_UNSPECIFIED",
+    isSubscribed = false,
+    autoRenewEnabled = false,
+    isPrepaid = false,
+    acknowledgementState = null,
+    startTime = null,
+    expiryTime = null,
+    canceledAt = null,
+    source = "client_purchase",
+    meta = {},
+  } = {}
+) {
+  await ensureQuestionsSchema(db);
+  const cleanUser = String(userKey ?? "").trim();
+  const cleanToken = String(purchaseToken ?? "").trim();
+  if (!cleanUser || !cleanToken) return null;
+
+  const existingRow = await db
+    .prepare("SELECT * FROM user_subscriptions WHERE purchase_token = ?1 LIMIT 1")
+    .bind(cleanToken)
+    .first();
+
+  const previousFormatted = existingRow
+    ? formatUserSubscriptionRow(existingRow, { includePurchaseToken: false })
+    : null;
+
+  const cleanQuotaKey = normalizeQuotaKey(quotaKey) || "default";
+  const normalizedSku = sku ? String(sku).trim() : null;
+  const normalizedBasePlanId = basePlanId ? String(basePlanId).trim() : null;
+  const normalizedOfferId = offerId ? String(offerId).trim() : null;
+  const normalizedOrderId = orderId ? String(orderId).trim() : null;
+  const normalizedStart = normalizeSubscriptionIsoTimestamp(startTime);
+  const normalizedExpiry = normalizeSubscriptionIsoTimestamp(expiryTime);
+  const normalizedAck =
+    acknowledgementState !== null && acknowledgementState !== undefined
+      ? String(acknowledgementState)
+      : null;
+
+  const derived = deriveSubscriptionLifecycleStatus({
+    subscriptionState,
+    isSubscribedFlag: Boolean(isSubscribed),
+    expiryTime: normalizedExpiry,
+  });
+
+  const nextCanceledAt =
+    normalizeSubscriptionIsoTimestamp(canceledAt) ||
+    existingRow?.canceled_at ||
+    (!derived.isSubscribed || derived.willCancelAtExpiry ? new Date().toISOString() : null);
+  const resolvedCanceledAt =
+    derived.subscriptionState === "SUBSCRIPTION_STATE_ACTIVE" && !derived.willCancelAtExpiry
+      ? null
+      : nextCanceledAt;
+
+  const prevMeta = safeParseJsonObject(existingRow?.meta_json, {});
+  const nextMeta = {
+    ...prevMeta,
+    ...(meta && typeof meta === "object" ? meta : {}),
+    lastSyncedAt: new Date().toISOString(),
+  };
+
+  await db
+    .prepare(
+      `INSERT INTO user_subscriptions (
+         user_key, purchase_token, sku, base_plan_id, offer_id, order_id, quota_key,
+         subscription_state, is_subscribed, auto_renew_enabled, is_prepaid,
+         acknowledgement_state, start_time, expiry_time, canceled_at,
+         source, meta_json, last_synced_at, created_at, updated_at
+       ) VALUES (
+         ?1, ?2, ?3, ?4, ?5, ?6, ?7,
+         ?8, ?9, ?10, ?11,
+         ?12, ?13, ?14, ?15,
+         ?16, ?17, datetime('now'), datetime('now'), datetime('now')
+       )
+       ON CONFLICT(purchase_token) DO UPDATE SET
+         sku = COALESCE(excluded.sku, user_subscriptions.sku),
+         base_plan_id = COALESCE(excluded.base_plan_id, user_subscriptions.base_plan_id),
+         offer_id = COALESCE(excluded.offer_id, user_subscriptions.offer_id),
+         order_id = COALESCE(excluded.order_id, user_subscriptions.order_id),
+         quota_key = COALESCE(NULLIF(excluded.quota_key, ''), user_subscriptions.quota_key),
+         subscription_state = excluded.subscription_state,
+         is_subscribed = excluded.is_subscribed,
+         auto_renew_enabled = excluded.auto_renew_enabled,
+         is_prepaid = excluded.is_prepaid,
+         acknowledgement_state = COALESCE(excluded.acknowledgement_state, user_subscriptions.acknowledgement_state),
+         start_time = COALESCE(excluded.start_time, user_subscriptions.start_time),
+         expiry_time = COALESCE(excluded.expiry_time, user_subscriptions.expiry_time),
+         canceled_at = excluded.canceled_at,
+         source = excluded.source,
+         meta_json = excluded.meta_json,
+         last_synced_at = datetime('now'),
+         updated_at = datetime('now')`
+    )
+    .bind(
+      cleanUser,
+      cleanToken,
+      normalizedSku,
+      normalizedBasePlanId,
+      normalizedOfferId,
+      normalizedOrderId,
+      cleanQuotaKey,
+      derived.subscriptionState,
+      derived.isSubscribed ? 1 : 0,
+      autoRenewEnabled ? 1 : 0,
+      isPrepaid ? 1 : 0,
+      normalizedAck,
+      normalizedStart,
+      normalizedExpiry,
+      resolvedCanceledAt,
+      String(source || "client_purchase").slice(0, 120),
+      JSON.stringify(nextMeta)
+    )
+    .run();
+
+  const savedRaw = await db
+    .prepare("SELECT * FROM user_subscriptions WHERE purchase_token = ?1 LIMIT 1")
+    .bind(cleanToken)
+    .first();
+  const savedFormatted = formatUserSubscriptionRow(savedRaw, { includePurchaseToken: false });
+
+  const changeReasons = [];
+  if (!previousFormatted) {
+    changeReasons.push("new_subscription");
+  } else {
+    if (previousFormatted.isSubscribed !== savedFormatted.isSubscribed) {
+      changeReasons.push(savedFormatted.isSubscribed ? "activated" : "deactivated");
+    }
+    if (previousFormatted.subscriptionState !== savedFormatted.subscriptionState) {
+      changeReasons.push("state_changed");
+    }
+    if (previousFormatted.autoRenewEnabled !== savedFormatted.autoRenewEnabled) {
+      changeReasons.push(savedFormatted.autoRenewEnabled ? "auto_renew_enabled" : "auto_renew_disabled");
+    }
+    if ((previousFormatted.expiryTime || null) !== (savedFormatted.expiryTime || null)) {
+      changeReasons.push("expiry_changed");
+    }
+    if (
+      (previousFormatted.sku || null) !== (savedFormatted.sku || null) ||
+      (previousFormatted.basePlanId || null) !== (savedFormatted.basePlanId || null)
+    ) {
+      changeReasons.push("plan_changed");
+    }
+  }
+
+  let changeType = "unchanged";
+  if (!previousFormatted) {
+    changeType = savedFormatted.isSubscribed ? "created_active" : "created_inactive";
+  } else if (!previousFormatted.isSubscribed && savedFormatted.isSubscribed) {
+    changeType = "activated";
+  } else if (previousFormatted.isSubscribed && !savedFormatted.isSubscribed) {
+    changeType = "deactivated";
+  } else if (
+    previousFormatted.expiryTime &&
+    savedFormatted.expiryTime &&
+    Date.parse(savedFormatted.expiryTime) > Date.parse(previousFormatted.expiryTime)
+  ) {
+    changeType = "renewed";
+  } else if (previousFormatted.autoRenewEnabled !== savedFormatted.autoRenewEnabled) {
+    changeType = savedFormatted.autoRenewEnabled ? "auto_renew_resumed" : "auto_renew_canceled";
+  } else if (changeReasons.length > 0) {
+    changeType = "updated";
+  }
+
+  return {
+    previousRow: previousFormatted,
+    savedRow: savedFormatted,
+    rawRow: savedRaw,
+    changed: changeReasons.length > 0,
+    changeType,
+    changeReasons,
+  };
+}
+
+export async function listUserSubscriptionsFromDb(
+  db,
+  { userKey, includePurchaseToken = false, quotaKey = null } = {}
+) {
+  await ensureQuestionsSchema(db);
+  const cleanUser = String(userKey ?? "").trim();
+  if (!cleanUser) {
+    return {
+      isSubscribed: false,
+      subscriptionStatus: "none",
+      activeSubscription: null,
+      activeSubscriptions: [],
+      subscriptions: [],
+      lastSyncedAt: null,
+    };
+  }
+
+  const cleanQuotaKey = quotaKey ? normalizeQuotaKey(quotaKey) : null;
+  const res = cleanQuotaKey
+    ? await db
+        .prepare(
+          `SELECT * FROM user_subscriptions
+           WHERE user_key = ?1 AND quota_key = ?2
+           ORDER BY is_subscribed DESC, updated_at DESC, id DESC`
+        )
+        .bind(cleanUser, cleanQuotaKey)
+        .all()
+    : await db
+        .prepare(
+          `SELECT * FROM user_subscriptions
+           WHERE user_key = ?1
+           ORDER BY is_subscribed DESC, updated_at DESC, id DESC`
+        )
+        .bind(cleanUser)
+        .all();
+
+  const subscriptions = (res?.results || [])
+    .map((row) => formatUserSubscriptionRow(row, { includePurchaseToken }))
+    .filter(Boolean);
+
+  const activeSubscriptions = subscriptions
+    .filter((sub) => sub.isSubscribed)
+    .sort((a, b) => {
+      const aExp = a.expiryTime ? Date.parse(a.expiryTime) : Number.MAX_SAFE_INTEGER;
+      const bExp = b.expiryTime ? Date.parse(b.expiryTime) : Number.MAX_SAFE_INTEGER;
+      return bExp - aExp;
+    });
+
+  const activeSubscription = activeSubscriptions[0] || null;
+  const subscriptionStatus = activeSubscription
+    ? activeSubscription.subscriptionStatus
+    : subscriptions.length > 0
+      ? subscriptions[0].subscriptionStatus
+      : "none";
+
+  const latestSyncedMs = subscriptions.reduce((maxMs, sub) => {
+    const ms = sub.lastSyncedAt ? Date.parse(sub.lastSyncedAt) : NaN;
+    return !Number.isNaN(ms) && ms > maxMs ? ms : maxMs;
+  }, 0);
+
+  return {
+    isSubscribed: activeSubscriptions.length > 0,
+    subscriptionStatus,
+    activeSubscription,
+    activeSubscriptions,
+    subscriptions,
+    lastSyncedAt: latestSyncedMs > 0 ? new Date(latestSyncedMs).toISOString() : null,
+  };
+}
+
+export async function syncUserQuotaForSubscriptionChangeInDb(
+  db,
+  {
+    userKey,
+    quotaKey = "default",
+    isEntitled = false,
+    expiryTime = null,
+    grantType = "unlimited_days",
+    unlimitedDays = 30,
+    grantCount = 0,
+    sku = null,
+    productType = "subscription",
+    purchaseToken = null,
+    orderId = null,
+    verificationStatus = "verified",
+    reason = "subscription_sync",
+    meta = {},
+  } = {}
+) {
+  await ensureQuestionsSchema(db);
+  const cleanUser = String(userKey ?? "").trim();
+  const cleanKey = normalizeQuotaKey(quotaKey) || "default";
+  const cleanToken = purchaseToken ? String(purchaseToken).trim() : null;
+  if (!cleanUser) {
+    return { action: "skipped", updated: false, quota: null };
+  }
+
+  const normalizedGrantType = VALID_GRANT_TYPES.has(String(grantType || ""))
+    ? String(grantType)
+    : "unlimited_days";
+  const normalizedExpiry = normalizeSubscriptionIsoTimestamp(expiryTime);
+
+  const subSummary = await listUserSubscriptionsFromDb(db, {
+    userKey: cleanUser,
+    quotaKey: cleanKey,
+    includePurchaseToken: false,
+  });
+
+  if (isEntitled) {
+    let existingGrant = null;
+    if (cleanToken) {
+      existingGrant = await db
+        .prepare("SELECT * FROM user_usage_quota_logs WHERE purchase_token = ?1 LIMIT 1")
+        .bind(cleanToken)
+        .first();
+      if (existingGrant && String(existingGrant.user_key) !== cleanUser) {
+        const err = new Error("이미 다른 계정에서 사용된 결제 토큰입니다.");
+        err.status = 409;
+        err.code = "PURCHASE_TOKEN_ALREADY_USED";
+        throw err;
+      }
+    }
+
+    if (!existingGrant) {
+      const grantRes = await grantUserUsageQuotaInDb(db, {
+        userKey: cleanUser,
+        quotaKey: cleanKey,
+        grantType: normalizedGrantType,
+        grantCount,
+        unlimitedDays: Math.max(1, Math.floor(Number(unlimitedDays) || 30)),
+        sku,
+        productType,
+        purchaseToken: cleanToken,
+        orderId,
+        idempotencyKey: cleanToken ? `sub:${cleanToken}` : null,
+        verificationStatus,
+        reason,
+        meta,
+        expiresAtOverride: normalizedExpiry,
+      });
+      return {
+        action: grantRes.alreadyProcessed ? "already_granted" : "granted",
+        updated: !grantRes.alreadyProcessed,
+        quota: grantRes.quota,
+        grantResult: grantRes,
+      };
+    }
+
+    if (normalizedGrantType === "unlimited_days" || normalizedGrantType === "unlimited_forever") {
+      await db
+        .prepare(
+          `INSERT OR IGNORE INTO user_usage_quotas (
+             user_key, quota_key, remaining_count, total_granted_count, total_consumed_count, is_unlimited, updated_at
+           ) VALUES (?1, ?2, 0, 0, 0, 0, datetime('now'))`
+        )
+        .bind(cleanUser, cleanKey)
+        .run();
+
+      const currentQuotaRow = await db
+        .prepare("SELECT * FROM user_usage_quotas WHERE user_key = ?1 AND quota_key = ?2 LIMIT 1")
+        .bind(cleanUser, cleanKey)
+        .first();
+
+      let targetExpiresAt = null;
+      if (normalizedGrantType !== "unlimited_forever") {
+        const candidateMs = [];
+        if (normalizedExpiry) {
+          const ms = Date.parse(normalizedExpiry);
+          if (!Number.isNaN(ms)) candidateMs.push(ms);
+        }
+        for (const sub of subSummary.activeSubscriptions) {
+          if (sub.expiryTime) {
+            const ms = Date.parse(sub.expiryTime);
+            if (!Number.isNaN(ms)) candidateMs.push(ms);
+          }
+        }
+        if (candidateMs.length > 0) {
+          targetExpiresAt = new Date(Math.max(...candidateMs)).toISOString();
+        } else {
+          targetExpiresAt = currentQuotaRow?.unlimited_expires_at || null;
+        }
+      }
+
+      const prevUnlimited = Number(currentQuotaRow?.is_unlimited ?? 0) === 1;
+      const prevExpires = normalizeSubscriptionIsoTimestamp(currentQuotaRow?.unlimited_expires_at);
+      const needsUpdate = !prevUnlimited || prevExpires !== targetExpiresAt;
+
+      if (needsUpdate) {
+        await db
+          .prepare(
+            `UPDATE user_usage_quotas
+             SET is_unlimited = 1,
+                 unlimited_expires_at = ?3,
+                 updated_at = datetime('now')
+             WHERE user_key = ?1 AND quota_key = ?2`
+          )
+          .bind(cleanUser, cleanKey, targetExpiresAt)
+          .run();
+      }
+
+      const { quotas } = await getUserUsageQuotaFromDb(db, cleanUser, {
+        quotaKey: cleanKey,
+        skipInitialGrant: true,
+      });
+      return {
+        action: !prevUnlimited ? "restored" : prevExpires !== targetExpiresAt ? "extended" : "unchanged",
+        updated: needsUpdate,
+        quota: quotas[0] || null,
+      };
+    }
+
+    const { quotas } = await getUserUsageQuotaFromDb(db, cleanUser, {
+      quotaKey: cleanKey,
+      skipInitialGrant: true,
+    });
+    return { action: "unchanged", updated: false, quota: quotas[0] || null };
+  }
+
+  // Subscription is not entitled -> keep unlimited only if another active sub or non-sub unlimited grant exists
+  const otherActiveSub = subSummary.activeSubscriptions.find((s) => s.isSubscribed) || null;
+  if (otherActiveSub) {
+    const nextExpiry = otherActiveSub.expiryTime || null;
+    await db
+      .prepare(
+        `UPDATE user_usage_quotas
+         SET is_unlimited = 1,
+             unlimited_expires_at = ?3,
+             updated_at = datetime('now')
+         WHERE user_key = ?1 AND quota_key = ?2`
+      )
+      .bind(cleanUser, cleanKey, nextExpiry)
+      .run();
+    const { quotas } = await getUserUsageQuotaFromDb(db, cleanUser, {
+      quotaKey: cleanKey,
+      skipInitialGrant: true,
+    });
+    return { action: "kept_by_other", updated: true, quota: quotas[0] || null };
+  }
+
+  const grantsRes = await db
+    .prepare(
+      `SELECT id, product_type, verification_status, meta_json
+       FROM user_usage_quota_logs
+       WHERE user_key = ?1 AND quota_key = ?2 AND action = 'grant'`
+    )
+    .bind(cleanUser, cleanKey)
+    .all();
+
+  const hasNonSubUnlimitedGrant = (grantsRes?.results || []).some((g) => {
+    if (String(g?.product_type || "").toLowerCase() === "subscription") return false;
+    if (String(g?.verification_status || "") === "refunded") return false;
+    const m = safeParseJsonObject(g?.meta_json, {});
+    if (m?.refundedAt) return false;
+    return String(m?.grantType || "").startsWith("unlimited");
+  });
+
+  if (!hasNonSubUnlimitedGrant) {
+    const currentQuotaRow = await db
+      .prepare("SELECT * FROM user_usage_quotas WHERE user_key = ?1 AND quota_key = ?2 LIMIT 1")
+      .bind(cleanUser, cleanKey)
+      .first();
+    if (currentQuotaRow && (Number(currentQuotaRow.is_unlimited ?? 0) === 1 || currentQuotaRow.unlimited_expires_at)) {
+      await db
+        .prepare(
+          `UPDATE user_usage_quotas
+           SET is_unlimited = 0,
+               unlimited_expires_at = NULL,
+               updated_at = datetime('now')
+           WHERE user_key = ?1 AND quota_key = ?2`
+        )
+        .bind(cleanUser, cleanKey)
+        .run();
+      const { quotas } = await getUserUsageQuotaFromDb(db, cleanUser, {
+        quotaKey: cleanKey,
+        skipInitialGrant: true,
+      });
+      return { action: "revoked", updated: true, quota: quotas[0] || null };
+    }
+  }
+
+  const { quotas } = await getUserUsageQuotaFromDb(db, cleanUser, {
+    quotaKey: cleanKey,
+    skipInitialGrant: true,
+  });
+  return { action: "unchanged", updated: false, quota: quotas[0] || null };
+}
+
 
 
 
